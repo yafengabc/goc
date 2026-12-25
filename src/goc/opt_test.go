@@ -496,12 +496,14 @@ int main(){ return fib(10); }`
 	if strings.Contains(asm, "mov [rbp-48], rcx") {
 		t.Fatalf("a register-homed param must not be spilled to a slot, got:\n%s", asm)
 	}
-	// The reloads inside the branches, previously memory loads that had to
-	// survive slotCache's window, are now register moves from rbx; copyElim
-	// then folds "mov rax, rbx; mov r10, rax" into "mov r10, rbx", so count
-	// both the folded and the unfolded shape.
-	if strings.Count(asm, "mov rax, rbx")+strings.Count(asm, "mov r10, rbx") < 2 {
-		t.Fatalf("branch-guarded reloads must become register moves, got:\n%s", asm)
+	// Both branches must consume the register-homed parameter directly: the
+	// lea-folded form (`lea eax,[rbx-1]`) or the plain copy form
+	// (`mov r10, rbx; sub r10d, 1`). What must never come back is a reload of
+	// the parameter from its slot.
+	direct := strings.Count(asm, "[rbx-1]") + strings.Count(asm, "[rbx-2]") +
+		strings.Count(asm, "mov rax, rbx") + strings.Count(asm, "mov r10, rbx")
+	if direct < 2 {
+		t.Fatalf("branch-guarded param uses must read the register, got:\n%s", asm)
 	}
 }
 

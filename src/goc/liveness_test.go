@@ -213,8 +213,29 @@ main:
 	}
 }
 
-// Indirect addressing opts the whole function out.
+// Indirect addressing opts a whole function out once any slot address has
+// escaped: goc's va_list setup takes `lea rax,[rbp-440]` and then walks the
+// neighbouring save slots through that pointer, so "slot 440 escaped" says
+// nothing about the reach of `[rax+8]`. With no escape there is nothing an
+// indirect access could alias, and the function stays analyzable -- see
+// TestLivenessIndirectWithoutEscape.
 func TestLivenessIndirectOptsOut(t *testing.T) {
+	in := mkInsts(t, `
+main:
+	lea r10, [rbp-16]
+	mov [rbp-8], rax
+	mov rax, [r10]
+	mov [rbp-8], rcx
+	ret`)
+	out := livenessDSE(in)
+	if got := countInst(out, "mov [rbp-8], rax"); got != 1 {
+		t.Fatalf("function with an escaped slot and indirect access must be untouched: %v", out)
+	}
+}
+
+// With no slot address taken, an indirect access can only touch memory
+// outside this frame, so it must not disable the analysis.
+func TestLivenessIndirectWithoutEscape(t *testing.T) {
 	in := mkInsts(t, `
 main:
 	mov [rbp-8], rax
@@ -222,8 +243,8 @@ main:
 	mov [rbp-8], rcx
 	ret`)
 	out := livenessDSE(in)
-	if got := countInst(out, "mov [rbp-8], rax"); got != 1 {
-		t.Fatalf("function with indirect access must be untouched: %v", out)
+	if got := countInst(out, "mov [rbp-8], rax"); got != 0 {
+		t.Fatalf("indirect access without an escape must not block DSE: %v", out)
 	}
 }
 
@@ -252,6 +273,7 @@ f_plain:
 	mov rax, [rbp-8]
 	ret
 f_pointer:
+	lea r10, [rbp-16]
 	mov [rbp-8], rax
 	mov rax, [r10]
 	mov [rbp-8], rcx

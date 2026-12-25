@@ -47,6 +47,7 @@ package compiler
 // observable behaviour, so -O0 output stays byte-identical by construction.
 
 import (
+
 	"strings"
 )
 
@@ -194,10 +195,19 @@ func opReadsDst(op string) bool {
 // set, every slot ever seen, and per-instruction effects. It returns nil
 // when the segment must be left untouched (any aliasing risk, inline asm,
 // or shape the analysis does not model).
+//
+// Untracked address arithmetic (`lea r10,[r10+r11*4+4]`, a store through a
+// computed index) does not void the function by itself any more: it is only
+// recorded, and the verdict is taken at the end against the escape set. A
+// function that indexes a global array used to fail on the very first
+// `lea` of that shape, which silently disabled dead-store elimination for
+// every function that touched an array -- including the loop-bound spills
+// this pass exists to delete.
 func scanFX(seg []Inst) ([]fxEffects, map[string]bool, map[string]bool) {
 	fxs := make([]fxEffects, len(seg))
 	esc := map[string]bool{}   // slots whose address exists (lea) or are poisoned
 	known := map[string]bool{} // every direct slot seen
+	var indirect []int         // instructions doing untracked address arithmetic
 	for i, in := range seg {
 		switch in.Kind {
 		case instRaw:
@@ -246,13 +256,18 @@ func scanFX(seg []Inst) ([]fxEffects, map[string]bool, map[string]bool) {
 			switch {
 			case strings.HasPrefix(rest, "[rip+"):
 				// data-segment address: harmless
+			case slotOf(rest) != "":
+				esc[slotOf(rest)] = true
+				known[slotOf(rest)] = true
+			case !frameAddr(rest):
+				// Address arithmetic that cannot name a frame slot: a global
+				// array base plus an index (`lea r10,[r10+r11*4+4]`) is the
+				// common case. Whether it can reach a frame slot depends on
+				// some slot's address having escaped; that verdict needs the
+				// whole function, so record it and decide at the end.
+				indirect = append(indirect, i)
 			default:
-				sl := slotOf(rest)
-				if sl == "" {
-					return nil, nil, nil // address arithmetic over the frame
-				}
-				esc[sl] = true
-				known[sl] = true
+				return nil, nil, nil // rbp/rsp arithmetic off a plain slot
 			}
 			continue
 		}
@@ -267,7 +282,11 @@ func scanFX(seg []Inst) ([]fxEffects, map[string]bool, map[string]bool) {
 			}
 			sl := slotOf(rest)
 			if sl == "" {
-				return nil, nil, nil // indirect access: may alias anything
+				if frameAddr(rest) {
+					return nil, nil, nil // rbp/rsp arithmetic off a plain slot
+				}
+				indirect = append(indirect, i) // may alias, judged after the pass
+				continue
 			}
 			known[sl] = true
 			// An immediate store defines its slot (killing earlier
@@ -283,8 +302,14 @@ func scanFX(seg []Inst) ([]fxEffects, map[string]bool, map[string]bool) {
 			if w == 0 {
 				w = opMemWidth(op, pl.operands)
 			}
-			if w == 0 || w < 8 {
-				esc[sl] = true // narrow access poisons the slot
+			// Only a NARROW WRITE poisons the slot: it overwrites part of the
+			// value, so the slot can no longer be tracked as a whole. A narrow
+			// read (`movsxd r11, dword [rbp-56]` while forming an address) is
+			// a plain use of the slot and poisons nothing -- treating it as
+			// poison kept every temp an address expression touched alive
+			// forever, which is what left the loop-bound spills in place.
+			if (w == 0 || w < 8) && j == 0 {
+				esc[sl] = true
 			}
 			// Classify the effect on this slot.
 			switch {
@@ -296,16 +321,18 @@ func scanFX(seg []Inst) ([]fxEffects, map[string]bool, map[string]bool) {
 				// the prologue/epilogue save-restore pairs were assumed to look
 				// like this. They never do -- goc spills those registers with
 				// `push` and reloads them with `mov reg, [rbp-N]`, so a `mov`
-				// store of rbx/r12/r13/r14 is always a homed local being
-				// materialised, and liveness is the right judge of it. What the
-				// guard really bought was silence, at the price of every
-				// callee-save-homed local's spill surviving forever: fib_iter's
-				// loop wrote [rbp-56] twice per iteration and never read it.
+				// store of rbx/r12/r13/r14 is a homed local being materialised,
+				// and liveness is the right judge of it. fib_iter's loop wrote
+				// [rbp-56] twice per iteration and never read it.
 				//
-				// Keep a trace of the shape anyway, and let dseSegment delete
-				// such a store only under the stronger condition that the slot
-				// is never read anywhere in the function -- a genuine
-				// save/restore must have a reader, so this cannot touch one.
+				// Deletion rule (dseSegment): plain liveness decides, except
+				// for a callee-save source stored *into the save area* -- the
+				// rbp-8..rbp-(8*n) band the prologue's pushes fill. That band
+				// is where a save/restore shadow could legitimately live, so
+				// there the store still needs the "never read anywhere"
+				// licence. Anywhere below it, a callee-save-sourced store is
+				// just a homed local being materialised, and hoisting spills
+				// out of a loop head is exactly what we want to delete.
 				fx.store = w == 8 && (regWide || (op == "movsd" && strings.HasPrefix(srcRest, "xmm")))
 				fx.csStore = calleeSaveRegs[srcRest]
 			case j == 0 && opWritesDst(op):
@@ -320,7 +347,31 @@ func scanFX(seg []Inst) ([]fxEffects, map[string]bool, map[string]bool) {
 			}
 		}
 	}
+	// Untracked address arithmetic (an index off a data-segment base, an
+	// indirect store into an array) is only harmless when NO slot's address
+	// escaped. Once one did, a pointer plus a displacement can reach its
+	// neighbours: goc's va_list setup takes `lea rax,[rbp-440]` and then walks
+	// the whole vararg save block through it, so "escaped slot 440" says
+	// nothing about 432..328. There is no sound bound on the reach, and
+	// guessing one deleted printf's argument spills -- so any escape keeps the
+	// whole function out of the analysis, exactly as before. With an empty
+	// escape set no indirect access can touch a slot at all, and the function
+	// stays analyzable.
+	if len(indirect) > 0 && len(esc) > 0 {
+		return nil, nil, nil
+	}
 	return fxs, esc, known
+}
+
+// frameAddr reports whether an address expression can point into the current
+// frame, i.e. whether it is based on rbp or rsp.
+func frameAddr(addr string) bool {
+	for _, r := range regsInside(addr) {
+		if r == "rbp" || r == "rsp" {
+			return true
+		}
+	}
+	return false
 }
 
 // lvBlock is one basic block of a function segment under analysis.
@@ -1074,3 +1125,4 @@ func slotOffset(s string) int {
 	}
 	return n
 }
+

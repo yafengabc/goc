@@ -3,6 +3,8 @@
 > 版本：2026-10-03 v4（整合 Roadmap 批次化 + 进度台账） · 状态：**执行中** · 适用范围：`src/` 代码生成与优化管线  
 > 配套实测：`bench/optprobe.c`、`bench/bench2.c`、`bench/_build/split_*.c`；本版数据全部为本机 2026-10-03 实测（HEAD=edb3738）
 
+> **2026-12-25 第二轮（全局 DSE 解锁，HEAD=`6b00ded`）**：同轮对照改动前的 `goc_base.exe`，9 次中位数 —— bench2 **368 → 305ms（−17%）**、bsort **253 → 173ms（−32%）**、fib 136 → 137ms（持平）。累计相对 `fa43e2a`：bench2 373 → 305（−18%）、bsort 257 → 173（−33%）。optprobe 静态指令 12410 → **11896（−4.1%）**。冒泡内层循环无交换路径 19 → 16 条，循环头 `mov [rbp-48], r13` / `mov [rbp-64], rbx` / `mov [rbp-56], rax` 三条每轮溢出全部消失。回归 572 pass / 0 fail（`goa examples` 的 GUI 弹窗项是一次时序性误判，重跑 PASS）。
+
 ---
 
 ## 0. 总览（一眼看全貌）
@@ -132,6 +134,9 @@ goc 是**单趟架构**（`parser → AST → check → codegen`，codegen 产�
 | — | F4' | `slotCache` 支持 32 位目标转发（槽内 64 位值取低半）+ 二次 slotCache | 循环条件 -2 条 |
 | — | F3-R' | `copyProp` 扩到 32 位子寄存器改名（原只认 64 位名） | 让临时值能折进消费指令，`cmp r10d,eax` → `cmp r12d,eax` |
 | — | F8 | `foldAluToResult`：`mov T,X; op T,Y; mov D,T` → `mov D,X; op D,Y`；立即数加减且 flag 已死时进一步合成 `lea D,[X±imm]` | fib 每次调用 -6 条 |
+| — | F9 | **全局 DSE 解锁**：`scanFX` 原先遇到任何"非槽地址运算"（`lea r10,[r10+r11*4+4]`、按索引的间接存）就放弃整个函数，导致所有带数组下标的函数 DSE 全关；改为记录下来、按逃逸集统一裁决（有逃逸才放弃） | 循环头/循环内的无用溢出可删 |
+| — | F9 | 窄访问只有**部分写**才毒化槽；`movsxd r11, dword [rbp-56]` 这类窄读只是 use | 临时槽不再被永久钉活 |
+| — | F9 | callee-saved 源的存储只在**保存区**（`rbp-8..rbp-8n`）保留"全函数无读"限制，保存区之外按普通活跃性判 | `mov [rbp-48], r13` 等循环头溢出可删 |
 | 974bb48 | 文档 | optimization-plan v3 | — |
 
 **F3 copyProp（回退记录）**：完整尝试（挂起 mov + 链替代 + 死拷贝删除），调试修复 10 个正确性 bug（子寄存器替代/writesReg 识别/文本级替换/内存操作数 flush/x86 两操作数 dstReadWrite/div 隐含 rax-rdx/emitPend 旧名/substituted 生命周期/movq-movd-cvttsd2si/pop）。mov 链-only 形态实测 -15.6% 耗时；但挂起+删除在 -O1/-Os 用户复杂函数仍破坏（28 个回归失败）→ **回退干净**，工作存 `scratch\f3_copyprop_work.diff`。结论：跨指令"挂起延迟+删除"机制不可靠 → **F3-R 重设计为基本块本地拷贝消除**。
