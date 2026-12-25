@@ -1207,6 +1207,7 @@ func sibFold(insts []Inst) []Inst {
 		}
 		// Identify the address-computation instruction and the K scale.
 		k := -1
+		disp := 0        // displacement carried over from `lea r10,[r10+r11*K ± D]`
 		storeOffset := 0 // instructions from `in` to the consuming load/store
 		switch {
 		case strings.HasPrefix(in.Text, string(reImul)):
@@ -1216,13 +1217,15 @@ func sibFold(insts []Inst) []Inst {
 				storeOffset = 2 // imul, add, then store
 			}
 		case strings.HasPrefix(in.Text, string(reLea)):
-			// "lea r10, [r10 + r11*K]" -- K is the trailing integer before ']'.
-			// A displaced form "lea r10, [r10 + r11*K ± disp]" is left alone:
-			// folding its follow-up load would discard the displacement.
+			// "lea r10, [r10 + r11*K]" or the displaced "[r10 + r11*K ± D]".
+			// The displacement is not a reason to give up: it moves straight
+			// into the memory operand of the load/store that consumes the
+			// address (`lea r10,[r10+r11*4+4]; mov eax,[r10]` is exactly the
+			// `a[j+1]` shape), so the fold still removes one instruction.
 			s := strings.TrimSuffix(strings.TrimSpace(strings.TrimPrefix(in.Text, string(reLea))), "]")
-			if kk, err := strconv.Atoi(s); err == nil &&
-				(kk == 1 || kk == 2 || kk == 4 || kk == 8) {
+			if kk, dd, ok := parseScaleDisp(s); ok {
 				k = kk
+				disp = dd
 				storeOffset = 1 // lea, then store
 			}
 		}
@@ -1247,10 +1250,10 @@ func sibFold(insts []Inst) []Inst {
 		// still gets its source.
 		storeIdx := i + storeOffset
 		gapIdx := -1
-		if _, ok := sibFoldMov(insts[storeIdx].Text, k); !ok {
+		if _, ok := sibFoldMov(insts[storeIdx].Text, k, disp); !ok {
 			if i+storeOffset+1 < len(insts) && insts[i+storeOffset].Kind == instInstr &&
 				sibFoldGapSafe(insts[i+storeOffset]) && insts[i+storeOffset+1].Kind == instInstr {
-				if _, ok2 := sibFoldMov(insts[i+storeOffset+1].Text, k); ok2 {
+				if _, ok2 := sibFoldMov(insts[i+storeOffset+1].Text, k, disp); ok2 {
 					gapIdx = i + storeOffset
 					storeIdx = i + storeOffset + 1
 				}
@@ -1261,7 +1264,7 @@ func sibFold(insts []Inst) []Inst {
 			out = append(out, in)
 			continue
 		}
-		folded, ok := sibFoldMov(mv.Text, k)
+		folded, ok := sibFoldMov(mv.Text, k, disp)
 		if !ok || !sibFoldWindowSafe(insts, storeIdx+1) {
 			out = append(out, in)
 			continue
@@ -1306,13 +1309,21 @@ func sibFoldGapSafe(in Inst) bool {
 
 // sibFoldMov rewrites the element load/store of the idiom into its SIB form,
 // or reports !ok when the mov is not the plain-[r10] form we fold.
-func sibFoldMov(t string, k int) (string, bool) {
+func sibFoldMov(t string, k, disp int) (string, bool) {
 	rest := strings.TrimPrefix(t, "\tmov ")
 	if rest == t {
 		return "", false
 	}
 	rest = strings.TrimSpace(rest)
-	scale := strconv.Itoa(k)
+	// The folded addressing mode: [r10+r11*K] carrying the displacement the
+	// deleted lea had applied.
+	sib := "[r10+r11*" + strconv.Itoa(k)
+	if disp > 0 {
+		sib += "+" + strconv.Itoa(disp)
+	} else if disp < 0 {
+		sib += "-" + strconv.Itoa(-disp)
+	}
+	sib += "]"
 	// store direction: "mov [r10], S"
 	if strings.HasPrefix(rest, "[r10]") {
 		after := rest[len("[r10]"):]
@@ -1323,7 +1334,7 @@ func sibFoldMov(t string, k int) (string, bool) {
 		if strings.Contains(src, "r10") || strings.Contains(src, "r11") {
 			return "", false
 		}
-		return "\tmov [r10+r11*" + scale + "], " + src, true
+		return "\tmov " + sib + ", " + src, true
 	}
 	// sized store: "mov byte [r10], S" / "mov word [r10], rax" / "mov dword [r10], eax"
 	for _, pre := range []string{"byte ", "word ", "dword "} {
@@ -1336,7 +1347,7 @@ func sibFoldMov(t string, k int) (string, bool) {
 			if strings.Contains(src, "r10") || strings.Contains(src, "r11") {
 				return "", false
 			}
-			return "\tmov " + pre + "[r10+r11*" + scale + "], " + src, true
+			return "\tmov " + pre + sib + ", " + src, true
 		}
 	}
 	// load direction: "mov D, [r10]" with D not referencing r10/r11
@@ -1346,9 +1357,38 @@ func sibFoldMov(t string, k int) (string, bool) {
 		if dst == "" || strings.Contains(dst, "r10") || strings.Contains(dst, "r11") {
 			return "", false
 		}
-		return "\tmov " + dst + ", [r10+r11*" + scale + "]", true
+		return "\tmov " + dst + ", " + sib, true
 	}
 	return "", false
+}
+
+// parseScaleDisp parses the tail of `lea r10, [r10 + r11*` -- "K", "K + D" or
+// "K - D" -- into the element scale and the displacement.
+func parseScaleDisp(s string) (k, disp int, ok bool) {
+	f := strings.Fields(s)
+	if len(f) == 0 {
+		return 0, 0, false
+	}
+	kk, err := strconv.Atoi(f[0])
+	if err != nil || (kk != 1 && kk != 2 && kk != 4 && kk != 8) {
+		return 0, 0, false
+	}
+	switch len(f) {
+	case 1:
+		return kk, 0, true
+	case 3:
+		d, err := strconv.Atoi(f[2])
+		if err != nil {
+			return 0, 0, false
+		}
+		switch f[1] {
+		case "+":
+			return kk, d, true
+		case "-":
+			return kk, -d, true
+		}
+	}
+	return 0, 0, false
 }
 
 // sibFoldWindowSafe reports whether nothing between from and the next write of
@@ -2020,11 +2060,11 @@ func lvnBlock(insts []Inst) []Inst {
 				out = append(out, in)
 				continue
 			}
-			if !isMemOperand(src) || strings.Contains(src, "rip") {
-				kill(full) // lea of a rip-relative or symbol address
-				out = append(out, in)
-				continue
-			}
+			// A rip-relative lea is a fixed data-segment address: a pure
+			// constant within the function. Value-numbering it deletes the
+			// repeated `lea r10,[rip+G_a]` that every array access otherwise
+			// re-materialises (`a[j]` and `a[j+1]` in one statement each pay
+			// for their own base).
 			key := "lea" + lvnWidth(dst) + ":" + src
 			if known(full, key) {
 				continue
@@ -2268,3 +2308,4 @@ func scratchDeadAfter(insts []Inst, at int, r string) bool {
 	}
 	return false
 }
+

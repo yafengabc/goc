@@ -40,31 +40,37 @@ func funcBody(asm, name string) string {
 }
 
 // TestF2ExtIndexConstAdd: a[i+1] with i register-cached must fold the +1 into
-// the final scaled-index addressing ("lea r10, [r10 + r11*4 + 4]") instead of
-// materialising i+1 as a spilled value ("movsxd r11, dword [rbp...]" from a
-// slot). i must be a register-cached LOCAL (not a parameter, which is
-// intentionally kept on the stack when the function is inline-likely).
+// the scaled-index addressing instead of materialising i+1 as a spilled value
+// ("movsxd r11, dword [rbp...]" from a slot). i must be a register-cached
+// LOCAL (not a parameter, which is intentionally kept on the stack when the
+// function is inline-likely).
+//
+// Either spelling is correct: the address step alone (`lea r10, [r10 + r11*4
+// + 4]`, then load [r10]) or -- now that value numbering drops the repeated
+// base lea -- the displacement carried straight into the load
+// (`mov eax, [r10+r11*4+4]`).
 func TestF2ExtIndexConstAdd(t *testing.T) {
 	src := `int f(int a[], int n) { int i = n; return a[i+1]; }
 int main(void) { int x[4]; return f(x, 0); }`
 	asm := genAsmOpt(t, src, 1)
 	body := funcBody(asm, "f")
-	if !strings.Contains(body, "lea r10, [r10 + r11*4 + 4]") {
-		t.Fatalf("F2-EXT must fold +1 into the scaled-index lea;\n%s", body)
+	if !strings.Contains(body, "[r10 + r11*4 + 4]") && !strings.Contains(body, "[r10+r11*4+4]") {
+		t.Fatalf("F2-EXT must fold +1 into the scaled-index address;\n%s", body)
 	}
 	if strings.Contains(body, "movsxd r11, dword [rbp") {
 		t.Fatalf("F2-EXT must NOT spill i+1 to a slot;\n%s", body)
 	}
 }
 
-// TestF2ExtIndexConstSub: a[i-1] folds to the same lea with a -4 displacement.
+// TestF2ExtIndexConstSub: a[i-1] folds to the same address with a -4
+// displacement, in either spelling (see TestF2ExtIndexConstAdd).
 func TestF2ExtIndexConstSub(t *testing.T) {
 	src := `int f(int a[], int n) { int i = n; return a[i-1]; }
 int main(void) { int x[4]; return f(x, 1); }`
 	asm := genAsmOpt(t, src, 1)
 	body := funcBody(asm, "f")
-	if !strings.Contains(body, "lea r10, [r10 + r11*4 - 4]") {
-		t.Fatalf("F2-EXT must fold -1 into the scaled-index lea;\n%s", body)
+	if !strings.Contains(body, "[r10 + r11*4 - 4]") && !strings.Contains(body, "[r10+r11*4-4]") {
+		t.Fatalf("F2-EXT must fold -1 into the scaled-index address;\n%s", body)
 	}
 }
 

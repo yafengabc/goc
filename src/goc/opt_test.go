@@ -1321,3 +1321,97 @@ func TestFoldAluToResultSkipsAliasedResult(t *testing.T) {
 		t.Fatalf("an aliased source must block the fold, got %v", got)
 	}
 }
+
+// ---------- sibFold: displacement carried into the SIB operand ----------
+
+func runSib(insts []Inst) []string {
+	out := sibFold(insts)
+	texts := make([]string, 0, len(out))
+	for _, in := range out {
+		texts = append(texts, strings.TrimSpace(in.Text))
+	}
+	return texts
+}
+
+// TestSibFoldDisplacedLeaAdd pins the `a[j+1]` shape: the emitter materialises
+// the element address with a displaced lea, then loads through the plain
+// register. The displacement belongs in the memory operand, so the lea goes.
+func TestSibFoldDisplacedLeaAdd(t *testing.T) {
+	in := []Inst{
+		{Kind: instInstr, Text: "\tlea r10, [r10 + r11*4 + 4]"},
+		{Kind: instInstr, Text: "\tmov eax, [r10]"},
+		{Kind: instInstr, Text: "\tret"},
+	}
+	got := runSib(in)
+	if len(got) != 2 || got[0] != "mov eax, [r10+r11*4+4]" {
+		t.Fatalf("want mov eax, [r10+r11*4+4], got %v", got)
+	}
+}
+
+// TestSibFoldDisplacedLeaSub: `a[j-1]` is the same fold with a negative
+// displacement, i.e. -4 for a 32-bit element.
+func TestSibFoldDisplacedLeaSub(t *testing.T) {
+	in := []Inst{
+		{Kind: instInstr, Text: "\tlea r10, [r10 + r11*4 - 4]"},
+		{Kind: instInstr, Text: "\tmov eax, [r10]"},
+		{Kind: instInstr, Text: "\tret"},
+	}
+	got := runSib(in)
+	if len(got) != 2 || got[0] != "mov eax, [r10+r11*4-4]" {
+		t.Fatalf("want mov eax, [r10+r11*4-4], got %v", got)
+	}
+}
+
+// TestSibFoldDisplacedLeaStore: the store direction carries the displacement
+// the same way (`a[j+1] = x`).
+func TestSibFoldDisplacedLeaStore(t *testing.T) {
+	in := []Inst{
+		{Kind: instInstr, Text: "\tlea r10, [r10 + r11*4 + 8]"},
+		{Kind: instInstr, Text: "\tmov dword [r10], eax"},
+		{Kind: instInstr, Text: "\tret"},
+	}
+	got := runSib(in)
+	if len(got) != 2 || got[0] != "mov dword [r10+r11*4+8], eax" {
+		t.Fatalf("want mov dword [r10+r11*4+8], eax, got %v", got)
+	}
+}
+
+// TestParseScaleDisp covers the three spellings the emitter produces.
+func TestParseScaleDisp(t *testing.T) {
+	cases := []struct {
+		in   string
+		k, d int
+		ok   bool
+	}{
+		{"4", 4, 0, true},
+		{"4 + 4", 4, 4, true},
+		{"4 - 12", 4, -12, true},
+		{"2 + 0", 2, 0, true},
+		{"3", 0, 0, false},
+		{"4 + x", 0, 0, false},
+	}
+	for _, c := range cases {
+		k, d, ok := parseScaleDisp(c.in)
+		if ok != c.ok || (ok && (k != c.k || d != c.d)) {
+			t.Fatalf("parseScaleDisp(%q) = %d,%d,%v; want %d,%d,%v", c.in, k, d, ok, c.k, c.d, c.ok)
+		}
+	}
+}
+
+// TestLvnBlockDropsRepeatedRipLea: a rip-relative lea is a fixed address, so
+// the second materialisation of the same base is redundant. Between the two,
+// the base is only read through an addressing mode.
+func TestLvnBlockDropsRepeatedRipLea(t *testing.T) {
+	in := []Inst{
+		{Kind: instInstr, Text: "\tlea r10, [rip+G_a]"},
+		{Kind: instInstr, Text: "\tmovsxd r11, r13d"},
+		{Kind: instInstr, Text: "\tmov eax, [r10+r11*4]"},
+		{Kind: instInstr, Text: "\tmov [rbp-48], rax"},
+		{Kind: instInstr, Text: "\tlea r10, [rip+G_a]"},
+		{Kind: instInstr, Text: "\tmov eax, [r10+r11*4+4]"},
+	}
+	got := runLvn(in)
+	if len(got) != 5 {
+		t.Fatalf("want the repeated rip lea dropped, got %v", got)
+	}
+}
