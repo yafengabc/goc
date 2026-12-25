@@ -545,6 +545,34 @@ func slotCache(insts []Inst) []Inst {
 				continue
 			}
 			if _, sbare := splitSizedMem(src); isMemOperand(sbare) {
+				// A 32-bit load from a slot holding a known 64-bit register
+				// value is the low half of that register: forward it as a
+				// 32-bit copy, or drop it outright when the destination is
+				// already that same half of the same register. This is what
+				// the scratch-then-store-then-reload shape leaves behind once
+				// the scratch copy is folded away.
+				if lvnWidth(dst) == "d" {
+					sz, bare := splitSizedMem(src)
+					if v, ok := cache[bare]; ok && sz == "" {
+						switch {
+						case v.isImm && int32Fit(v.imm):
+							killReg(dst)
+							markLive(dst)
+							out = append(out, Inst{Kind: instInstr,
+								Text: "\tmov " + dst + ", " + strconv.FormatInt(v.imm, 10)})
+							continue
+						case !v.isImm && !(!slotCacheSnapshotSkip && killed[v.reg]):
+							src32 := reg32Name(v.reg)
+							killReg(dst)
+							markLive(dst)
+							if src32 != dst {
+								out = append(out, Inst{Kind: instInstr,
+									Text: "\tmov " + dst + ", " + src32})
+							}
+							continue
+						}
+					}
+				}
 				if gp64Regs[dst] {
 					sz, bare := splitSizedMem(src)
 					if v, ok := cache[bare]; ok && sz == "" {
@@ -1647,11 +1675,14 @@ func cpSegment(seg []Inst) []Inst {
 			continue
 		}
 		d, s := pl.operands[0], pl.operands[1]
-		if !gp64Regs[d] || !gp64Regs[s] || d == s ||
+		_, dIsReg := regToFull64[d]
+		_, sIsReg := regToFull64[s]
+		w := lvnWidth(d)
+		if !dIsReg || !sIsReg || d == s || (w != "q" && w != "d") || lvnWidth(s) != w ||
 			d == "rsp" || d == "rbp" || s == "rsp" || s == "rbp" {
 			continue
 		}
-		cpForward(seg, i+1, d, s)
+		cpForward(seg, i+1, d, s, w)
 	}
 	return seg
 }
@@ -1673,7 +1704,7 @@ func operand0Reads(op string) bool {
 
 // cpForward rewrites uses of d into s from start onwards, stopping at the
 // first thing that can break the d == s equivalence.
-func cpForward(seg []Inst, start int, d, s string) {
+func cpForward(seg []Inst, start int, d, s, w string) {
 	for i := start; i < len(seg); i++ {
 		in := seg[i]
 		if in.Kind == instLabel {
@@ -1710,21 +1741,28 @@ func cpForward(seg []Inst, start int, d, s string) {
 			}
 			_, rest := stripSize(o)
 			rest = strings.TrimSpace(rest)
-			// Only a genuine 64-bit spelling may be renamed. regToFull64
-			// maps `eax` to `rax` too, so matching on the parent alone
-			// would rewrite `mov r10, eax` (zero-extended 32-bit read) into
-			// `mov r10, r12` (full 64-bit read) -- a different value
+			// A use may be renamed only when it is spelled at the width the
+			// copy established (or, for a 64-bit copy, at its 32-bit
+			// sub-register, since equal 64-bit values have equal low halves).
+			// regToFull64 maps `eax` to `rax` too, so matching on the parent
+			// alone would rewrite `mov r10, eax` (zero-extended 32-bit read)
+			// into `mov r10, r12` (full 64-bit read) -- a different value
 			// whenever the source's high half is non-zero. The same rule
 			// keeps `shl r10, cl` from becoming `shl r10, r12`, which is
 			// not encodable at all.
-			if !gp64Regs[rest] {
+			full, isReg := regToFull64[rest]
+			if !isReg || full != d {
 				continue
 			}
-			full, isReg := regToFull64[rest]
-			if isReg && full == d {
+			switch {
+			case rest == d:
 				newOps[j] = s
-				changed = true
+			case w == "q" && lvnWidth(rest) == "d":
+				newOps[j] = reg32Name(s)
+			default:
+				continue
 			}
+			changed = true
 		}
 		if changed {
 			seg[i].Text = "\t" + pl.op + " " + strings.Join(newOps, ", ")
@@ -1828,6 +1866,404 @@ func regDeadBeforeRedef(insts []Inst, at int, x string) bool {
 			if full == x {
 				return false
 			}
+		}
+	}
+	return false
+}
+
+// ---------- -O1: block-local value numbering ----------
+
+// lvnBlockSkip bypasses lvnBlock in Gen().
+var lvnBlockSkip bool
+
+// lvnVal is the symbolic value a register provably holds. key is a canonical
+// spelling (so two spellings of the same expression compare equal) and deps
+// lists the 64-bit registers the value was derived from -- a write to any of
+// them invalidates the entry.
+type lvnVal struct {
+	key  string
+	deps []string
+}
+
+// lvnWidth names the operand width a register spelling denotes: "q" for a
+// 64-bit register, "d"/"w"/"b" for a sub-register whose write also replaces
+// the upper bits (32-bit writes zero-extend, 16/8-bit writes merge). The
+// width is part of the value key because `mov rax, rcx` and `mov eax, ecx`
+// leave rax holding different values.
+func lvnWidth(r string) string {
+	if gp64Regs[r] {
+		return "q"
+	}
+	full := reg64Name(r)
+	if full != r && reg32Name(full) == r {
+		return "d"
+	}
+	if len(r) >= 2 {
+		switch r[len(r)-1] {
+		case 'w':
+			return "w"
+		case 'b':
+			return "b"
+		}
+	}
+	return "?"
+}
+
+// lvnBlock removes register writes that provably re-establish the value the
+// destination already holds. It is block-local: any instruction whose effect
+// it does not model clears the state, so nothing survives a label, a branch,
+// a call, an implicit-write op (div/mul/shift-by-cl), or inline asm.
+//
+// goc's emitter recomputes a base register and a sign-extended index for
+// every array access, which is what this pass exists to fold: the second
+// `mov r10, r14` + `movsxd r11, r12d` pair in a swap sequence is the same two
+// values as the first, and dropping it costs nothing.
+//
+// Only instructions that do not touch the flags are ever deleted (mov, lea,
+// movsx/movzx/movsxd), so no condition-code boundary moves.
+func lvnBlock(insts []Inst) []Inst {
+	out := make([]Inst, 0, len(insts))
+	val := map[string]lvnVal{}
+
+	clearAll := func() { val = map[string]lvnVal{} }
+	// kill drops what r holds and everything derived from it.
+	kill := func(r string) {
+		delete(val, r)
+		for k, v := range val {
+			for _, d := range v.deps {
+				if d == r {
+					delete(val, k)
+					break
+				}
+			}
+		}
+	}
+	known := func(r, key string) bool {
+		v, ok := val[r]
+		return ok && v.key == key
+	}
+	// note records that full now holds key, derived from deps.
+	note := func(full, key string, deps []string) {
+		kill(full)
+		val[full] = lvnVal{key: key, deps: deps}
+	}
+
+	for _, in := range insts {
+		if in.Kind != instInstr {
+			clearAll()
+			out = append(out, in)
+			continue
+		}
+		pl, ok := parseBodyLine(in.Text)
+		if !ok {
+			clearAll()
+			out = append(out, in)
+			continue
+		}
+		switch pl.op {
+		case "cmp", "test", "nop":
+			out = append(out, in) // reads only
+		case "mov":
+			if len(pl.operands) != 2 {
+				clearAll()
+				out = append(out, in)
+				continue
+			}
+			dst, src := pl.operands[0], pl.operands[1]
+			if _, dbare := splitSizedMem(dst); isMemOperand(dbare) {
+				// A store is not a register write, and memory is not
+				// modelled here, so register knowledge survives it.
+				out = append(out, in)
+				continue
+			}
+			full, isReg := fullRegOf(dst)
+			if !isReg {
+				clearAll() // xmm/other destination: not modelled
+				out = append(out, in)
+				continue
+			}
+			if _, sbare := splitSizedMem(src); isMemOperand(sbare) {
+				kill(full) // a load brings an unknown value
+				out = append(out, in)
+				continue
+			}
+			if srcFull, srcReg := fullRegOf(src); srcReg {
+				key := "mov" + lvnWidth(dst) + ":" + srcFull
+				if known(full, key) {
+					continue // the destination already holds this very value
+				}
+				note(full, key, []string{srcFull})
+				out = append(out, in)
+				continue
+			}
+			if v, isImm := immValue(src); isImm {
+				key := "mov" + lvnWidth(dst) + ":i" + strconv.FormatInt(v, 10)
+				if known(full, key) {
+					continue
+				}
+				note(full, key, nil)
+				out = append(out, in)
+				continue
+			}
+			clearAll() // symbol operand: not modelled
+			out = append(out, in)
+		case "lea":
+			if len(pl.operands) != 2 {
+				clearAll()
+				out = append(out, in)
+				continue
+			}
+			dst, src := pl.operands[0], pl.operands[1]
+			full, isReg := fullRegOf(dst)
+			if !isReg {
+				clearAll()
+				out = append(out, in)
+				continue
+			}
+			if !isMemOperand(src) || strings.Contains(src, "rip") {
+				kill(full) // lea of a rip-relative or symbol address
+				out = append(out, in)
+				continue
+			}
+			key := "lea" + lvnWidth(dst) + ":" + src
+			if known(full, key) {
+				continue
+			}
+			note(full, key, regsInside(src))
+			out = append(out, in)
+		case "movsxd", "movsx", "movzx", "movslq":
+			if len(pl.operands) != 2 {
+				clearAll()
+				out = append(out, in)
+				continue
+			}
+			dst, src := pl.operands[0], pl.operands[1]
+			full, isReg := fullRegOf(dst)
+			if !isReg {
+				clearAll()
+				out = append(out, in)
+				continue
+			}
+			srcFull, srcReg := fullRegOf(src)
+			if !srcReg {
+				kill(full) // extension of a memory operand
+				out = append(out, in)
+				continue
+			}
+			key := pl.op + ":" + src
+			if known(full, key) {
+				continue
+			}
+			note(full, key, []string{srcFull})
+			out = append(out, in)
+		default:
+			// Everything else is unmodelled: an explicit or implicit
+			// register write we do not track safely drops the whole
+			// block state.
+			clearAll()
+			out = append(out, in)
+		}
+	}
+	return out
+}
+
+// ---------- -O1: fold a temporary's ALU result into the consuming copy ----------
+
+// foldAluToResultSkip bypasses foldAluToResult in Gen().
+var foldAluToResultSkip bool
+
+// aluDestReadWrite lists the two-operand ALU ops this pass may re-target.
+// All of them write their destination and leave no other architectural
+// effect, so moving the destination from the scratch register to the result
+// register keeps every observable -- value, flags, and the absence of any
+// memory access -- identical.
+var aluDestReadWrite = map[string]bool{
+	"add": true, "sub": true, "and": true, "or": true, "xor": true,
+	"imul": true, "shl": true, "sal": true, "shr": true, "sar": true,
+}
+
+// foldAluToResult rewrites the emitter's scratch-then-copy idiom
+//
+//	mov r10, X
+//	sub r10d, Y
+//	mov eax, r10d
+//
+// into
+//
+//	mov eax, X32
+//	sub eax, Y
+//
+// goc evaluates every binary expression through a scratch register and then
+// copies the result out, so this shape is the single most common sequence in
+// generated code. The rewrite is licensed only when the scratch register is
+// dead afterwards (checked against the following instructions) and when no
+// operand names it or the destination, so the value it used to hold stops
+// mattering the moment the instructions are replaced.
+func foldAluToResult(insts []Inst) []Inst {
+	out := make([]Inst, 0, len(insts))
+	for i := 0; i < len(insts); {
+		if i+2 >= len(insts) {
+			out = append(out, insts[i])
+			i++
+			continue
+		}
+		if insts[i].Kind != instInstr || insts[i+1].Kind != instInstr || insts[i+2].Kind != instInstr {
+			out = append(out, insts[i])
+			i++
+			continue
+		}
+		mv, ok1 := parseBodyLine(insts[i].Text)
+		au, ok2 := parseBodyLine(insts[i+1].Text)
+		copyOut, ok3 := parseBodyLine(insts[i+2].Text)
+		if !ok1 || !ok2 || !ok3 || mv.op != "mov" || copyOut.op != "mov" ||
+			len(mv.operands) != 2 || len(au.operands) != 2 || len(copyOut.operands) != 2 ||
+			!aluDestReadWrite[au.op] {
+			out = append(out, insts[i])
+			i++
+			continue
+		}
+		x, y := mv.operands[1], au.operands[1]
+		tmp, aluDst := mv.operands[0], au.operands[0]
+		res, src := copyOut.operands[0], copyOut.operands[1]
+
+		tmpFull, okT := fullRegOf(tmp)
+		dstFull, okA := fullRegOf(aluDst)
+		resFull, okR := fullRegOf(res)
+		srcFull, okS := fullRegOf(src)
+		if !okT || !okA || !okR || !okS || tmpFull != dstFull || tmpFull != srcFull {
+			out = append(out, insts[i])
+			i++
+			continue
+		}
+		if tmpFull == "rsp" || tmpFull == "rbp" || resFull == "rsp" || resFull == "rbp" ||
+			resFull == tmpFull {
+			out = append(out, insts[i])
+			i++
+			continue
+		}
+		// Width bookkeeping: the ALU works at the width of its destination,
+		// and the copy out must move exactly that width.
+		wA := lvnWidth(aluDst)
+		wM := lvnWidth(tmp)
+		wR := lvnWidth(res)
+		if (wA != "d" && wA != "q") || wR != wA || (wM != "q" && wM != "d") {
+			out = append(out, insts[i])
+			i++
+			continue
+		}
+		if wM == "d" && wA == "q" {
+			out = append(out, insts[i]) // a 32-bit write cannot feed a 64-bit op
+			i++
+			continue
+		}
+		// No operand may name the scratch or the result register: after the
+		// rewrite the scratch no longer holds X, and the result register is
+		// written before the ALU reads its source.
+		bad := func(o string) bool {
+			if _, bare := splitSizedMem(o); isMemOperand(bare) {
+				for _, r := range regsInside(bare) {
+					if r == tmpFull || r == resFull {
+						return true
+					}
+				}
+				return false
+			}
+			full, isReg := fullRegOf(o)
+			return isReg && (full == tmpFull || full == resFull)
+		}
+		if bad(y) {
+			out = append(out, insts[i])
+			i++
+			continue
+		}
+		// X becomes the destination's own input.
+		newX := x
+		if _, bare := splitSizedMem(x); isMemOperand(bare) {
+			// The ALU only consumes the low wA bits, so any load width works.
+		} else if xFull, isReg := fullRegOf(x); isReg {
+			if wM == "q" && wA == "d" {
+				newX = reg32Name(xFull)
+			}
+		} else if _, isImm := immValue(x); isImm {
+			if wM != wA {
+				out = append(out, insts[i]) // truncating an immediate is not modelled
+				i++
+				continue
+			}
+		} else {
+			out = append(out, insts[i])
+			i++
+			continue
+		}
+		if !scratchDeadAfter(insts, i+2, tmpFull) {
+			out = append(out, insts[i])
+			i++
+			continue
+		}
+		// `mov T, X; add/sub T, imm; mov D, T` is an address-style
+		// computation: one lea does the whole thing, and dropping the ALU
+		// is legal only when its flags are dead (lea writes none).
+		if au.op == "add" || au.op == "sub" {
+			if delta, isImm := immValue(y); isImm && gp64Regs[x] && leaFlagsSafe(insts, i+1) {
+				if au.op == "sub" {
+					delta = -delta
+				}
+				disp := ""
+				switch {
+				case delta > 0:
+					disp = "+" + strconv.FormatInt(delta, 10)
+				case delta < 0:
+					disp = "-" + strconv.FormatInt(-delta, 10)
+				}
+				out = append(out, Inst{Kind: instInstr,
+					Text: "\tlea " + res + ", [" + x + disp + "]"})
+				i += 3
+				continue
+			}
+		}
+		out = append(out, Inst{Kind: instInstr, Text: "\tmov " + res + ", " + newX})
+		out = append(out, Inst{Kind: instInstr, Text: "\t" + au.op + " " + res + ", " + y})
+		i += 3
+	}
+	return out
+}
+
+// volatileRegs are the scratch registers the SysV/Win64 conventions let a
+// call destroy. goc never keeps a value in one across a call -- its
+// prologue saves only the callee-saved set -- so a call makes them dead.
+var volatileRegs = map[string]bool{
+	"rax": true, "rcx": true, "rdx": true, "rsi": true, "rdi": true,
+	"r8": true, "r9": true, "r10": true, "r11": true,
+}
+
+// scratchDeadAfter reports that nothing from at+1 onwards can read the value
+// r holds now. It is stricter than regDeadBeforeRedef in one direction only:
+// a call destroys a volatile register, so the scan may pass a call -- but
+// only when r is never read before it.
+func scratchDeadAfter(insts []Inst, at int, r string) bool {
+	if !volatileRegs[r] {
+		return regDeadBeforeRedef(insts, at, r)
+	}
+	for j := at + 1; j < len(insts); j++ {
+		in := insts[j]
+		if in.Kind == instLabel {
+			return false // a target may arrive with r live
+		}
+		if in.Kind != instInstr {
+			return false
+		}
+		pl, ok := parseBodyLine(in.Text)
+		if !ok {
+			return false
+		}
+		if pl.op == "call" {
+			return true
+		}
+		if writesReg(in.Text, r) {
+			return true
+		}
+		if readsReg(in.Text, r) {
+			return false
 		}
 	}
 	return false

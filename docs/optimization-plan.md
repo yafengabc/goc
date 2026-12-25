@@ -29,11 +29,13 @@
 
 ## 1. 现状盘点（实测，2026-10-03）
 
+> **2026-12-25 复测（另一台机器，HEAD=fa43e2a，同轮 7 次中位数，新旧编译器各编译同一份源码后交替计时）**：bench2 **373ms → 317ms（-15%）**、bsort **257ms → 197ms（-23%）**、fib **133ms → 135ms（持平，噪声范围内）**；对 gcc -O2（88 / 66 / 46ms）的倍数由 4.2× / 3.9× / 2.9× 收到 **3.6× / 3.0× / 2.9×**。静态基准 optprobe 指令行 **12410 → 12047（-2.9%）**，编译耗时无明显变化（~1.6s）。回归 572 pass / 0 fail。收益来自 F5' lvnBlock、F7 死常量、F4' 32 位槽转发、F3-R' copyProp 32 位、F8 foldAluToResult（含 lea 合成）；对 fib 这种每条路径以调用为单位的函数，省下的 4~6 条装参指令被调用开销淹没，故看不出效果。
+
 ### 1.1 优化管线全景
 
 goc 是**单趟架构**（`parser → AST → check → codegen`，codegen 产出线性 `Inst[]` 文本指令流），自 v2 方案以来已落地：
 
-- **pass 链**（`codegen.go` Gen()，`c.opt >= 1`）：`inlineCalls` → `constProp`（真删除+消费点内联）→ `peepholeIR` → `deadStores` → `livenessDSE` → `elimRedundantExt` → `slotCache` → `algebraicIdent` → `sibFold`
+- **pass 链**（`codegen.go` Gen()，`c.opt >= 1`）：`inlineCalls` → `constProp`（真删除+消费点内联）→ `peepholeIR` → `deadStores` → `livenessDSE` → `elimRedundantExt` → `slotCache` → `algebraicIdent` → `sibFold` → `copyElim` → `deadMoveElim` → `copyProp` → `lvnBlock` → `foldAluToResult` → `slotCache`（二次）→ `deadMoveElim`/`deadStores`/`livenessDSE`（二次）→ `foldLea` → `foldCmpMem`
 - **寄存器分配**：`int` 局部静态分配 callee-save（rbx/r12/r13/r14）；T2.1 扩展参数寄存器化 + leaf 扩池（r8/r9）
 - **int 承载模型**：C1-C5 完成——int 算术 32 位承载（goa 宽度修复 + 窄化点 N1-N23），回绕对 237→11
 - **分析器**：`ptrcap.go`（int 持 64 位指针时抑制 movsxd）
@@ -125,6 +127,11 @@ goc 是**单趟架构**（`parser → AST → check → codegen`，codegen 产�
 | 17e633c | parser | 全局变量逗号分隔 declarator | 语言补全 |
 | c82b993 | 功能 | `goc -rt/-rtdiag` 编译期可选堆诊断运行时（红区/越界/崩溃转储，默认空桩零开销） | 功能 |
 | edb3738 | 功能 | vfmt_lite 精简 printf 路径（scanLiteFormat 按需选路） | printf("%d") 省 82%（嵌入式） |
+| — | F5' | `lvnBlock`：基本块内纯搬运/零扩展/lea 的值编号，删除重复重算（数组基址+索引每次都重算） | bsort 内层 -2 条/迭代 |
+| — | F7 | 死常量 move 消除（全宽 `mov reg,imm` 目标不活跃即删） | 折叠后遗留的 `mov rax,1` 清掉 |
+| — | F4' | `slotCache` 支持 32 位目标转发（槽内 64 位值取低半）+ 二次 slotCache | 循环条件 -2 条 |
+| — | F3-R' | `copyProp` 扩到 32 位子寄存器改名（原只认 64 位名） | 让临时值能折进消费指令，`cmp r10d,eax` → `cmp r12d,eax` |
+| — | F8 | `foldAluToResult`：`mov T,X; op T,Y; mov D,T` → `mov D,X; op D,Y`；立即数加减且 flag 已死时进一步合成 `lea D,[X±imm]` | fib 每次调用 -6 条 |
 | 974bb48 | 文档 | optimization-plan v3 | — |
 
 **F3 copyProp（回退记录）**：完整尝试（挂起 mov + 链替代 + 死拷贝删除），调试修复 10 个正确性 bug（子寄存器替代/writesReg 识别/文本级替换/内存操作数 flush/x86 两操作数 dstReadWrite/div 隐含 rax-rdx/emitPend 旧名/substituted 生命周期/movq-movd-cvttsd2si/pop）。mov 链-only 形态实测 -15.6% 耗时；但挂起+删除在 -O1/-Os 用户复杂函数仍破坏（28 个回归失败）→ **回退干净**，工作存 `scratch\f3_copyprop_work.diff`。结论：跨指令"挂起延迟+删除"机制不可靠 → **F3-R 重设计为基本块本地拷贝消除**。

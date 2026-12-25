@@ -802,6 +802,33 @@ func regToFull64OK(o string) bool {
 	return ok
 }
 
+// isImmMove reports whether in is a `mov reg, imm` that overwrites the whole
+// 64-bit destination, and returns that destination. A 32-bit destination
+// qualifies because an x86-64 32-bit write zero-extends; an 8/16-bit one does
+// not, since it merges into the upper bits. Like a register copy, an
+// immediate move has no side effects and leaves the flags alone, so it can be
+// dropped when nothing reads its destination.
+func isImmMove(in Inst) (string, bool) {
+	if in.Kind != instInstr {
+		return "", false
+	}
+	pl, ok := parseBodyLine(in.Text)
+	if !ok || pl.op != "mov" || len(pl.operands) != 2 {
+		return "", false
+	}
+	d, dOK := regToFull64[pl.operands[0]]
+	if !dOK || d == "rsp" || d == "rbp" {
+		return "", false
+	}
+	if !gp64Regs[pl.operands[0]] && !reg32Forms[pl.operands[0]] {
+		return "", false
+	}
+	if _, isImm := immValue(pl.operands[1]); !isImm {
+		return "", false
+	}
+	return d, true
+}
+
 // deadMoveElim drops register-to-register copies whose destination no path
 // reads again, using the same per-function CFG and backward fixpoint as
 // livenessDSE -- only over registers instead of frame slots.
@@ -955,6 +982,13 @@ func dmeSegment(seg []Inst) []Inst {
 			// A removed copy neither reads nor writes anything observable,
 			// so liveness across it is unchanged -- do not touch `live`.
 			if dst, isCopy := isRegCopy(seg[i]); isCopy && !live[dst] {
+				dead[i] = true
+				continue
+			}
+			// Same for a full-width immediate move (F7): `mov rax, 1` before
+			// the destination is overwritten again is pure ballast, and it is
+			// what a folded operand leaves behind.
+			if dst, isImm := isImmMove(seg[i]); isImm && !live[dst] {
 				dead[i] = true
 				continue
 			}

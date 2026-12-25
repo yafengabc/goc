@@ -1139,3 +1139,183 @@ func TestCopyElimBlockWideUnterminated(t *testing.T) {
 		t.Fatalf("unterminated window must not delete, got %v", got)
 	}
 }
+
+// ---------- lvnBlock: redundant pure-write elimination ----------
+
+func runLvn(insts []Inst) []string {
+	out := lvnBlock(insts)
+	texts := make([]string, 0, len(out))
+	for _, in := range out {
+		texts = append(texts, strings.TrimSpace(in.Text))
+	}
+	return texts
+}
+
+// TestLvnBlockDropsRepeatedBaseIndex pins the shape the pass exists for: the
+// emitter recomputes `mov r10, r14` + `movsxd r11, r12d` before every array
+// access, and between two of them only stores and loads of other registers
+// happen.
+func TestLvnBlockDropsRepeatedBaseIndex(t *testing.T) {
+	in := []Inst{
+		{Kind: instInstr, Text: "\tmov r10, r14"},
+		{Kind: instInstr, Text: "\tmovsxd r11, r12d"},
+		{Kind: instInstr, Text: "\tmov eax, [r10+r11*4]"},
+		{Kind: instInstr, Text: "\tmov [rbp-56], rax"},
+		{Kind: instInstr, Text: "\tmov r10, r14"},
+		{Kind: instInstr, Text: "\tmovsxd r11, r12d"},
+	}
+	got := runLvn(in)
+	if len(got) != 4 {
+		t.Fatalf("want 4 instructions, got %d: %v", len(got), got)
+	}
+}
+
+// TestLvnBlockKeepsAfterWrite: a write to the source register makes the
+// destination's value stale, so the repeat must stay.
+func TestLvnBlockKeepsAfterWrite(t *testing.T) {
+	in := []Inst{
+		{Kind: instInstr, Text: "\tmov r10, r14"},
+		{Kind: instInstr, Text: "\tadd r14, 8"},
+		{Kind: instInstr, Text: "\tmov r10, r14"},
+	}
+	got := runLvn(in)
+	if len(got) != 3 {
+		t.Fatalf("a clobbered source must keep both moves, got %v", got)
+	}
+}
+
+// TestLvnBlockKeepsAcrossLabel: a branch target can arrive with any register
+// contents, so the state must not survive a label.
+func TestLvnBlockKeepsAcrossLabel(t *testing.T) {
+	in := []Inst{
+		{Kind: instInstr, Text: "\tmov r10, r14"},
+		{Kind: instLabel, Text: ".L1:"},
+		{Kind: instInstr, Text: "\tmov r10, r14"},
+	}
+	got := runLvn(in)
+	if len(got) != 3 {
+		t.Fatalf("state must be cleared at a label, got %v", got)
+	}
+}
+
+// TestLvnBlockWidthMatters: a 32-bit write does not re-establish a 64-bit
+// value even when both name the same source register.
+func TestLvnBlockWidthMatters(t *testing.T) {
+	in := []Inst{
+		{Kind: instInstr, Text: "\tmov rax, rcx"},
+		{Kind: instInstr, Text: "\tmov eax, ecx"},
+	}
+	got := runLvn(in)
+	if len(got) != 2 {
+		t.Fatalf("different widths are different values, got %v", got)
+	}
+}
+
+// TestLvnBlockSameImmediate: refilling a register with the value it already
+// holds is dead weight.
+func TestLvnBlockSameImmediate(t *testing.T) {
+	in := []Inst{
+		{Kind: instInstr, Text: "\tmov rax, 7"},
+		{Kind: instInstr, Text: "\tcmp rbx, rcx"},
+		{Kind: instInstr, Text: "\tmov rax, 7"},
+	}
+	got := runLvn(in)
+	if len(got) != 2 {
+		t.Fatalf("want the repeated immediate move dropped, got %v", got)
+	}
+}
+
+// ---------- foldAluToResult: scratch result folded into the copy ----------
+
+func runFoldAlu(insts []Inst) []string {
+	out := foldAluToResult(insts)
+	texts := make([]string, 0, len(out))
+	for _, in := range out {
+		texts = append(texts, strings.TrimSpace(in.Text))
+	}
+	return texts
+}
+
+// TestFoldAluToResultBasic pins the rewrite of the scratch-then-copy idiom.
+func TestFoldAluToResultBasic(t *testing.T) {
+	in := []Inst{
+		{Kind: instInstr, Text: "\tmov r10, rbx"},
+		{Kind: instInstr, Text: "\tsub r10d, 1"},
+		{Kind: instInstr, Text: "\tmov eax, r10d"},
+		{Kind: instInstr, Text: "\tcall fib"},
+	}
+	got := runFoldAlu(in)
+	want := []string{"mov eax, ebx", "sub eax, 1", "call fib"}
+	if len(got) != len(want) {
+		t.Fatalf("want %v, got %v", want, got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("want %v, got %v", want, got)
+		}
+	}
+}
+
+// TestFoldAluToResultLea: with the flags dead, an add/sub of an immediate is
+// one lea.
+func TestFoldAluToResultLea(t *testing.T) {
+	in := []Inst{
+		{Kind: instInstr, Text: "\tmov r10, rbx"},
+		{Kind: instInstr, Text: "\tsub r10d, 2"},
+		{Kind: instInstr, Text: "\tmov eax, r10d"},
+		{Kind: instInstr, Text: "\tcall fib"},
+		{Kind: instInstr, Text: "\tret"},
+	}
+	got := runFoldAlu(in)
+	if len(got) != 3 || got[0] != "lea eax, [rbx-2]" || got[1] != "call fib" {
+		t.Fatalf("want lea eax, [rbx-2] then call fib, got %v", got)
+	}
+}
+
+// TestFoldAluToResultFlagsLive: a reader of the flags right after the copy
+// forbids the lea (which writes none) but still allows the plain rewrite,
+// because the same ALU runs with the same operands.
+func TestFoldAluToResultFlagsLive(t *testing.T) {
+	in := []Inst{
+		{Kind: instInstr, Text: "\tmov r10, rbx"},
+		{Kind: instInstr, Text: "\tsub r10d, 2"},
+		{Kind: instInstr, Text: "\tmov eax, r10d"},
+		{Kind: instInstr, Text: "\tjne .L1"},
+		{Kind: instInstr, Text: "\tcall fib"},
+	}
+	got := runFoldAlu(in)
+	if len(got) != 4 || got[0] != "mov eax, ebx" || got[1] != "sub eax, 2" {
+		t.Fatalf("want the plain rewrite (flags preserved), got %v", got)
+	}
+}
+
+// TestFoldAluToResultKeepsLiveScratch: when the scratch register is read
+// later, neither instruction may go.
+func TestFoldAluToResultKeepsLiveScratch(t *testing.T) {
+	in := []Inst{
+		{Kind: instInstr, Text: "\tmov r10, rbx"},
+		{Kind: instInstr, Text: "\tsub r10d, 1"},
+		{Kind: instInstr, Text: "\tmov eax, r10d"},
+		{Kind: instInstr, Text: "\tmov rcx, r10"},
+		{Kind: instInstr, Text: "\tcall fib"},
+	}
+	got := runFoldAlu(in)
+	if len(got) != 5 {
+		t.Fatalf("a live scratch register blocks the fold, got %v", got)
+	}
+}
+
+// TestFoldAluToResultSkipsAliasedResult: the ALU source may not name the
+// result register, or the rewrite would read the value it just wrote.
+func TestFoldAluToResultSkipsAliasedResult(t *testing.T) {
+	in := []Inst{
+		{Kind: instInstr, Text: "\tmov r10, rcx"},
+		{Kind: instInstr, Text: "\tsub r10d, eax"},
+		{Kind: instInstr, Text: "\tmov eax, r10d"},
+		{Kind: instInstr, Text: "\tcall fib"},
+	}
+	got := runFoldAlu(in)
+	if len(got) != 4 {
+		t.Fatalf("an aliased source must block the fold, got %v", got)
+	}
+}

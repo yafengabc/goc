@@ -3829,6 +3829,22 @@ func genOptsCG(prog *frontend.Program, cfg genConfig) (string, *CG, error) {
 		c.insts = deadMoveElim(c.insts)
 		c.insts = copyProp(c.insts)
 		c.insts = deadMoveElim(c.insts)
+		if !lvnBlockSkip {
+			c.insts = lvnBlock(c.insts)
+		}
+		if !foldAluToResultSkip {
+			c.insts = foldAluToResult(c.insts)
+		}
+		// The folds above bring a store and a load of the same slot face to
+		// face (the value no longer detours through a scratch register), which
+		// is exactly what slotCache forwards. A second pass clears those
+		// round-trips; the first one could not see them yet.
+		if !slotCacheSkip {
+			c.insts = slotCache(c.insts)
+		}
+		c.insts = deadMoveElim(c.insts)
+		c.insts = deadStores(c.insts)
+		c.insts = livenessDSE(c.insts)
 		c.insts = foldLea(c.insts)
 		c.insts = foldCmpMem(c.insts)
 	}
