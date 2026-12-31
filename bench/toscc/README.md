@@ -44,17 +44,17 @@ because clang expands zeroing loops to `memset` calls at `-Os`.
 | globals | **192** | 228 |
 | ifexpr | 80 | **55** |
 | loops | 96 | **39** |
-| matmul | 752 | **482** |
+| matmul | 752 | **490** |
 | sieve | 432 | **321** |
-| sort | 400 | **379** |
+| sort | 400 | **368** |
 | spill | 80 | **39** |
 | unsigned | 96 | **39** |
-| **total** | **2720** | **2202** |
+| **total** | **2720** | **2199** |
 
-Core's total `.text` is 2202 B vs clang `-Os` 2720 B (core about 19% smaller),
+Core's total `.text` is 2199 B vs clang `-Os` 2720 B (core about 19% smaller),
 and core wins on 8 of 12 cases. Core is smaller on arith (39 vs 64 B), ifexpr
-(55 vs 80 B), loops (39 vs 96 B), matmul (482 vs 752 B), sieve (321 vs 432 B),
-sort (379 vs 400 B), spill (39 vs 80 B), and unsigned (39 vs 96 B); the gap is
+(55 vs 80 B), loops (39 vs 96 B), matmul (490 vs 752 B), sieve (321 vs 432 B),
+sort (368 vs 400 B), spill (39 vs 80 B), and unsigned (39 vs 96 B); the gap is
 largest on fib, crc32, and globals.
 
 ## Speed
@@ -72,16 +72,16 @@ of the measured gap.
 |---|---:|---:|---:|---:|
 | arith | 48,000,000 | **56** | 56 | 1.00x |
 | calls | 40,000,000 | **155** | 183 | 1.18x |
-| crc32 | 600,000 | **209** | 245 | 1.17x |
+| crc32 | 600,000 | **209** | 241 | 1.15x |
 | fib | 1,300 | **141** | 219 | 1.55x |
-| globals | 10,000,000 | **47** | 187 | 3.98x |
+| globals | 10,000,000 | **47** | 189 | 4.02x |
 | ifexpr | 60,000,000 | **68** | 69 | 1.01x |
-| loops | 14,000,000 | **118** | 20 | 0.17x |
-| matmul | 300,000 | **48** | 238 | 4.96x |
-| sieve | 660,000 | **191** | 366 | 1.92x |
-| sort | 550,000 | **123** | 267 | 2.17x |
+| loops | 14,000,000 | **118** | 19 | 0.16x |
+| matmul | 300,000 | **48** | 161 | 3.35x |
+| sieve | 660,000 | **191** | 370 | 1.94x |
+| sort | 550,000 | **123** | 222 | 1.80x |
 | spill | 2,500,000 | **7** | 7 | 1.00x |
-| unsigned | 72,000,000 | **80** | 81 | 1.01x |
+| unsigned | 72,000,000 | **80** | 82 | 1.03x |
 
 Both configurations produced identical scaled exit codes for every case. For
 the scaled wrapper, `main` accumulates `int` return values; on

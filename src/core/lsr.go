@@ -81,7 +81,16 @@ func lsrFindLoops(fn *Function, cfg *CFG, dt *DominatorTree) []lsrLoop {
 		}
 		pt := pre.Instrs[len(pre.Instrs)-1]
 		lt := latch.Instrs[len(latch.Instrs)-1]
-		if pt == nil || pt.Op != OpBr || pt.Target != h {
+		preOK := false
+		if pt != nil {
+			switch pt.Op {
+			case OpBr:
+				preOK = pt.Target == h
+			case OpCondBr:
+				preOK = pt.True == h || pt.False == h
+			}
+		}
+		if !preOK {
 			continue
 		}
 		if lt == nil || lt.Op != OpBr || lt.Target != h {
@@ -148,6 +157,89 @@ func matchInductionIndex(idx, iv *Value) (int64, bool) {
 		}
 	}
 	return 0, false
+}
+
+// lsrAffine describes a loop index expression that is affine in one
+// induction variable: coeff*iv + base + off, where base is a loop-invariant
+// integer value (or nil) and coeff/off are constants.
+type lsrAffine struct {
+	coeff int64
+	base  *Value
+	off   int64
+}
+
+func lsrParseAffine(v, iv *Value, blocks map[*Block]bool, depth int) (lsrAffine, bool) {
+	if v == nil || iv == nil || depth > 8 {
+		return lsrAffine{}, false
+	}
+	if v == iv {
+		return lsrAffine{coeff: 1}, true
+	}
+	if v.Kind == VConstInt {
+		return lsrAffine{off: v.Int}, true
+	}
+	if !valueDefinedInLoop(v, blocks) {
+		return lsrAffine{base: v}, true
+	}
+	if v.Def == nil || len(v.Def.Args) != 2 {
+		return lsrAffine{}, false
+	}
+	d := v.Def
+	switch d.Op {
+	case OpAdd, OpSub:
+		a, oka := lsrParseAffine(d.Args[0], iv, blocks, depth+1)
+		b, okb := lsrParseAffine(d.Args[1], iv, blocks, depth+1)
+		if !oka || !okb {
+			return lsrAffine{}, false
+		}
+		if d.Op == OpSub {
+			// Only constant/invariant offsets may be subtracted; subtracting
+			// another dynamic base or the induction itself is left alone.
+			if b.coeff != 0 || b.base != nil {
+				return lsrAffine{}, false
+			}
+			return lsrAffine{coeff: a.coeff, base: a.base, off: a.off - b.off}, true
+		}
+		base := a.base
+		if b.base != nil {
+			if base != nil && base != b.base {
+				return lsrAffine{}, false
+			}
+			base = b.base
+		}
+		return lsrAffine{coeff: a.coeff + b.coeff, base: base, off: a.off + b.off}, true
+	case OpMul:
+		a, oka := lsrParseAffine(d.Args[0], iv, blocks, depth+1)
+		b, okb := lsrParseAffine(d.Args[1], iv, blocks, depth+1)
+		if !oka || !okb {
+			return lsrAffine{}, false
+		}
+		var form lsrAffine
+		var k int64
+		switch {
+		case a.base == nil && b.base == nil && b.coeff == 0:
+			form, k = a, b.off
+		case a.base == nil && b.base == nil && a.coeff == 0:
+			form, k = b, a.off
+		default:
+			return lsrAffine{}, false
+		}
+		if form.base != nil {
+			return lsrAffine{}, false
+		}
+		return lsrAffine{coeff: form.coeff * k, off: form.off * k}, true
+	case OpShl:
+		a, oka := lsrParseAffine(d.Args[0], iv, blocks, depth+1)
+		if !oka || a.base != nil || d.Args[1] == nil || d.Args[1].Kind != VConstInt {
+			return lsrAffine{}, false
+		}
+		k := d.Args[1].Int
+		if k < 0 || k >= 32 {
+			return lsrAffine{}, false
+		}
+		return lsrAffine{coeff: a.coeff << uint(k), off: a.off << uint(k)}, true
+	}
+	return lsrAffine{}, false
 }
 
 func lsrValueKey(b *Value) string {
@@ -240,14 +332,21 @@ func runLSR(fn *Function) bool {
 				continue
 			}
 			ud := upd.Def
-			if ud.Op != OpAdd || upd.Block == nil || !lp.blocks[upd.Block] {
+			if (ud.Op != OpAdd && ud.Op != OpSub) || upd.Block == nil || !lp.blocks[upd.Block] {
 				continue
 			}
 			var step *Value
-			if ud.Args[0] == in.Result {
-				step = ud.Args[1]
-			} else if ud.Args[1] == in.Result {
-				step = ud.Args[0]
+			if ud.Op == OpAdd {
+				if ud.Args[0] == in.Result {
+					step = ud.Args[1]
+				} else if ud.Args[1] == in.Result {
+					step = ud.Args[0]
+				}
+			} else if ud.Args[0] == in.Result && ud.Args[1] != nil && ud.Args[1].Kind == VConstInt {
+				// Decrementing induction: replace `iv - C` with step -C.
+				nc := fn.newValue(VConstInt, in.Result.Type, "")
+				nc.Int = canonicalInt64(-ud.Args[1].Int, in.Result.Type)
+				step = nc
 			}
 			if step == nil || step.Type == nil || !step.Type.IsInt() || valueDefinedInLoop(step, lp.blocks) {
 				continue
@@ -258,6 +357,8 @@ func runLSR(fn *Function) bool {
 			continue
 		}
 		// Pointer phis shared by identical (base, leading indices, induction).
+		preCond := len(lp.preheader.Instrs) > 0 &&
+			lp.preheader.Instrs[len(lp.preheader.Instrs)-1].Op == OpCondBr
 		ptrPhis := map[string]*Value{}
 		for _, b := range fn.Blocks {
 			if !lp.blocks[b] {
@@ -283,8 +384,28 @@ func runLSR(fn *Function) bool {
 				}
 				last := in.Args[len(in.Args)-1]
 				for _, ind := range inds {
-					off, ok := matchInductionIndex(last, ind.phi.Result)
-					if !ok {
+					aff, aok := lsrParseAffine(last, ind.phi.Result, lp.blocks, 0)
+					if !aok || aff.coeff <= 0 {
+						continue
+					}
+					ivType := ind.phi.Result.Type
+					if aff.base != nil {
+						if aff.base.Type == nil || !aff.base.Type.IsInt() || !aff.base.Type.Equal(ivType) {
+							continue
+						}
+					}
+					if ivType.Bits < 64 {
+						maxCoeff := (int64(1) << uint(ivType.Bits-1)) - 1
+						if aff.coeff > maxCoeff {
+							continue
+						}
+					}
+					// A conditional condition-block preheader often serves as
+					// the loop guard; only take the new affine-dynamic/scaled
+					// forms there. Plain induction addresses are handled when
+					// the preheader is an unconditional branch, avoiding extra
+					// live pointer registers in small guarded loops.
+					if preCond && aff.base == nil && aff.coeff == 1 {
 						continue
 					}
 					var keyB []byte
@@ -295,25 +416,91 @@ func runLSR(fn *Function) bool {
 					}
 					keyB = append(keyB, '|')
 					keyB = append(keyB, lsrValueKey(ind.phi.Result)...)
+					keyB = append(keyB, '|')
+					keyB = append(keyB, fmt.Sprintf("c%x", aff.coeff)...)
+					keyB = append(keyB, '|')
+					keyB = append(keyB, lsrValueKey(aff.base)...)
+					keyB = append(keyB, '|')
+					keyB = append(keyB, in.Result.Type.String()...)
 					key := string(keyB)
 					ptrPhi := ptrPhis[key]
 					if ptrPhi == nil {
 						ptrType := in.Result.Type
 						ptrPhi = fn.newValue(VReg, ptrType, "")
-						// Initial pointer in the preheader, using the induction's
-						// preheader value as the index.
+						// Initial pointer in the preheader: base + coeff*init.
+						var initExpr *Value
+						if aff.coeff == 1 {
+							if aff.base == nil {
+								initExpr = ind.init
+							} else if ind.init.Kind == VConstInt && ind.init.Int == 0 {
+								initExpr = aff.base
+							} else {
+								r := fn.newValue(VReg, ivType, "")
+								add := &Instr{Op: OpAdd, Args: []*Value{aff.base, ind.init}, Result: r, Line: in.Line}
+								r.Def = add
+								r.Block = lp.preheader
+								insertBeforeTerminator(lp.preheader, add)
+								initExpr = r
+							}
+						} else {
+							var scaled *Value
+							if ind.init.Kind == VConstInt {
+								if v := ind.init.Int * aff.coeff; v != 0 {
+									scaled = intConstValue(fn, ivType, v)
+								}
+							} else {
+								coeffVal := intConstValue(fn, ivType, aff.coeff)
+								r := fn.newValue(VReg, ivType, "")
+								mul := &Instr{Op: OpMul, Args: []*Value{ind.init, coeffVal}, Result: r, Line: in.Line}
+								r.Def = mul
+								r.Block = lp.preheader
+								insertBeforeTerminator(lp.preheader, mul)
+								scaled = r
+							}
+							if aff.base == nil {
+								if scaled != nil {
+									initExpr = scaled
+								} else {
+									initExpr = intConstValue(fn, ivType, 0)
+								}
+							} else if scaled == nil {
+								initExpr = aff.base
+							} else {
+								r := fn.newValue(VReg, ivType, "")
+								add := &Instr{Op: OpAdd, Args: []*Value{aff.base, scaled}, Result: r, Line: in.Line}
+								r.Def = add
+								r.Block = lp.preheader
+								insertBeforeTerminator(lp.preheader, add)
+								initExpr = r
+							}
+						}
 						initArgs := make([]*Value, len(in.Args))
 						copy(initArgs[:len(in.Args)-1], in.Args[:len(in.Args)-1])
-						initArgs[len(in.Args)-1] = ind.init
+						initArgs[len(in.Args)-1] = initExpr
 						initRes := fn.newValue(VReg, ptrType, "")
-						initIn := &Instr{Op: OpGEP, Args: initArgs, Result: initRes}
+						initIn := &Instr{Op: OpGEP, Args: initArgs, Result: initRes, Line: in.Line}
 						initRes.Def = initIn
 						initRes.Block = lp.preheader
 						insertBeforeTerminator(lp.preheader, initIn)
 
-						// Pointer increment in the latch: gep ptrPhi, step.
+						// Pointer increment in the latch: gep ptrPhi, step*coeff.
+						advance := ind.step
+						if aff.coeff != 1 {
+							if ind.step.Kind == VConstInt {
+								advance = intConstValue(fn, ind.step.Type, ind.step.Int*aff.coeff)
+							} else {
+								stepType := ind.step.Type
+								coeffVal := intConstValue(fn, stepType, aff.coeff)
+								r := fn.newValue(VReg, stepType, "")
+								mul := &Instr{Op: OpMul, Args: []*Value{ind.step, coeffVal}, Result: r, Line: in.Line}
+								r.Def = mul
+								r.Block = lp.preheader
+								insertBeforeTerminator(lp.preheader, mul)
+								advance = r
+							}
+						}
 						updRes := fn.newValue(VReg, ptrType, "")
-						updIn := &Instr{Op: OpGEP, Args: []*Value{ptrPhi, ind.step}, Result: updRes}
+						updIn := &Instr{Op: OpGEP, Args: []*Value{ptrPhi, advance}, Result: updRes, Line: in.Line}
 						updRes.Def = updIn
 						updRes.Block = lp.latch
 						insertBeforeTerminator(lp.latch, updIn)
@@ -335,11 +522,11 @@ func runLSR(fn *Function) bool {
 						continue
 					}
 					changed = true
-					if off == 0 {
+					if aff.off == 0 {
 						repl[in.Result] = ptrPhi
 					} else {
 						offVal := fn.newValue(VConstInt, I64, "")
-						offVal.Int = off
+						offVal.Int = aff.off
 						in.Args = []*Value{ptrPhi, offVal}
 					}
 					break
