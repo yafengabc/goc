@@ -310,6 +310,22 @@ __goc_iat_thunk_GetCurrentProcessId:
   机制下可正常增长，PE 可执行和 COFF 对象链接路径都实际运行通过。
 - 测试：`corex64_test.go` 构造 >12KB 栈帧并读写首/尾/中部元素，验证退出码。
 
+## M2 Windows PE 入口：argc / argv
+
+- 当 `main` 声明了参数时，PE `_start` 不再传 0，而是调用生成的
+  `__goc_core_get_args` 帮助函数：调用 kernel32 `GetCommandLineA`，按空格/Tab
+  分割参数，双引号分组并去掉引号，把参数复制到 `.bss` 缓冲区，构造以 NULL 结尾的
+  `argv` 指针表；通过 `eax=argc`、`rdx=argv` 返回，`_start` 再按 Win64 ABI 放入
+  `rcx/rdx`，第三个参数 envp 置 0 后调用 `main`。
+- 帮助函数只在 main 带参数时生成（同时导入 `GetCommandLineA, kernel32`）；无参数
+  main 保持原来的零参数入口。缓冲区容量覆盖 Windows 32K 命令行和 8193 个参数。
+- 可重定位对象模式：定义 main 的单元现在自身生成 `_start` 入口（库单元仍不生成），
+  这样通过 COFF 对象链接出的程序同样获得 argc/argv，链接器按 `_start` 选择入口。
+- 测试：PE 可执行路径验证带引号多参数与无参数分支；COFF 对象链接路径运行同一
+  程序；并调整对象测试以其入口符号 `_start` 或 `main` 为准。
+- 说明：当前解析覆盖空格/Tab 分隔和双引号分组，未完整实现 Windows
+  `CommandLineToArgvW` 的反斜杠转义规则。
+
 ## 9. 风险与控制
 
 - 最大风险是范围膨胀：每加一种 C 扩展/目标前先评估是否必须进入核心，优先做 goc/TinyOS

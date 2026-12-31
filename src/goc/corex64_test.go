@@ -339,6 +339,16 @@ func linkCoreObjectsAndExit(t *testing.T, srcs ...string) int {
 
 func linkCoreObjectsWithUnits(t *testing.T, sameUnit bool, srcs ...string) int {
 	t.Helper()
+	return linkCoreObjectsWithUnitsArgs(t, sameUnit, nil, srcs...)
+}
+
+func linkCoreObjectsWithArgs(t *testing.T, args []string, srcs ...string) int {
+	t.Helper()
+	return linkCoreObjectsWithUnitsArgs(t, false, args, srcs...)
+}
+
+func linkCoreObjectsWithUnitsArgs(t *testing.T, sameUnit bool, args []string, srcs ...string) int {
+	t.Helper()
 	dir := t.TempDir()
 	img := gocld.NewImage(gocld.TargetPE)
 	img.DeferUndefined(true)
@@ -348,8 +358,15 @@ func linkCoreObjectsWithUnits(t *testing.T, sameUnit bool, srcs ...string) int {
 			unit = "same"
 		}
 		asm, internals := coreRelocAsmInternalsForUnit(t, src, unit)
-		if strings.Contains(asm, "global _start") || strings.Contains(asm, "\n_start:") {
-			t.Fatalf("relocatable unit %d unexpectedly contains _start:\n%s", i, asm)
+		hasStart := strings.Contains(asm, "global _start") || strings.Contains(asm, "\n_start:")
+		if strings.Contains(src, "main(") {
+			// The unit defining main carries the PE entry stub (and argc/argv
+			// setup when needed) so linking it picks _start as the entry point.
+			if !hasStart {
+				t.Fatalf("relocatable main unit %d lacks _start:\n%s", i, asm)
+			}
+		} else if hasStart {
+			t.Fatalf("relocatable library unit %d unexpectedly contains _start:\n%s", i, asm)
 		}
 		objPath := filepath.Join(dir, fmt.Sprintf("u%d.o", i))
 		if _, err := goa.AssembleObject(asm, objPath, false, goa.AssembleOpts{InternalSyms: internals}); err != nil {
@@ -368,11 +385,14 @@ func linkCoreObjectsWithUnits(t *testing.T, sameUnit bool, srcs ...string) int {
 	}
 	img.Subsystem = 3
 	img.Entry = "main"
+	if _, ok := img.Syms["_start"]; ok {
+		img.Entry = "_start"
+	}
 	exe := filepath.Join(dir, "linked.exe")
 	if _, err := gocld.LinkObject(img, nil, exe, false); err != nil {
 		t.Fatalf("LinkObject: %v", err)
 	}
-	cmd := exec.Command(exe)
+	cmd := exec.Command(exe, args...)
 	err := cmd.Run()
 	if err == nil {
 		return 0
@@ -553,6 +573,54 @@ int main(void) { return big(20); }`
 		if got := linkCoreObjectsAndExit(t, src); got != 82 {
 			t.Fatalf("large-frame object exit = %d, want 82", got)
 		}
+	}
+}
+
+func coreRunArgsExit(t *testing.T, src string, args []string, want int) {
+	t.Helper()
+	asm := coreAsmFor(t, src)
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "prog.exe")
+	if _, err := goa.AssembleWithObject(asm, nil, exe, false); err != nil {
+		t.Fatalf("goa assemble: %v\n%s", err, asm)
+	}
+	if runtime.GOOS != "windows" {
+		return
+	}
+	cmd := exec.Command(exe, args...)
+	err := cmd.Run()
+	got := 0
+	if err != nil {
+		if ee, ok := err.(*exec.ExitError); ok {
+			got = ee.ExitCode()
+		} else if cmd.ProcessState != nil {
+			got = cmd.ProcessState.ExitCode()
+		} else {
+			t.Fatalf("running %s: %v", exe, err)
+		}
+	}
+	if got != want {
+		t.Fatalf("args %v: exit code = %d, want %d\n%s", args, got, want, asm)
+	}
+}
+
+func TestCoreX64ArgcArgv(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Win32 command-line execution is Windows-only")
+	}
+	src := `
+int main(int argc, char **argv) {
+    if (argc < 3) return 1;
+    if (argv[1][0] != 'h') return 2;
+    if (argv[2][0] != 'w') return 3;
+    if (argv[2][6] != 'x') return 4;
+    return 7;
+}`
+	args := []string{"hello", "world x"}
+	coreRunArgsExit(t, src, args, 7)
+	coreRunArgsExit(t, src, nil, 1)
+	if got := linkCoreObjectsWithArgs(t, args, src); got != 7 {
+		t.Fatalf("object argc/argv exit = %d, want 7", got)
 	}
 }
 
