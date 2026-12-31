@@ -745,6 +745,14 @@ __goc_iat_thunk_GetCurrentProcessId:
     call/inline asm/volatile 清空，收敛后把 load 替换为所有路径一致的存储值；
     只转发非指针标量以保持指针键稳定。`globals` 279→228 B，总 `.text`
     2889→2838 B（与 clang `-Os` 2720 B 仅差 4%）
+  - SROA（`src/core/sroa.go`）：`ScalarReplaceAllocas` 在 `PromoteAllocas`
+    之前把 ≤64 字节、地址未逃逸、按常量偏移访问且不重叠的局部 struct/array
+    拆成每个已访问标量字段一个 scalar alloca（偏移/对齐/大小全部查
+    `TargetInfo`，支持 32/64 位布局），随后由 mem2reg 提升为 SSA。动态索引、
+    volatile、部分重叠/类型双关、未对齐字段、传参/存储地址逃逸均保守放弃；
+    原聚合 alloca 与地址计算由后续 DCE 删除。toscc 12 例无局部聚合访问，
+    `.text` 保持 2838 B；新增核心/端到端测试验证局部 struct 字段全部消成 SSA
+    且运行结果正确
 - 测试：`TestCoreX64RegisterAllocationPressure` 在 PE 与 COFF 对象路径运行
   12 个整数和 12 个 double 的循环轮换 phi（强制 GPR/XMM 压力与 spill）、
   跨调用浮点值保活及 helper 调用，结果 42；`TestSimplifyConditionsGVNAndDCE`、
@@ -759,11 +767,14 @@ __goc_iat_thunk_GetCurrentProcessId:
   `TestSimplifyTrivialPhiSameValue`、`TestSimplifyLinearize`、
   `TestSimplifyDiamondSelect`、`TestPruneUnreachableFunctions`、
   `TestSimplifyMergeLinearBlocks`、`TestSimplifyCFGMemoryForwarding`、
-  `TestSimplifyCFGMemoryCallBarrier`
+  `TestSimplifyCFGMemoryCallBarrier`、`TestSROASplitsStructFields`、
+  `TestSROAUsesTargetLayout`、`TestSROARejectsDynamicIndex`、
+  `TestSROARejectsPartialOverlap`、`TestSROARejectsEscapingAddress`、
+  `TestSROARejectsMisalignedField`
   校验条件折叠、常量代数化简、常量 cast 折叠、有符号 2 次幂 div/rem、窄扩展
   折叠、trunc 前冗余 mask、平凡 phi 折叠、仿射线性式规范化、菱形选择
   if-conversion、不可达函数裁剪（含全局函数指针保活）、线性块合并、
-  跨块存储值转发与调用屏障、GEP 索引扩展折叠、
+  跨块存储值转发与调用屏障、SROA 字段拆分/目标布局/保守拒绝、GEP 索引扩展折叠、
   CFG 常分支/phi 修剪、简单函数内联、LSR（含窄无符号回绕跳过）、存储转发/DSE
   （含别名与调用屏障）、GVN、DCE 与循环不变量外提；x64 端到端
   `TestCoreX64LoopStrengthReductionUnsignedWrap` 验证无符号 32 位回绕循环
@@ -771,6 +782,8 @@ __goc_iat_thunk_GetCurrentProcessId:
   `TestCoreX64LinearExpression` 验证仿射表达式运行结果，
   `TestCoreX64DiamondSelect` 验证条件选择运行结果，
   `TestCoreX64PromotesScalarAllocas` 接受提升后经 if-conversion 产生的 select，
+  `TestCoreX64SROAPromotesLocalStructFields` 验证局部 struct 字段经 SROA +
+  mem2reg 后无 alloca/load/store 且运行正确，
   `TestCoreX64BitFields` 回归验证位域复合赋值，
   `TestCoreX64BranchFallthrough` 校验简单循环只剩回边一条无条件跳转；
   goa `isa_test.go` 校验 `movzx/movsx` 字节寄存器编码；全量

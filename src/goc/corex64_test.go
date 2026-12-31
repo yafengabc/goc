@@ -1544,6 +1544,61 @@ int main(void) { return pick(1); }`)
 	_ = phis + selects
 }
 
+func TestCoreX64SROAPromotesLocalStructFields(t *testing.T) {
+	prog, err := parseCoreModule(t, `
+struct Pair { int a; long long b; };
+static int sum_pair(int x) {
+    struct Pair p;
+    p.a = x + 1;
+    p.b = (long long)x * 3;
+    return p.a + (int)p.b;
+}
+int main(void) { return sum_pair(9); }`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod, err := GenCoreModule(prog, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	aggregateAllocas := 0
+	for _, fn := range mod.Functions {
+		for _, b := range fn.Blocks {
+			for _, in := range b.Instrs {
+				if in.Op == core.OpAlloca && in.AllocType != nil && in.AllocType.IsAggregate() {
+					aggregateAllocas++
+				}
+			}
+		}
+	}
+	if aggregateAllocas == 0 {
+		t.Fatal("test source did not produce aggregate allocas")
+	}
+	asm, err := EmitCoreX64(mod)
+	if err != nil {
+		t.Fatalf("EmitCoreX64: %v", err)
+	}
+	afterAlloca, afterMem := 0, 0
+	for _, fn := range mod.Functions {
+		for _, b := range fn.Blocks {
+			for _, in := range b.Instrs {
+				switch in.Op {
+				case core.OpAlloca:
+					afterAlloca++
+				case core.OpLoad, core.OpStore:
+					afterMem++
+				}
+			}
+		}
+	}
+	if afterAlloca != 0 || afterMem != 0 {
+		t.Errorf("aggregate memory ops survived SROA+mem2reg: alloca=%d mem=%d", afterAlloca, afterMem)
+	}
+	if got := assembleAndExitCode(t, asm); got != 37 {
+		t.Fatalf("exit = %d, want 37", got)
+	}
+}
+
 func TestCoreX64ExternalImportCall(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Win32 import execution is Windows-only")

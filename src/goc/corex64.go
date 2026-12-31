@@ -89,6 +89,11 @@ func EmitCoreX64WithOptions(m *core.Module, opts CoreX64Options) (string, error)
 	if err := m.Verify(); err != nil {
 		return "", fmt.Errorf("core IR verification failed: %w", err)
 	}
+	// Split small non-escaping aggregate allocas into scalar field allocas
+	// before mem2reg so local struct/array fields can become SSA values too.
+	if err := core.ScalarReplaceAllocas(m); err != nil {
+		return "", fmt.Errorf("core SROA: %w", err)
+	}
 	// Run the scalar mem2reg pass before lowering. Codegen then sees SSA
 	// phis instead of alloca/load/store traffic; array/escaped allocas remain
 	// in memory. The pass is idempotent on already-promoted modules.
