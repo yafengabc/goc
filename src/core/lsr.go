@@ -199,10 +199,11 @@ func lsrIndexSafe(t *Type, ti *TargetInfo) bool {
 	return t.Signed || t.Bits >= ptrBits
 }
 
-func runLSR(fn *Function) {
+func runLSR(fn *Function) bool {
 	if fn == nil {
-		return
+		return false
 	}
+	changed := false
 	cfg := BuildCFG(fn)
 	dt := Dominators(fn, cfg)
 	loops := lsrFindLoops(fn, cfg, dt)
@@ -333,6 +334,7 @@ func runLSR(fn *Function) {
 					if !ptrPhi.Type.Equal(in.Result.Type) {
 						continue
 					}
+					changed = true
 					if off == 0 {
 						repl[in.Result] = ptrPhi
 					} else {
@@ -373,4 +375,5 @@ func runLSR(fn *Function) {
 			}
 		}
 	}
+	return changed
 }

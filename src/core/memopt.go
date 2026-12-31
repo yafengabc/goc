@@ -97,12 +97,13 @@ func memoryPtrKey(v *Value, resolve func(*Value) *Value) string {
 	return typ + "|" + simplifyValueKey(v, resolve)
 }
 
-func runMemoryOpt(fn *Function, repl map[*Value]*Value, resolve func(*Value) *Value) {
+func runMemoryOpt(fn *Function, repl map[*Value]*Value, resolve func(*Value) *Value) bool {
 	if fn == nil {
-		return
+		return false
 	}
 	removedStores := map[*Instr]bool{}
 	anyRemoved := false
+	changed := false
 	for _, b := range fn.Blocks {
 		if b == nil {
 			continue
@@ -136,6 +137,7 @@ func runMemoryOpt(fn *Function, repl map[*Value]*Value, resolve func(*Value) *Va
 					}
 					if val != nil {
 						repl[in.Result] = val
+						changed = true
 						// Forwarded load needs no memory access, so it does not
 						// make earlier stores observable.
 						continue
@@ -201,6 +203,7 @@ func runMemoryOpt(fn *Function, repl map[*Value]*Value, resolve func(*Value) *Va
 		}
 	}
 	if anyRemoved {
+		changed = true
 		for _, b := range fn.Blocks {
 			if b == nil {
 				continue
@@ -215,4 +218,5 @@ func runMemoryOpt(fn *Function, repl map[*Value]*Value, resolve func(*Value) *Va
 			b.Instrs = out
 		}
 	}
+	return changed
 }

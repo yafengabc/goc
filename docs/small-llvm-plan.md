@@ -733,6 +733,12 @@ __goc_iat_thunk_GetCurrentProcessId:
     alloca 的函数若含调用只 `push/pop rbp` 对齐栈，否则完全省略
     push/mov/sub/restore 帧序言，使用 `push rbp` 但不改 rbp 时也省去
     `mov rbp,rsp`/`mov rsp,rbp`。总 `.text` 3017→2889 B（每个小函数省 4–12 B）
+  - 优化驱动化：`Simplify` 拆成返回 changed 的独立子 pass（`foldScalarPass`、
+    `foldNarrowExtends`、`runSignedPow2DivMod`、`runMemoryOpt`、`runGVN`、
+    `runLICM`、`runLinearize`、`foldTrivialPhis`、`foldDiamondSelect`、
+    `simplifyCFG`、`runLSR`、`runDCE` 等），按函数循环到不动点（有上限），
+    每个改写 pass 后应用替换表；x64 后端不再写死额外 3 轮 Simplify。
+    `PassManager` 仍对每个模块 pass 自动 Verify
 - 测试：`TestCoreX64RegisterAllocationPressure` 在 PE 与 COFF 对象路径运行
   12 个整数和 12 个 double 的循环轮换 phi（强制 GPR/XMM 压力与 spill）、
   跨调用浮点值保活及 helper 调用，结果 42；`TestSimplifyConditionsGVNAndDCE`、

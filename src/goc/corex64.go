@@ -107,11 +107,6 @@ func EmitCoreX64WithOptions(m *core.Module, opts CoreX64Options) (string, error)
 			return "", fmt.Errorf("core simplify after inline: %w", err)
 		}
 	}
-	for pass := 0; pass < 3; pass++ {
-		if err := core.Simplify(m); err != nil {
-			return "", fmt.Errorf("core simplify fixed point: %w", err)
-		}
-	}
 	if !opts.Relocatable {
 		core.PruneUnreachableFunctions(m)
 		if err := m.Verify(); err != nil {

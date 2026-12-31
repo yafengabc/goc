@@ -7,23 +7,25 @@ import (
 	"strings"
 )
 
-// Simplify runs a small SSA scalar simplification pass:
+// Simplify runs the core scalar optimization pipeline to a fixed point per
+// function. Each sub-pass is an independent helper returning whether it
+// changed the IR:
 //
-//   - folds boolean comparisons of the form `icmp ne (zext i1 %x), 0` to %x
-//     (the pattern produced by lowering C conditions through an i32 boolean)
-//   - folds selects with constant conditions
-//   - folds integer constants and algebraic identities, strength-reduces
-//     multiply/unsigned divide/remainder by powers of two
-//   - folds redundant extension casts in GEP indices
-//   - basic-block store-to-load forwarding and dead store elimination with
-//     conservative global/alloca root alias analysis
-//   - dominator-scoped GVN for pure scalar/address expressions and
-//     non-volatile loads (loads are invalidated by stores, calls and asm)
-//   - natural-loop LICM for pure non-trapping instructions
-//   - loop strength reduction for GEPs driven by simple counted inductions
-//   - removes dead pure instructions transitively and drops their values
+//   - foldScalarPass: boolean/compare/select/cast constant folding, integer
+//     algebraic identities and power-of-two strength reduction
+//   - foldNarrowExtends / foldTruncCasts / runSignedPow2DivMod
+//   - foldGEPIndexExts: redundant extension folding in GEP indices
+//   - runMemoryOpt: local store-to-load forwarding and dead store elimination
+//   - runGVN: dominator-scoped expression/load value numbering
+//   - runLICM: natural-loop invariant code motion
+//   - runLinearize: affine linear expression normalization
+//   - foldTrivialPhis / foldDiamondSelect / simplifyCFG: phi/select/CFG cleanup
+//     and linear block merging
+//   - runLSR: pointer induction strength reduction
+//   - runDCE: transitive dead pure instruction elimination
 //
-// The pass preserves types and the CFG; it is intended to run after
+// Sub-passes are driven until no change (bounded), unlike a single linear
+// walk. The pipeline may change the CFG and is intended to run after
 // PromoteAllocas and before the target back end.
 func Simplify(m *Module) error {
 	if m == nil {
@@ -413,24 +415,8 @@ func foldIntCast(op Opcode, src, dst *Type, v int64) (int64, bool) {
 	return 0, false
 }
 
-func simplifyFunction(fn *Function) error {
-	repl := map[*Value]*Value{}
-	var resolve func(*Value) *Value
-	resolve = func(v *Value) *Value {
-		seen := 0
-		for v != nil {
-			r := repl[v]
-			if r == nil || r == v {
-				return v
-			}
-			v = r
-			seen++
-			if seen > 64 {
-				return v
-			}
-		}
-		return v
-	}
+func foldScalarPass(fn *Function, repl map[*Value]*Value, resolve func(*Value) *Value) bool {
+	changed := false
 	for _, b := range fn.Blocks {
 		for _, in := range b.Instrs {
 			if in == nil {
@@ -449,12 +435,21 @@ func simplifyFunction(fn *Function) error {
 				if len(in.Args) == 1 && in.Args[0] != nil && in.Args[0].Kind == VConstInt {
 					if v, ok := foldIntCast(in.Op, in.Args[0].Type, in.Result.Type, in.Args[0].Int); ok {
 						repl[in.Result] = intConstValue(fn, in.Result.Type, v)
+						changed = true
 					}
 				}
 			case OpAdd, OpSub, OpMul, OpUDiv, OpSDiv, OpURem, OpSRem,
 				OpShl, OpLShr, OpAShr, OpAnd, OpOr, OpXor:
+				oldOp := in.Op
+				var old0, old1 *Value
+				if len(in.Args) == 2 {
+					old0, old1 = in.Args[0], in.Args[1]
+				}
 				if v := simplifyIntBinary(fn, in); v != nil {
 					repl[in.Result] = v
+					changed = true
+				} else if in.Op != oldOp || (len(in.Args) == 2 && (in.Args[0] != old0 || in.Args[1] != old1)) {
+					changed = true
 				}
 			case OpICmp:
 				if len(in.Args) != 2 || !in.Result.Type.Equal(I1) {
@@ -464,6 +459,7 @@ func simplifyFunction(fn *Function) error {
 					in.Args[0].Kind == VConstInt && in.Args[1].Kind == VConstInt && in.Args[0].Type != nil {
 					if v, ok := foldICmpConst(in.Pred, in.Args[0].Type, in.Args[0].Int, in.Args[1].Int); ok {
 						repl[in.Result] = intConstValue(fn, I1, v)
+						changed = true
 						continue
 					}
 				}
@@ -474,23 +470,26 @@ func simplifyFunction(fn *Function) error {
 						v = 1
 					}
 					repl[in.Result] = intConstValue(fn, I1, v)
+					changed = true
 					continue
 				}
 				if in.Pred == CmpNe {
 					if src := zextI1Source(in.Args[0]); src != nil && isZeroIntConst(in.Args[1]) {
 						repl[in.Result] = src
+						changed = true
 					} else if src := zextI1Source(in.Args[1]); src != nil && isZeroIntConst(in.Args[0]) {
 						repl[in.Result] = src
+						changed = true
 					} else if in.Args[0] != nil && in.Args[0].Type != nil && in.Args[0].Type.Equal(I1) && isZeroIntConst(in.Args[1]) {
-						// icmp ne i1 %x, false -> %x
 						repl[in.Result] = in.Args[0]
+						changed = true
 					} else if in.Args[1] != nil && in.Args[1].Type != nil && in.Args[1].Type.Equal(I1) && isZeroIntConst(in.Args[0]) {
 						repl[in.Result] = in.Args[1]
+						changed = true
 					}
 				} else if in.Pred == CmpEq {
 					// icmp eq i1 %x, false -> !%x; when %x is an integer
-					// comparison, invert that comparison in place. This removes
-					// double compare materialization from C logical negation.
+					// comparison, invert that comparison in place.
 					var other *Value
 					if in.Args[0] != nil && in.Args[0].Type != nil && in.Args[0].Type.Equal(I1) && isZeroIntConst(in.Args[1]) {
 						other = in.Args[0]
@@ -501,6 +500,7 @@ func simplifyFunction(fn *Function) error {
 						if inv, ok := invertIntCmpPred(other.Def.Pred); ok {
 							in.Pred = inv
 							in.Args = []*Value{other.Def.Args[0], other.Def.Args[1]}
+							changed = true
 						}
 					}
 				}
@@ -514,139 +514,86 @@ func simplifyFunction(fn *Function) error {
 					} else {
 						repl[in.Result] = in.Args[2]
 					}
+					changed = true
 				}
 			}
 		}
 	}
-	applyRewrites := func() {
-		for _, b := range fn.Blocks {
-			for _, in := range b.Instrs {
-				if in == nil {
-					continue
-				}
-				for i, v := range in.Args {
-					if v != nil {
-						in.Args[i] = resolve(v)
-					}
-				}
-				if in.Indirect != nil {
-					in.Indirect = resolve(in.Indirect)
-				}
-				for i := range in.Incoming {
-					if in.Incoming[i].Value != nil {
-						in.Incoming[i].Value = resolve(in.Incoming[i].Value)
-					}
-				}
-			}
-		}
-	}
-	applyRewrites()
-	foldNarrowExtends(fn, repl)
-	foldTruncCasts(fn)
-	runSignedPow2DivMod(fn)
-	applyRewrites()
-	foldGEPIndexExts(fn)
-	runMemoryOpt(fn, repl, resolve)
-	applyRewrites()
-	foldGEPIndexExts(fn)
+	return changed
+}
 
-	// Dominator-tree scoped global value numbering for pure expressions.
-	// Identical casts/addressing/arithmetic that dominate a later occurrence
-	// are forwarded to the first one.
+func runGVN(fn *Function, repl map[*Value]*Value, resolve func(*Value) *Value) bool {
+	changed := false
 	cfg := BuildCFG(fn)
 	dt := Dominators(fn, cfg)
-	if dt != nil {
-		children := map[*Block][]*Block{}
-		for b, idom := range dt.IDom {
-			if b == fn.Entry || idom == nil {
+	if dt == nil {
+		return false
+	}
+	children := map[*Block][]*Block{}
+	for b, idom := range dt.IDom {
+		if b == fn.Entry || idom == nil {
+			continue
+		}
+		children[idom] = append(children[idom], b)
+	}
+	var visit func(b *Block, parentExpr, parentLoads map[string]*Value)
+	visit = func(b *Block, parentExpr, parentLoads map[string]*Value) {
+		avail := make(map[string]*Value, len(parentExpr))
+		for k, v := range parentExpr {
+			avail[k] = v
+		}
+		loads := make(map[string]*Value, len(parentLoads))
+		for k, v := range parentLoads {
+			loads[k] = v
+		}
+		for _, in := range b.Instrs {
+			if in == nil {
 				continue
 			}
-			children[idom] = append(children[idom], b)
-		}
-		var visit func(b *Block, parentExpr, parentLoads map[string]*Value)
-		visit = func(b *Block, parentExpr, parentLoads map[string]*Value) {
-			avail := make(map[string]*Value, len(parentExpr))
-			for k, v := range parentExpr {
-				avail[k] = v
-			}
-			loads := make(map[string]*Value, len(parentLoads))
-			for k, v := range parentLoads {
-				loads[k] = v
-			}
-			for _, in := range b.Instrs {
-				if in == nil {
-					continue
-				}
-				switch in.Op {
-				case OpLoad:
-					if in.Volatile {
-						loads = map[string]*Value{}
-						continue
-					}
-					if in.Result == nil || len(in.Args) != 1 || in.Args[0] == nil || repl[in.Result] != nil {
-						continue
-					}
-					key := "load|" + in.Result.Type.String() + "|" + simplifyValueKey(in.Args[0], resolve)
-					if prev := loads[key]; prev != nil && prev != in.Result {
-						repl[in.Result] = prev
-						continue
-					}
-					loads[key] = in.Result
-					continue
-				case OpStore, OpCall, OpInlineAsm:
-					// Any write/call/opaque asm may invalidate available loads.
+			switch in.Op {
+			case OpLoad:
+				if in.Volatile {
 					loads = map[string]*Value{}
 					continue
 				}
-				if in.Result == nil || repl[in.Result] != nil {
+				if in.Result == nil || len(in.Args) != 1 || in.Args[0] == nil || repl[in.Result] != nil {
 					continue
 				}
-				key, ok := gvnKey(in, resolve)
-				if !ok {
-					continue
-				}
-				if prev, exists := avail[key]; exists && prev != nil && prev != in.Result {
+				key := "load|" + in.Result.Type.String() + "|" + simplifyValueKey(in.Args[0], resolve)
+				if prev := loads[key]; prev != nil && prev != in.Result {
 					repl[in.Result] = prev
+					changed = true
 					continue
 				}
-				avail[key] = in.Result
+				loads[key] = in.Result
+				continue
+			case OpStore, OpCall, OpInlineAsm:
+				loads = map[string]*Value{}
+				continue
 			}
-			for _, child := range children[b] {
-				visit(child, avail, loads)
+			if in.Result == nil || repl[in.Result] != nil {
+				continue
 			}
+			key, ok := gvnKey(in, resolve)
+			if !ok {
+				continue
+			}
+			if prev, exists := avail[key]; exists && prev != nil && prev != in.Result {
+				repl[in.Result] = prev
+				changed = true
+				continue
+			}
+			avail[key] = in.Result
 		}
-		visit(fn.Entry, map[string]*Value{}, map[string]*Value{})
-	}
-	applyRewrites()
-	foldGEPIndexExts(fn)
-	runLICM(fn, cfg, dt)
-	runLinearize(fn, repl)
-	applyRewrites()
-	for round := 0; round < 16; round++ {
-		phiChanged := foldTrivialPhis(fn, repl, resolve)
-		selChanged := foldDiamondSelect(fn, repl)
-		if phiChanged || selChanged {
-			applyRewrites()
-		}
-		beforeBlocks := len(fn.Blocks)
-		beforeInstrs := 0
-		for _, b := range fn.Blocks {
-			beforeInstrs += len(b.Instrs)
-		}
-		if err := simplifyCFG(fn); err != nil {
-			return err
-		}
-		afterInstrs := 0
-		for _, b := range fn.Blocks {
-			afterInstrs += len(b.Instrs)
-		}
-		if !phiChanged && !selChanged && beforeBlocks == len(fn.Blocks) && beforeInstrs == afterInstrs {
-			break
+		for _, child := range children[b] {
+			visit(child, avail, loads)
 		}
 	}
-	runLSR(fn)
+	visit(fn.Entry, map[string]*Value{}, map[string]*Value{})
+	return changed
+}
 
-	// Count uses and transitively remove dead pure instructions.
+func runDCE(fn *Function) bool {
 	uses := map[*Value]int{}
 	for _, b := range fn.Blocks {
 		for _, in := range b.Instrs {
@@ -710,25 +657,133 @@ func simplifyFunction(fn *Function) error {
 			decr(inc.Value)
 		}
 	}
-	if len(removed) > 0 {
-		for _, b := range fn.Blocks {
-			out := b.Instrs[:0]
-			for _, in := range b.Instrs {
-				if in != nil && removed[in] {
-					continue
-				}
-				out = append(out, in)
-			}
-			b.Instrs = out
-		}
-		outVals := fn.Values[:0]
-		for _, v := range fn.Values {
-			if v != nil && removedVals[v] {
+	if len(removed) == 0 {
+		return false
+	}
+	for _, b := range fn.Blocks {
+		out := b.Instrs[:0]
+		for _, in := range b.Instrs {
+			if in != nil && removed[in] {
 				continue
 			}
-			outVals = append(outVals, v)
+			out = append(out, in)
 		}
-		fn.Values = outVals
+		b.Instrs = out
+	}
+	outVals := fn.Values[:0]
+	for _, v := range fn.Values {
+		if v != nil && removedVals[v] {
+			continue
+		}
+		outVals = append(outVals, v)
+	}
+	fn.Values = outVals
+	return true
+}
+
+func simplifyFunction(fn *Function) error {
+	repl := map[*Value]*Value{}
+	var resolve func(*Value) *Value
+	resolve = func(v *Value) *Value {
+		seen := 0
+		for v != nil {
+			r := repl[v]
+			if r == nil || r == v {
+				return v
+			}
+			v = r
+			seen++
+			if seen > 64 {
+				return v
+			}
+		}
+		return v
+	}
+	applyRewrites := func() {
+		for _, b := range fn.Blocks {
+			for _, in := range b.Instrs {
+				if in == nil {
+					continue
+				}
+				for i, v := range in.Args {
+					if v != nil {
+						in.Args[i] = resolve(v)
+					}
+				}
+				if in.Indirect != nil {
+					in.Indirect = resolve(in.Indirect)
+				}
+				for i := range in.Incoming {
+					if in.Incoming[i].Value != nil {
+						in.Incoming[i].Value = resolve(in.Incoming[i].Value)
+					}
+				}
+			}
+		}
+	}
+
+	for round := 0; round < 20; round++ {
+		changed := false
+		if foldScalarPass(fn, repl, resolve) {
+			changed = true
+			applyRewrites()
+		}
+		if foldNarrowExtends(fn, repl) {
+			changed = true
+			applyRewrites()
+		}
+		if foldTruncCasts(fn) {
+			changed = true
+		}
+		if runSignedPow2DivMod(fn) {
+			changed = true
+		}
+		if foldGEPIndexExts(fn) {
+			changed = true
+		}
+		if runMemoryOpt(fn, repl, resolve) {
+			changed = true
+			applyRewrites()
+		}
+		if runGVN(fn, repl, resolve) {
+			changed = true
+			applyRewrites()
+		}
+		if foldGEPIndexExts(fn) {
+			changed = true
+		}
+		if runLICM(fn) {
+			changed = true
+		}
+		if runLinearize(fn, repl) {
+			changed = true
+			applyRewrites()
+		}
+		for inner := 0; inner < 16; inner++ {
+			phiChanged := foldTrivialPhis(fn, repl, resolve)
+			selChanged := foldDiamondSelect(fn, repl)
+			if phiChanged || selChanged {
+				applyRewrites()
+			}
+			cfgChanged, err := simplifyCFG(fn)
+			if err != nil {
+				return err
+			}
+			if phiChanged || selChanged || cfgChanged {
+				changed = true
+			} else {
+				break
+			}
+		}
+		if runLSR(fn) {
+			changed = true
+		}
+		if runDCE(fn) {
+			changed = true
+		}
+		if !changed {
+			break
+		}
 	}
 	return nil
 }
@@ -803,7 +858,8 @@ func isIdentityIntExt(op Opcode, src, dst *Type) bool {
 // unsigned zext) in a GEP index carries no additional bits. GEP accepts any
 // integer index width, and the x64 backend reloads the canonical 64-bit value,
 // so the extension instruction can be dropped and become dead.
-func foldGEPIndexExts(fn *Function) {
+func foldGEPIndexExts(fn *Function) bool {
+	changed := false
 	for _, b := range fn.Blocks {
 		for _, in := range b.Instrs {
 			if in == nil || in.Op != OpGEP || len(in.Args) < 2 {
@@ -823,11 +879,15 @@ func foldGEPIndexExts(fn *Function) {
 					if src == nil || !isIdentityIntExt(d.Op, src.Type, a.Type) {
 						break
 					}
-					in.Args[i] = src
+					if in.Args[i] != src {
+						in.Args[i] = src
+						changed = true
+					}
 				}
 			}
 		}
 	}
+	return changed
 }
 
 func valueDefinedInLoop(v *Value, loop map[*Block]bool) bool {
@@ -876,10 +936,16 @@ func isHoistableInstr(in *Instr, loop map[*Block]bool) bool {
 // pure non-trapping SSA instructions. Loops are processed innermost first, so
 // an expression hoisted from an inner loop into an outer-loop preheader can be
 // hoisted again by the outer loop if its operands are invariant there too.
-func runLICM(fn *Function, cfg *CFG, dt *DominatorTree) {
-	if fn == nil || cfg == nil || dt == nil {
-		return
+func runLICM(fn *Function) bool {
+	if fn == nil {
+		return false
 	}
+	cfg := BuildCFG(fn)
+	dt := Dominators(fn, cfg)
+	if cfg == nil || dt == nil {
+		return false
+	}
+	changed := false
 	loopByHeader := map[*Block]map[*Block]bool{}
 	for _, b := range fn.Blocks {
 		for _, s := range cfg.Succs[b] {
@@ -956,6 +1022,7 @@ func runLICM(fn *Function, cfg *CFG, dt *DominatorTree) {
 					ph.Instrs = append(ph.Instrs[:len(ph.Instrs)-1], in, term)
 					in.Result.Block = ph
 					moved = true
+					changed = true
 				}
 				b.Instrs = kept
 			}
@@ -964,6 +1031,7 @@ func runLICM(fn *Function, cfg *CFG, dt *DominatorTree) {
 			}
 		}
 	}
+	return changed
 }
 
 func isTrivialBranchBlock(b *Block) (*Block, bool) {
@@ -1239,7 +1307,8 @@ func foldDiamondSelect(fn *Function, repl map[*Value]*Value) bool {
 	return false
 }
 
-func simplifyCFG(fn *Function) error {
+func simplifyCFG(fn *Function) (bool, error) {
+	anyChanged := false
 	for {
 		changed := false
 		// Fold constant terminators and same-target conditional branches.
@@ -1442,8 +1511,9 @@ func simplifyCFG(fn *Function) error {
 			}
 		}
 		if !changed {
-			return nil
+			return anyChanged, nil
 		}
+		anyChanged = true
 	}
 }
 

@@ -823,14 +823,18 @@ func TestSimplifyCFGConstantBranches(t *testing.T) {
 	if fn.BlockByName("else") != nil || fn.BlockByName("then") != nil {
 		t.Errorf("trivial/unreachable blocks survived:\n%s", fn.Dump())
 	}
-	if fn.BlockByName("merge") == nil {
-		t.Errorf("merge block was removed:\n%s", fn.Dump())
-	}
 	if n := countOps(fn, OpPhi); n != 0 {
 		t.Errorf("trivial phi survived: %d\n%s", n, fn.Dump())
 	}
-	ret := merge.Instrs[len(merge.Instrs)-1]
-	if ret == nil || ret.Op != OpRet || len(ret.Args) != 1 || ret.Args[0].Kind != VConstInt || ret.Args[0].Int != 10 {
+	var ret *Instr
+	for _, b := range fn.Blocks {
+		for _, in := range b.Instrs {
+			if in != nil && in.Op == OpRet {
+				ret = in
+			}
+		}
+	}
+	if ret == nil || len(ret.Args) != 1 || ret.Args[0].Kind != VConstInt || ret.Args[0].Int != 10 {
 		t.Errorf("return did not receive chosen phi value: %v\n%s", ret, fn.Dump())
 	}
 	if err := m.Verify(); err != nil {
