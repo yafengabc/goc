@@ -648,6 +648,9 @@ __goc_iat_thunk_GetCurrentProcessId:
   - CFG 清理：常量条件 `condbr`/`switch` 折叠为直接分支；空的无条件分支块
     线程化（含向带 phi 目标传播对应 incoming）；删除不可达块并按新 CFG 修剪
     phi incoming 与函数值表；`threadBlockEdge` 对冲突 incoming 保守放弃
+  - 小函数内联：`core.InlineSimpleCalls` 在 Simplify 之后、寄存器分配之前，将
+    单块、无调用、无 alloca、无 variadic、≤64 条指令的直接调用内联（映射参数、
+    克隆常量/全局与指令、返回值替换调用结果），有内联发生时再跑一次 Simplify
   - GEP 寻址折叠：常量索引直接编码为 `add base, imm`；比例 2/4/8 的变址使用
     `lea base, [base+idx*scale]`，避免 `imul+add`
   - 立即数操作与直接寻址：add/sub/and/or/xor/icmp/condbr 的 32 位立即数直接用
@@ -657,8 +660,9 @@ __goc_iat_thunk_GetCurrentProcessId:
   12 个整数和 12 个 double 的循环轮换 phi（强制 GPR/XMM 压力与 spill）、
   跨调用浮点值保活及 helper 调用，结果 42；`TestSimplifyConditionsGVNAndDCE`、
   `TestSimplifyAlgebraicAndConstants`、`TestSimplifyCFGConstantBranches`、
-  `TestSimplifyLICM` 校验条件折叠、常量代数化简、CFG 常分支/phi 修剪、GVN、
-  DCE 与循环不变量外提；全量 core/goc/frontend 测试通过。
+  `TestSimplifyLICM`、`TestInlineSimpleCalls` 校验条件折叠、常量代数化简、
+  CFG 常分支/phi 修剪、简单函数内联、GVN、DCE 与循环不变量外提；全量
+  core/goc/frontend 测试通过。
 - 基准对比（同一批无 libc 程序，预热后中位数）：
   - 初始分配前 → 当前：`sieve 603→269ms`、`compute 145→109ms`、
     `sort 366→79ms`、`fib 40→27ms`；`big` 体积 `31232→19456` 字节。
@@ -687,11 +691,11 @@ __goc_iat_thunk_GetCurrentProcessId:
     上仍大于 oldO2。
 - **速度**用 `bench_main` 包装并按每例选定的重复次数扩展到每配置约
   300–650ms（预热后 3 次中位数，消除进程启动噪声；单位 ms，越短越快）：
-  - 逐例 old / oldO2 / core：arith 337/312/237、calls 519/313/426、
-    crc32 454/312/424、fib 377/345/350、globals 392/324/300、
-    ifexpr 434/300/492、loops 645/322/477、matmul 439/364/330、
-    sieve 609/317/509、sort 513/304/474、spill 508/317/292、
-    unsigned 431/301/358。
+  - 逐例 old / oldO2 / core：arith 337/312/145、calls 519/313/253、
+    crc32 454/312/425、fib 377/345/352、globals 392/324/283、
+    ifexpr 434/300/416、loops 645/322/468、matmul 439/364/330、
+    sieve 609/317/504、sort 513/304/474、spill 508/317/248、
+    unsigned 431/301/357。
   - 重复次数分别为 48M/40M/600k/1300/10M/60M/14M/300k/660k/550k/2.5M/72M；
     三配置的 scaled 退出码逐例一致，结果也与 toscc 参考一致。
   - 新增常量代数化简后 `arith` 的常量表达式被折叠，core 236ms；`matmul`/

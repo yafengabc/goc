@@ -97,6 +97,13 @@ func EmitCoreX64WithOptions(m *core.Module, opts CoreX64Options) (string, error)
 	if err := core.Simplify(m); err != nil {
 		return "", fmt.Errorf("core simplify: %w", err)
 	}
+	if inlined, err := core.InlineSimpleCalls(m); err != nil {
+		return "", fmt.Errorf("core inline: %w", err)
+	} else if inlined {
+		if err := core.Simplify(m); err != nil {
+			return "", fmt.Errorf("core simplify after inline: %w", err)
+		}
+	}
 	g := &x64Gen{mod: m, ti: m.Target, relocatable: opts.Relocatable}
 	for _, fn := range m.Functions {
 		if fn != nil && !fn.External && fn.Name == "main" {

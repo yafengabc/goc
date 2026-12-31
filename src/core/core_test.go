@@ -736,6 +736,36 @@ func TestSimplifyConditionsGVNAndDCE(t *testing.T) {
 	}
 }
 
+func TestInlineSimpleCalls(t *testing.T) {
+	m := NewModule("inline", X86_64Windows())
+	callee, _ := m.NewFunction("add1", FuncOf(I32, []*Type{I32}, false), []string{"x"})
+	bc := NewBuilder(callee)
+	bc.Ret(bc.Add(callee.Params[0], bc.ConstInt(1, I32)))
+	mainFn, _ := m.NewFunction("main", FuncOf(I32, nil, false), nil)
+	bm := NewBuilder(mainFn)
+	res := bm.Call(callee, bm.ConstInt(41, I32))
+	bm.Ret(res)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	changed, err := InlineSimpleCalls(m)
+	if err != nil {
+		t.Fatalf("inline: %v", err)
+	}
+	if !changed {
+		t.Fatalf("inline reported no change")
+	}
+	if n := countOps(mainFn, OpCall); n != 0 {
+		t.Fatalf("call survived inline: %d\n%s", n, mainFn.Dump())
+	}
+	if n := countOps(mainFn, OpAdd); n != 1 {
+		t.Fatalf("inlined add missing: %d\n%s", n, mainFn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
 func TestSimplifyCFGConstantBranches(t *testing.T) {
 	m := NewModule("cfg", X86_64Windows())
 	fn, _ := m.NewFunction("f", FuncOf(I32, nil, false), nil)
