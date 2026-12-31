@@ -597,76 +597,72 @@ func runGVN(fn *Function, repl map[*Value]*Value, resolve func(*Value) *Value) b
 }
 
 func runDCE(fn *Function) bool {
-	uses := map[*Value]int{}
-	for _, b := range fn.Blocks {
-		for _, in := range b.Instrs {
-			if in == nil {
-				continue
-			}
-			for _, a := range in.Args {
-				if a != nil {
-					uses[a]++
-				}
-			}
-			if in.Indirect != nil {
-				uses[in.Indirect]++
-			}
-			for _, inc := range in.Incoming {
-				if inc.Value != nil {
-					uses[inc.Value]++
-				}
-			}
+	live := map[*Instr]bool{}
+	var markInstr func(in *Instr)
+	var markVal func(v *Value)
+	markVal = func(v *Value) {
+		if v == nil || v.Def == nil {
+			return
 		}
+		def := v.Def
+		if live[def] {
+			return
+		}
+		live[def] = true
+		markInstr(def)
 	}
-	removed := map[*Instr]bool{}
-	removedVals := map[*Value]bool{}
-	queue := make([]*Instr, 0)
-	enqueue := func(in *Instr) {
-		if in != nil && in.Result != nil && !removed[in] && isPureInstr(in) && uses[in.Result] == 0 {
-			queue = append(queue, in)
-		}
-	}
-	for _, b := range fn.Blocks {
-		for _, in := range b.Instrs {
-			enqueue(in)
-		}
-	}
-	for len(queue) > 0 {
-		in := queue[len(queue)-1]
-		queue = queue[:len(queue)-1]
-		if in == nil || removed[in] || in.Result == nil || uses[in.Result] != 0 || !isPureInstr(in) {
-			continue
-		}
-		removed[in] = true
-		removedVals[in.Result] = true
-		decr := func(v *Value) {
-			if v == nil {
-				return
-			}
-			if uses[v] > 0 {
-				uses[v]--
-			}
-			if uses[v] == 0 && v.Def != nil {
-				enqueue(v.Def)
-			}
+	markInstr = func(in *Instr) {
+		if in == nil {
+			return
 		}
 		for _, a := range in.Args {
-			decr(a)
+			markVal(a)
 		}
-		if in.Indirect != nil {
-			decr(in.Indirect)
-		}
+		markVal(in.Indirect)
 		for _, inc := range in.Incoming {
-			decr(inc.Value)
+			markVal(inc.Value)
 		}
 	}
-	if len(removed) == 0 {
+	// All non-pure instructions (memory effects, calls, asm, terminators,
+	// volatile accesses) are roots; pure definitions are live only when
+	// transitively needed by a root. This also removes dead self-feeding phi
+	// cycles that a use-count worklist can never reach.
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in != nil && !isPureInstr(in) {
+				live[in] = true
+				markInstr(in)
+			}
+		}
+	}
+	removedVals := map[*Value]bool{}
+	removed := 0
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in != nil && isPureInstr(in) && !live[in] {
+				if in.Result != nil {
+					removedVals[in.Result] = true
+				}
+				removed++
+			}
+		}
+	}
+	if removed == 0 {
 		return false
 	}
 	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
 		out := b.Instrs[:0]
 		for _, in := range b.Instrs {
-			if in != nil && removed[in] {
+			if in != nil && isPureInstr(in) && !live[in] {
 				continue
 			}
 			out = append(out, in)

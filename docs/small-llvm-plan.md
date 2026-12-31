@@ -845,6 +845,12 @@ __goc_iat_thunk_GetCurrentProcessId:
     （`.text` 482→490 B）、`sort` 368 B/222 ms（旧 379/267）、
     `sieve` 保持 321 B/约 370 ms；总 `.text` 2202→2199 B（比 clang `-Os`
     小约 19%）。新增 `TestLSRAffineDynamicBase`、`TestLSRDecrementScaledIndex`
+  - DCE 改为根可达标记：非纯指令（memory/call/asm/volatile/terminator）作为
+    根沿 SSA 定义反向标记活指令，未标记的纯指令全部删除；解决 use-count
+    worklist 无法删除死自环 phi（如 sieve 外层残留的 j 死 phi 环）的问题，
+    也减少寄存器压力和代码体积。`matmul` 490→470、`sieve` 321→298 B
+    （速度 370→302 ms）、总 `.text` 2199→2156 B（比 clang `-Os` 2720 B
+    小约 21%，core 在 8/12 例更小）；新增 `TestDCERemovesDeadPhiCycle`
 - 测试：`TestCoreX64RegisterAllocationPressure` 在 PE 与 COFF 对象路径运行
   12 个整数和 12 个 double 的循环轮换 phi（强制 GPR/XMM 压力与 spill）、
   跨调用浮点值保活及 helper 调用，结果 42；`TestSimplifyConditionsGVNAndDCE`、
@@ -872,7 +878,8 @@ __goc_iat_thunk_GetCurrentProcessId:
   `TestThreadImpliedCompareWideUnsigned`、`TestFoldPureLoopSum`、
   `TestFoldPureLoopUnknownBoundPreserved`、
   `TestFoldPureLoopDivisionByZeroPreserved`、`TestFoldPureLoopWideUnsigned`、
-  `TestLSRAffineDynamicBase`、`TestLSRDecrementScaledIndex`
+  `TestLSRAffineDynamicBase`、`TestLSRDecrementScaledIndex`、
+  `TestDCERemovesDeadPhiCycle`
   校验条件折叠、常量代数化简、常量 cast 折叠、有符号 2 次幂 div/rem、窄扩展
   折叠、trunc 前冗余 mask、平凡 phi 折叠、仿射线性式规范化、菱形选择
   if-conversion（含双非空纯臂投机+select）、不可达函数裁剪（含全局函数指针
@@ -880,8 +887,8 @@ __goc_iat_thunk_GetCurrentProcessId:
   拒绝、KnownBits 掩码/有符号无符号比较/乐观循环 phi/32 与 64 位泛化、
   布尔 phi 分支穿透（直接改边与拆分已有条件边）、嵌套比较分支推导
   （有符号/无符号/宽整数及不可证明保留）、纯循环具体求值（成功折叠/未知
-  上界保留/除零保留/64 位无符号）、LSR 动态基址/缩放/递减索引、
-  GEP 索引扩展折叠、
+  上界保留/除零保留/64 位无符号）、LSR 动态基址/缩放/递减索引、DCE 死 phi
+  环清除、GEP 索引扩展折叠、
   CFG 常分支/phi 修剪、简单函数内联、LSR（含窄无符号回绕跳过）、存储转发/DSE
   （含别名与调用屏障）、GVN、DCE 与循环不变量外提；x64 端到端
   `TestCoreX64LoopStrengthReductionUnsignedWrap` 验证无符号 32 位回绕循环
@@ -917,9 +924,9 @@ __goc_iat_thunk_GetCurrentProcessId:
   512B 对齐量化的总文件大小），单位字节：
   - 逐例 clang/core：arith 64/39、calls 160/165、crc32 240/258、
     fib 128/158、globals 192/228、ifexpr 80/55、loops 96/39、
-    matmul 752/490、sieve 432/321、sort 400/368、spill 80/39、
+    matmul 752/470、sieve 432/298、sort 400/368、spill 80/39、
     unsigned 96/39。
-  - 总计：clang **2720 B**、core **2199 B**；core 总大小比 clang 小约 19%，
+  - 总计：clang **2720 B**、core **2156 B**；core 总大小比 clang 小约 21%，
     clang 在 4 例更小（calls/crc32/fib/globals），core 在
     arith/ifexpr/loops/matmul/sieve/sort/spill/unsigned 更小（unsigned 由
     if-conversion 暴露内联+常量折叠，212→39 B；sort 经布尔 phi 穿透、
@@ -929,12 +936,12 @@ __goc_iat_thunk_GetCurrentProcessId:
   整个基准循环消除或外提；clang/core 使用同一份缩放源码。预热后 3 次中位数，
   单位 ms，越短越快；重复次数分别为
   48M/40M/600k/1300/10M/60M/14M/300k/660k/550k/2.5M/72M：
-  - 逐例 clang/core：arith 56/56、calls 155/183、crc32 209/241、
-    fib 141/219、globals 47/189、ifexpr 68/69、loops 118/19、
-    matmul 48/161、sieve 191/370、sort 123/222、spill 7/7、
+  - 逐例 clang/core：arith 56/56、calls 155/183、crc32 209/245、
+    fib 141/219、globals 47/187、ifexpr 68/69、loops 118/21、
+    matmul 48/168、sieve 191/302、sort 123/222、spill 7/7、
     unsigned 80/82。
-  - core/clang 比值：arith 1.00x、calls 1.18x、crc32 1.15x、fib 1.55x、
-    globals 4.02x、ifexpr 1.01x、loops 0.16x、matmul 3.35x、sieve 1.94x、
+  - core/clang 比值：arith 1.00x、calls 1.18x、crc32 1.17x、fib 1.55x、
+    globals 3.98x、ifexpr 1.01x、loops 0.18x、matmul 3.50x、sieve 1.58x、
     sort 1.80x、spill 1.00x、unsigned 1.03x；两者 scaled 退出码逐例一致。
     volatile 调用阻止整循环消除，但 clang 仍会优化/常量折叠 `bench_main` 函数体
     （如 `fib(24)`、`spill`），这是真实优化差距的一部分。

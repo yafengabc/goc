@@ -400,14 +400,15 @@ func runLSR(fn *Function) bool {
 							continue
 						}
 					}
-					// A conditional condition-block preheader often serves as
-					// the loop guard; only take the new affine-dynamic/scaled
-					// forms there. Plain induction addresses are handled when
-					// the preheader is an unconditional branch, avoiding extra
-					// live pointer registers in small guarded loops.
+					// A condition-block preheader often serves as a loop guard.
+					// Only take the affine dynamic-base/scaled forms there;
+					// plain induction pointers are left to unconditional
+					// preheaders to avoid extra pointer live ranges in small
+					// guarded loops.
 					if preCond && aff.base == nil && aff.coeff == 1 {
 						continue
 					}
+
 					var keyB []byte
 					keyB = append(keyB, lsrValueKey(base)...)
 					for _, a := range in.Args[1 : len(in.Args)-1] {
