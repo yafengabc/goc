@@ -881,6 +881,60 @@ int main(void) {
 	}
 }
 
+func TestCoreX64GotoLabels(t *testing.T) {
+	src := `
+int sum_to(int n) {
+    int s = 0;
+    int i = 0;
+    goto cond;
+body:
+    s += i;
+    i++;
+cond:
+    if (i < n) goto body;
+    return s;
+}
+int nested(int x) {
+    goto L;
+    if (x) {
+    L:
+        return 7;
+    }
+    return 9;
+}
+int loop_continue(int n) {
+    int s = 0;
+    while (n > 0) {
+        n--;
+        goto body;
+        s += 1000;
+    body:
+        if (n == 2) continue;
+        s += n;
+        if (n == 0) break;
+    }
+    return s;
+}
+int dead(int x) {
+    if (x) return 1;
+    return 2;
+    x = 9;
+}
+int main(void) {
+    int k = 0;
+again:
+    k++;
+    if (k < 3) goto again;
+    return sum_to(5) + nested(0) + loop_continue(4) + dead(0) + k;
+}`
+	coreRunExit(t, src, 26)
+	if runtime.GOOS == "windows" {
+		if got := linkCoreObjectsAndExit(t, src); got != 26 {
+			t.Fatalf("object goto exit = %d, want 26", got)
+		}
+	}
+}
+
 func TestCoreX64WideStrings(t *testing.T) {
 	src := `
 unsigned short *wp = L"hi";

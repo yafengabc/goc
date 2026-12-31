@@ -28,9 +28,26 @@ func (fg *funcGen) emitStmt(st frontend.Stmt) error {
 		return nil
 	}
 	if fg.terminated() {
-		// No labels/goto are supported in M1, so code after a terminator in a
-		// block is unreachable and can be skipped without creating dead blocks.
-		return nil
+		// A label after a terminator still starts a new (possibly goto-targeted)
+		// block; declarations before such a label must still bind their storage
+		// (C allows jumping past a non-VLA declaration, and the initializer
+		// runs only if control falls through). Any other statement starts an
+		// unreachable block and is emitted structurally so labels nested inside
+		// blocks/ifs/loops/switch remain valid goto targets.
+		switch x := st.(type) {
+		case *frontend.LabelStmt:
+			return fg.emitLabel(x)
+		case *frontend.DeclStmt:
+			return fg.bindSkippedLocalDecl(x)
+		case *frontend.DeclList:
+			for _, d := range x.Decls {
+				if err := fg.bindSkippedLocalDecl(d); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		fg.startDeadBlock()
 	}
 	switch x := st.(type) {
 	case *frontend.Block:
@@ -77,12 +94,66 @@ func (fg *funcGen) emitStmt(st frontend.Stmt) error {
 		return fg.emitSwitch(x)
 	case *frontend.CaseStmt, *frontend.DefaultStmt:
 		return fmt.Errorf("case/default label outside switch")
-	case *frontend.GotoStmt, *frontend.LabelStmt:
-		return fmt.Errorf("goto/label lowering is not implemented in M1")
+	case *frontend.LabelStmt:
+		return fg.emitLabel(x)
+	case *frontend.GotoStmt:
+		blk := fg.labels[x.Label]
+		if blk == nil {
+			return fmt.Errorf("goto %q: no such label", x.Label)
+		}
+		if fg.cur == nil {
+			return fmt.Errorf("goto %q in unreachable block", x.Label)
+		}
+		fg.b.SetBlock(fg.cur)
+		fg.b.Br(blk)
+		return nil
 	case *frontend.AsmStmt:
 		return fmt.Errorf("inline assembly is not implemented in the core IR")
 	}
 	return fmt.Errorf("unsupported statement %T", st)
+}
+
+func (fg *funcGen) emitLabel(x *frontend.LabelStmt) error {
+	blk := fg.labels[x.Name]
+	if blk == nil {
+		return fmt.Errorf("internal: label %q was not pre-created", x.Name)
+	}
+	if fg.cur != nil && fg.cur != blk && !fg.terminated() {
+		fg.b.SetBlock(fg.cur)
+		fg.b.Br(blk)
+	}
+	fg.useBlock(blk)
+	if x.Stmt != nil {
+		return fg.emitStmt(x.Stmt)
+	}
+	return nil
+}
+
+// bindSkippedLocalDecl reserves compile-time storage/binding for a declaration
+// that appears in unreachable code before a goto label. Runtime initialization
+// is skipped (control jumped over it), except for static locals whose storage
+// and constant initializer have static lifetime.
+func (fg *funcGen) bindSkippedLocalDecl(d *frontend.DeclStmt) error {
+	if d == nil || d.Storage == "extern" || (d.Name == "__func__" && d.Storage == "static") {
+		return nil
+	}
+	if old := fg.lookupVar(d.Name); old != nil {
+		return fmt.Errorf("duplicate local declaration %q", d.Name)
+	}
+	ct, err := fg.cg.convertType(d.Typ)
+	if err != nil {
+		return fmt.Errorf("local %s: %w", d.Name, err)
+	}
+	if ct.IsVoid() || ct.Kind == core.FuncKind {
+		return fmt.Errorf("local %s has invalid type %s", d.Name, ct)
+	}
+	if d.Storage == "static" {
+		return fg.emitStaticLocal(d, ct)
+	}
+	addr := fg.b.AllocaAt(fg.fn.Entry, ct, 0)
+	v := &coreVar{typ: d.Typ, ct: ct, addr: addr, isArray: d.Typ.Kind == frontend.KArr}
+	fg.bindVar(d.Name, v)
+	return nil
 }
 
 func (fg *funcGen) emitLocalDecl(d *frontend.DeclStmt) error {
@@ -112,7 +183,7 @@ func (fg *funcGen) emitLocalDecl(d *frontend.DeclStmt) error {
 	if d.Storage == "static" {
 		return fg.emitStaticLocal(d, ct)
 	}
-	addr := fg.b.Alloca(ct, 0)
+	addr := fg.b.AllocaAt(fg.fn.Entry, ct, 0)
 	v := &coreVar{typ: d.Typ, ct: ct, addr: addr, isArray: d.Typ.Kind == frontend.KArr}
 	fg.bindVar(d.Name, v)
 	if d.Init == nil {

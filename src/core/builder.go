@@ -231,6 +231,35 @@ func (b *Builder) Alloca(allocType *Type, align int) *Value {
 	return in.Result
 }
 
+// AllocaAt inserts an alloca at the beginning of block (before any existing
+// terminator, so it dominates the whole function when block is the entry).
+// Coregen uses this to hoist local objects to entry so goto/label control flow
+// can jump past declarations without violating SSA dominance.
+func (b *Builder) AllocaAt(block *Block, allocType *Type, align int) *Value {
+	if block == nil {
+		b.fail("alloca block is nil")
+		return nil
+	}
+	if allocType == nil || allocType.IsVoid() || allocType.IsFunc() {
+		b.fail("alloca needs a value type")
+		return nil
+	}
+	in := &Instr{Op: OpAlloca, AllocType: allocType, Align: align}
+	in.Result = b.result(PtrTo(allocType), "")
+	if in.Result != nil {
+		in.Result.Owner = b.Fn
+		in.Result.Def = in
+		in.Result.Block = block
+	}
+	if len(block.Instrs) > 0 && block.Instrs[len(block.Instrs)-1].IsTerminator() {
+		term := block.Instrs[len(block.Instrs)-1]
+		block.Instrs = append(block.Instrs[:len(block.Instrs)-1], in, term)
+	} else {
+		block.Instrs = append(block.Instrs, in)
+	}
+	return in.Result
+}
+
 func (b *Builder) Load(ptr *Value, align int, volatile bool) *Value {
 	if ptr == nil || ptr.Type == nil || !ptr.Type.IsPtr() {
 		b.fail("load needs a pointer operand")

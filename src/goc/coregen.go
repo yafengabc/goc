@@ -52,6 +52,7 @@ type funcGen struct {
 	loops       []coreLoop
 	blockCounts map[string]int
 	sret        *core.Value
+	labels      map[string]*core.Block
 }
 
 // GenCoreModule lowers a checked frontend.Program to a core module.
@@ -177,12 +178,18 @@ func GenCoreModuleUnit(prog *frontend.Program, linux bool, unit string) (*core.M
 			fg.b.Store(addr, cf.Params[coreIdx], 0, false)
 			fg.bindVar(pname, &coreVar{typ: pt, ct: ct, addr: addr})
 		}
+		if err := fg.collectLabels(fd.Body); err != nil {
+			return nil, fmt.Errorf("function @%s: %w", fd.Name, err)
+		}
 		if err := fg.emitBlockStmts(fd.Body.Stmts, false); err != nil {
 			return nil, fmt.Errorf("function @%s: %w", fd.Name, err)
 		}
+		// Finish the reachable fallthrough before pruning so a live block
+		// missing a terminator is diagnosed, while dead blocks are discarded.
 		if err := fg.finishFunction(); err != nil {
 			return nil, fmt.Errorf("function @%s: %w", fd.Name, err)
 		}
+		fg.pruneUnreachable()
 		if err := fg.b.Err(); err != nil {
 			return nil, fmt.Errorf("function @%s: %w", fd.Name, err)
 		}
@@ -1196,12 +1203,116 @@ func (fg *funcGen) finishFunction() error {
 	if len(fg.cur.Instrs) > 0 && fg.cur.Instrs[len(fg.cur.Instrs)-1].IsTerminator() {
 		return nil
 	}
+	// Unreachable trailing blocks (code after return/goto, or dead branches
+	// whose only labels never got a reachable goto) are removed by
+	// pruneUnreachable; a missing terminator there is not a C fallthrough.
+	reach := core.BuildCFG(fg.fn).Reachable(fg.fn.Entry)
+	if !reach[fg.cur] {
+		return nil
+	}
 	if fg.fd.Ret != nil && fg.fd.Ret.Kind == frontend.KVoid {
 		fg.b.SetBlock(fg.cur)
 		fg.b.Ret(nil)
 		return nil
 	}
 	return fmt.Errorf("control reaches end of non-void function")
+}
+
+// startDeadBlock materializes an unreachable block for code that follows a
+// terminator. Continuing normal structured emission from it lets labels
+// nested inside unreachable blocks/ifs/loops be emitted and targeted by goto;
+// pruneUnreachable discards every block that no reachable goto reaches.
+func (fg *funcGen) startDeadBlock() {
+	fg.useBlock(fg.newBlock("dead"))
+}
+
+// collectLabels pre-creates one core block for every C label in the function
+// body so forward gotos can target it before the label statement is emitted.
+func (fg *funcGen) collectLabels(body *frontend.Block) error {
+	if body == nil {
+		return nil
+	}
+	fg.labels = map[string]*core.Block{}
+	var dup string
+	frontend.WalkStmts(body, func(st frontend.Stmt) {
+		if lab, ok := st.(*frontend.LabelStmt); ok {
+			if fg.labels[lab.Name] != nil {
+				if dup == "" {
+					dup = lab.Name
+				}
+				return
+			}
+			fg.labels[lab.Name] = fg.newBlock("label_" + asmIdent(lab.Name))
+		}
+	})
+	if dup != "" {
+		return fmt.Errorf("duplicate label %q", dup)
+	}
+	return nil
+}
+
+// pruneUnreachable removes blocks that became unreachable after goto/break/
+// return restructuring (C permits unused labels and dead code after returns).
+func (fg *funcGen) pruneUnreachable() {
+	cfg := core.BuildCFG(fg.fn)
+	reach := cfg.Reachable(fg.fn.Entry)
+	removed := map[*core.Block]bool{}
+	for _, b := range fg.fn.Blocks {
+		if !reach[b] {
+			removed[b] = true
+		}
+	}
+	if len(removed) == 0 {
+		return
+	}
+	removedVals := map[*core.Value]bool{}
+	for _, b := range fg.fn.Blocks {
+		if !removed[b] {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in.Result != nil {
+				removedVals[in.Result] = true
+			}
+		}
+	}
+	for _, b := range fg.fn.Blocks {
+		if removed[b] {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in.Op != core.OpPhi {
+				continue
+			}
+			kept := in.Incoming[:0]
+			for _, inc := range in.Incoming {
+				if !removed[inc.Block] {
+					kept = append(kept, inc)
+				}
+			}
+			in.Incoming = kept
+		}
+	}
+	outBlocks := fg.fn.Blocks[:0]
+	for _, b := range fg.fn.Blocks {
+		if removed[b] {
+			continue
+		}
+		b.Index = len(outBlocks)
+		outBlocks = append(outBlocks, b)
+	}
+	fg.fn.Blocks = outBlocks
+	outVals := fg.fn.Values[:0]
+	for _, v := range fg.fn.Values {
+		if v == nil || removedVals[v] {
+			continue
+		}
+		outVals = append(outVals, v)
+	}
+	fg.fn.Values = outVals
+	if fg.cur != nil && removed[fg.cur] {
+		fg.cur = nil
+	}
 }
 
 func (fg *funcGen) pushScope() {

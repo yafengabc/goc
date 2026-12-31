@@ -723,6 +723,74 @@ int main(void) {
 	}
 }
 
+func TestCoreGenGotoLabels(t *testing.T) {
+	src := `
+int sum_to(int n) {
+    int s = 0;
+    int i = 0;
+    goto cond;
+body:
+    s += i;
+    i++;
+cond:
+    if (i < n) goto body;
+    return s;
+}
+int nested(int x) {
+    goto L;
+    if (x) {
+    L:
+        return 7;
+    }
+    return 9;
+}
+int dead(int x) {
+    return 1;
+    x = 9;
+}
+int main(void) {
+    int k = 0;
+again:
+    k++;
+    if (k < 3) goto again;
+    return sum_to(5) + nested(0) + dead(0) + k;
+}`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`br label_cond`,
+		`label_body:`,
+		`label_cond:`,
+		`br label_body`,
+		`br label_L`,
+		`label_L:`,
+		`br label_again`,
+		`label_again:`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+	if strings.Contains(ir, "\ndead:") {
+		t.Errorf("pruned unreachable block survived in IR:\n%s", ir)
+	}
+}
+
+func TestCoreGenRejectsDuplicateLabel(t *testing.T) {
+	prog, err := parseCoreModule(t, `
+int main(void) {
+L:
+    return 1;
+L:
+    return 2;
+}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := GenCoreModule(prog, false); err == nil || !strings.Contains(err.Error(), "duplicate label") {
+		t.Fatalf("duplicate label error = %v", err)
+	}
+}
+
 func TestCoreGenWideStrings(t *testing.T) {
 	src := `
 unsigned short *wp = L"hi";

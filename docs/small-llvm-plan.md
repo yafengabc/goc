@@ -102,9 +102,9 @@ C AST (goc/frontend)
   - if/switch/while/for/do-while、break/continue、return、直接函数调用（含递归）
   - 外部函数原型自动转为 core `declare func`
   - `GenCoreModule(prog, linux)` + `goc -emit-core-ir`（/`--emit-core-ir`）文本输出
-  - 明确拒绝：Linux x86-64 的 long double（需 x87 后端）、goto/label、内联汇编、
-    varargs、外部 DLL 聚合按值 ABI（基础 struct/union（含 bit-field）、窄/宽字符串、
-    float/double 与 Windows MSVC 语义的 long double 已支持）
+  - 明确拒绝：Linux x86-64 的 long double（需 x87 后端）、内联汇编、
+    varargs、外部 DLL 聚合按值 ABI（goto/label、基础 struct/union（含 bit-field）、
+    窄/宽字符串、float/double 与 Windows MSVC 语义的 long double 已支持）
   - `src/goc/coregen_test.go` 覆盖简单调用/if、循环/数组/指针、globals/外部声明/
     递归、逻辑短路/三目、零初始化指针，并验证旧 goc 路径仍可工作。
 - **M1 之后的下一步**：把 `coregen` 接入新的 x64 后端（M2），在此之前可先扩展
@@ -477,6 +477,21 @@ __goc_iat_thunk_GetCurrentProcessId:
 - 测试：匿名 struct + 匿名 union 嵌套结构，使用 `.x/.y/.u` 指定初始化、局部/全局
   初值、整体拷贝和字段修改；coregen 校验 IR，x64 在 PE 可执行与 COFF 对象路径运行
   并得到 59。
+
+## M2 C 语言特性：goto / label
+
+- `collectLabels` 在函数发射前预创建每个 C 标签的 core block，前向/后向 `goto`
+  都能直接引用目标；重复标签明确报错。
+- 局部变量 `alloca` 统一用 `Builder.AllocaAt` 插到函数 entry（含 goto 跳过的声明），
+  保证 SSA 定义支配所有标签块；普通声明在不可达路径上只绑定存储而不执行初始化。
+- 终止后的代码不再简单丢弃：`startDeadBlock` 创建不可达块并继续结构化发射，使
+  `if`/循环/`switch`/嵌套块内的标签（及 goto 后重新可达的后续代码）都能正确生成；
+  `pruneUnreachable` 在结束前按入口可达性删除死块并清理函数值表。
+- 支持从标签路径 `break`/`continue`、switch case 内标签、goto 跳过声明/初始化以及
+  不可达代码中的标签；缺失 terminator 的活块仍报“控制流到达非 void 函数末尾”。
+- 测试：coregen 校验标签块、前向/后向 goto、嵌套不可达区域标签和死块裁剪，重复标签
+  报错；x64 在 PE 可执行与 COFF 对象路径运行循环 goto、标签路径 continue/break、
+  跳过初始化及 return 后死代码，退出码 26。
 
 ## 9. 风险与控制
 
