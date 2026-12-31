@@ -17,6 +17,7 @@ import (
 //   - foldGEPIndexExts: redundant extension folding in GEP indices
 //   - runMemoryOpt: local store-to-load forwarding and dead store elimination
 //   - runGVN: dominator-scoped expression/load value numbering
+//   - runKnownBits: typed known-zero/known-one analysis and mask/compare folds
 //   - runLICM: natural-loop invariant code motion
 //   - runLinearize: affine linear expression normalization
 //   - foldTrivialPhis / foldDiamondSelect / simplifyCFG: phi/select/CFG cleanup
@@ -755,6 +756,10 @@ func simplifyFunction(fn *Function) error {
 		}
 		if foldGEPIndexExts(fn) {
 			changed = true
+		}
+		if runKnownBits(fn, repl) {
+			changed = true
+			applyRewrites()
 		}
 		if runLICM(fn) {
 			changed = true

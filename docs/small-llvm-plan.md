@@ -753,6 +753,13 @@ __goc_iat_thunk_GetCurrentProcessId:
     原聚合 alloca 与地址计算由后续 DCE 删除。toscc 12 例无局部聚合访问，
     `.text` 保持 2838 B；新增核心/端到端测试验证局部 struct 字段全部消成 SSA
     且运行结果正确
+  - KnownBits（`src/core/knownbits.go`）：按 `Value.Type.Bits` 泛化的
+    zero/one 已知位前向 must 分析（and/or/xor/add/sub/mul 尾零/常量移位/
+    zext/sext/trunc/bitcast/select，phi 用乐观 top 迭代，未收敛则退回仅常量）；
+    改写包括全已知结果折叠为常量、冗余 `and`/`or` 去操作数、已知非负值的
+    `ashr` 降为 `lshr`、按已知位推导无符号/有符号区间并折叠恒真/恒假比较、
+    `icmp eq/ne` 的冲突位判定及已知常量条件 select 选臂。toscc 12 例本轮
+    无可受益模式，`.text` 保持 2838 B，结果与速度无回退
 - 测试：`TestCoreX64RegisterAllocationPressure` 在 PE 与 COFF 对象路径运行
   12 个整数和 12 个 double 的循环轮换 phi（强制 GPR/XMM 压力与 spill）、
   跨调用浮点值保活及 helper 调用，结果 42；`TestSimplifyConditionsGVNAndDCE`、
@@ -770,11 +777,16 @@ __goc_iat_thunk_GetCurrentProcessId:
   `TestSimplifyCFGMemoryCallBarrier`、`TestSROASplitsStructFields`、
   `TestSROAUsesTargetLayout`、`TestSROARejectsDynamicIndex`、
   `TestSROARejectsPartialOverlap`、`TestSROARejectsEscapingAddress`、
-  `TestSROARejectsMisalignedField`
+  `TestSROARejectsMisalignedField`、`TestKnownBitsMaskFolds`、
+  `TestKnownBitsComparisonFolds`、`TestKnownBitsSignedComparisonFolds`、
+  `TestKnownBitsSignedUnknownSignRange`、`TestKnownBitsEqualityConflict`、
+  `TestKnownBitsAShrToLShr`、`TestKnownBitsOptimisticLoopPhi`、
+  `TestKnownBitsWide64AndNarrow`
   校验条件折叠、常量代数化简、常量 cast 折叠、有符号 2 次幂 div/rem、窄扩展
   折叠、trunc 前冗余 mask、平凡 phi 折叠、仿射线性式规范化、菱形选择
   if-conversion、不可达函数裁剪（含全局函数指针保活）、线性块合并、
-  跨块存储值转发与调用屏障、SROA 字段拆分/目标布局/保守拒绝、GEP 索引扩展折叠、
+  跨块存储值转发与调用屏障、SROA 字段拆分/目标布局/保守拒绝、KnownBits
+  掩码/有符号无符号比较/乐观循环 phi/32 与 64 位泛化、GEP 索引扩展折叠、
   CFG 常分支/phi 修剪、简单函数内联、LSR（含窄无符号回绕跳过）、存储转发/DSE
   （含别名与调用屏障）、GVN、DCE 与循环不变量外提；x64 端到端
   `TestCoreX64LoopStrengthReductionUnsignedWrap` 验证无符号 32 位回绕循环
