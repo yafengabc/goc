@@ -267,6 +267,13 @@ func simplifyIntBinary(fn *Function, in *Instr) *Value {
 		if a == b {
 			return a
 		}
+		wmask := intWidthMask(t.Bits)
+		if b.Kind == VConstInt && uint64(b.Int)&wmask == wmask {
+			return a
+		}
+		if a.Kind == VConstInt && uint64(a.Int)&wmask == wmask {
+			return b
+		}
 	case OpOr:
 		if a == b {
 			return a
@@ -533,6 +540,10 @@ func simplifyFunction(fn *Function) error {
 			}
 		}
 	}
+	applyRewrites()
+	foldNarrowExtends(fn, repl)
+	foldTruncCasts(fn)
+	runSignedPow2DivMod(fn)
 	applyRewrites()
 	foldGEPIndexExts(fn)
 	runMemoryOpt(fn, repl, resolve)

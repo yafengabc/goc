@@ -142,6 +142,18 @@ int main(void) {
 }`, 3)
 }
 
+func TestCoreX64SignedPow2DivMod(t *testing.T) {
+	coreRunExit(t, `
+int gx = -17;
+int div8(int x) { return x / 8; }
+int rem8(int x) { return x % 8; }
+int main(void) {
+    int a = div8(gx);
+    int b = rem8(gx);
+    return (a + 10) * 16 + (b + 5);
+}`, 132)
+}
+
 func TestCoreX64GlobalsRecursion(t *testing.T) {
 	coreRunExit(t, `
 int g = 5;

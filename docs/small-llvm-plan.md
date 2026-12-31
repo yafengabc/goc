@@ -694,6 +694,12 @@ __goc_iat_thunk_GetCurrentProcessId:
     使 `bitcast 2 to u32` 等常量直接进入后续移位/算术常量折叠；x64 后端对已
     分配 GPR 的 shl/lshr/ashr 直接发 `shl/shr/sar dst, imm` 或先捕获 `rcx`
     后 `... dst, cl`，并做 `canonReg`。`arith` 全常量表达式折叠为直接常量返回
+  - toscc 通用算术移植（`src/core/arithopt.go`）：① `runSignedPow2DivMod` 将
+    有符号除以/余以 2^k 常量转为 `ashr(bit-1)` + `lshr(bit-k)` 偏置 + 加 +
+    右移序列（余数再 `shl`/`sub`），避免 idiv；② `foldNarrowExtends` 折叠
+    `(and x,mask)<<k >>k` 在 mask 可证不溢出时的冗余扩展；③ `foldTruncCasts`
+    消除被后续 trunc 丢弃的低位 mask；④ 修复 x64 移位对 i32/i16/i8 使用 64 位
+    移位寄存器导致 `lshr/sar` 借位到高半部的语义问题，按类型宽度发对应指令
 - 测试：`TestCoreX64RegisterAllocationPressure` 在 PE 与 COFF 对象路径运行
   12 个整数和 12 个 double 的循环轮换 phi（强制 GPR/XMM 压力与 spill）、
   跨调用浮点值保活及 helper 调用，结果 42；`TestSimplifyConditionsGVNAndDCE`、
@@ -703,12 +709,15 @@ __goc_iat_thunk_GetCurrentProcessId:
   `TestSimplifyLSRSkipsNarrowUnsignedIndex`、`TestSimplifyStoreToLoadForwarding`、
   `TestSimplifyMemoryDSEChain`、`TestSimplifyMemoryDSEConservativeAlias`、
   `TestSimplifyMemoryDSEDisjointGlobals`、`TestSimplifyMemoryCallBarrier`、
-  `TestSimplifyConstantCasts`
-  校验条件折叠、常量代数化简、常量 cast 折叠、GEP 索引扩展折叠、CFG 常分支/
-  phi 修剪、简单函数内联、LSR（含窄无符号回绕跳过）、存储转发/DSE（含别名与
-  调用屏障）、GVN、DCE 与循环不变量外提；x64 端到端
+  `TestSimplifyConstantCasts`、`TestSimplifySignedPow2DivMod`、
+  `TestSimplifyNarrowExtends`、`TestSimplifyTruncMasked`
+  校验条件折叠、常量代数化简、常量 cast 折叠、有符号 2 次幂 div/rem、窄扩展
+  折叠、trunc 前冗余 mask、GEP 索引扩展折叠、CFG 常分支/phi 修剪、简单函数
+  内联、LSR（含窄无符号回绕跳过）、存储转发/DSE（含别名与调用屏障）、GVN、
+  DCE 与循环不变量外提；x64 端到端
   `TestCoreX64LoopStrengthReductionUnsignedWrap` 验证无符号 32 位回绕循环
-  语义正确，`TestCoreX64BitFields` 回归验证位域复合赋值，
+  语义正确，`TestCoreX64SignedPow2DivMod` 验证负被除数 div/rem 运行结果，
+  `TestCoreX64BitFields` 回归验证位域复合赋值，
   `TestCoreX64BranchFallthrough` 校验简单循环只剩回边一条无条件跳转；
   goa `isa_test.go` 校验 `movzx/movsx` 字节寄存器编码；全量
   goa/core/goc/frontend 测试通过。
@@ -731,9 +740,9 @@ __goc_iat_thunk_GetCurrentProcessId:
   512B 对齐量化的总文件大小），单位字节：
   - 逐例 clang/core：arith 96/51、calls 224/416、crc32 384/308、
     fib 160/228、globals 176/395、ifexpr 112/481、loops 96/235、
-    matmul 2384/546、sieve 624/338、sort 800/440、spill 112/1284、
+    matmul 2384/543、sieve 624/338、sort 800/440、spill 112/1284、
     unsigned 144/260。
-  - 总计：clang **5312 B**、core **4982 B**；core 总大小小 6.2%，但 clang 在
+  - 总计：clang **5312 B**、core **4979 B**；core 总大小小 6.3%，但 clang 在
     7 例更小（calls/fib/globals/ifexpr/loops/spill/unsigned），core 在
     arith/crc32/matmul/sieve/sort 更小；matmul 的差距主要来自 clang 的展开/
     向量化。
@@ -742,13 +751,13 @@ __goc_iat_thunk_GetCurrentProcessId:
   整个基准循环消除或外提；clang/core 使用同一份缩放源码。预热后 3 次中位数，
   单位 ms，越短越快；重复次数分别为
   48M/40M/600k/1300/10M/60M/14M/300k/660k/550k/2.5M/72M：
-  - 逐例 clang/core：arith 55/69、calls 156/190、crc32 60/274、
-    fib 109/350、globals 17/196、ifexpr 68/236、loops 19/368、
-    matmul 25/248、sieve 143/360、sort 79/312、spill 7/211、
-    unsigned 80/267。
-  - core/clang 比值：arith 1.25x、calls 1.22x、crc32 4.57x、fib 3.21x、
-    globals 11.5x、ifexpr 3.47x、loops 19.4x、matmul 9.92x、sieve 2.52x、
-    sort 3.95x、spill 30.1x、unsigned 3.34x；两者 scaled 退出码逐例一致。
+  - 逐例 clang/core：arith 55/71、calls 156/190、crc32 60/266、
+    fib 109/349、globals 17/195、ifexpr 68/235、loops 19/370、
+    matmul 25/248、sieve 143/363、sort 79/313、spill 7/211、
+    unsigned 80/268。
+  - core/clang 比值：arith 1.29x、calls 1.22x、crc32 4.43x、fib 3.20x、
+    globals 11.5x、ifexpr 3.46x、loops 19.5x、matmul 9.92x、sieve 2.54x、
+    sort 3.96x、spill 30.1x、unsigned 3.35x；两者 scaled 退出码逐例一致。
     volatile 调用阻止整循环消除，但 clang 仍会优化/常量折叠 `bench_main` 函数体
     （如 `fib(24)`、`spill`），这是真实优化差距的一部分。
 

@@ -1083,6 +1083,89 @@ func TestSimplifyConstantCasts(t *testing.T) {
 	}
 }
 
+func TestSimplifySignedPow2DivMod(t *testing.T) {
+	m := NewModule("sdivpow2", X86_64Windows())
+	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{I32}, false), []string{"x"})
+	b := NewBuilder(fn)
+	x := fn.Params[0]
+	q := b.SDiv(x, b.ConstInt(8, I32))
+	r := b.SRem(x, b.ConstInt(8, I32))
+	b.Ret(b.Add(b.Mul(q, b.ConstInt(4, I32)), r))
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	if n := countOps(fn, OpSDiv) + countOps(fn, OpSRem); n != 0 {
+		t.Fatalf("signed pow2 div/rem survived: %d\n%s", n, fn.Dump())
+	}
+	if n := countOps(fn, OpAShr); n == 0 {
+		t.Fatalf("bias-and-shift sequence missing\n%s", fn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
+func TestSimplifyNarrowExtends(t *testing.T) {
+	m := NewModule("narrowext", X86_64Windows())
+	shrFn, _ := m.NewFunction("ashr_ok", FuncOf(I32, []*Type{I32}, false), []string{"x"})
+	b := NewBuilder(shrFn)
+	x := shrFn.Params[0]
+	masked := b.And(x, b.ConstInt(0x7f, I32))
+	sh := b.Shl(masked, b.ConstInt(8, I32))
+	ext := b.AShr(sh, b.ConstInt(8, I32))
+	b.Ret(ext)
+	badFn, _ := m.NewFunction("ashr_bad", FuncOf(I32, []*Type{I32}, false), []string{"x"})
+	bb := NewBuilder(badFn)
+	bx := badFn.Params[0]
+	bm := bb.And(bx, bb.ConstInt(0x800000, I32))
+	bs := bb.Shl(bm, bb.ConstInt(8, I32))
+	be := bb.AShr(bs, bb.ConstInt(8, I32))
+	bb.Ret(be)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	if n := countOps(shrFn, OpAShr) + countOps(shrFn, OpShl); n != 0 {
+		t.Fatalf("safe narrow extension pair survived: %d\n%s", n, shrFn.Dump())
+	}
+	if n := countOps(badFn, OpAShr); n != 1 {
+		t.Fatalf("unsafe sign-bit narrow extension was folded: %d\n%s", n, badFn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
+func TestSimplifyTruncMasked(t *testing.T) {
+	m := NewModule("truncmask", X86_64Windows())
+	fn, _ := m.NewFunction("f", FuncOf(I8, []*Type{I32}, false), []string{"x"})
+	b := NewBuilder(fn)
+	x := fn.Params[0]
+	masked := b.And(x, b.ConstInt(255, I32))
+	tr := b.Trunc(masked, I8)
+	b.Ret(tr)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	if n := countOps(fn, OpAnd); n != 0 {
+		t.Fatalf("redundant mask before trunc survived: %d\n%s", n, fn.Dump())
+	}
+	if n := countOps(fn, OpTrunc); n != 1 {
+		t.Fatalf("trunc missing: %d\n%s", n, fn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
 func TestSimplifyStoreToLoadForwarding(t *testing.T) {
 	m := NewModule("memfwd", X86_64Windows())
 	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{PtrTo(I32)}, false), []string{"p"})

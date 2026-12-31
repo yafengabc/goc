@@ -1292,6 +1292,37 @@ func (g *x64Gen) canonReg(t *core.Type, r64 string) {
 	}
 }
 
+func gprNameForWidth(r64 string, bits int) string {
+	if bits == 64 {
+		return r64
+	}
+	if r64 == "rax" {
+		switch bits {
+		case 32:
+			return "eax"
+		case 16:
+			return "ax"
+		case 8, 1:
+			return "al"
+		}
+	}
+	switch bits {
+	case 32:
+		if r, ok := gpr32Names[r64]; ok {
+			return r
+		}
+	case 16:
+		if r, ok := gpr16Names[r64]; ok {
+			return r
+		}
+	case 8, 1:
+		if r, ok := gpr8Names[r64]; ok {
+			return r
+		}
+	}
+	return r64
+}
+
 func (g *x64Gen) emitBinary(in *core.Instr) error {
 	if len(in.Args) != 2 || in.Result == nil {
 		return fmt.Errorf("binary %s malformed", in.Op)
@@ -1308,11 +1339,12 @@ func (g *x64Gen) emitBinary(in *core.Instr) error {
 				} else if in.Op == core.OpAShr {
 					op = "sar"
 				}
+				shiftDst := gprNameForWidth(dst, in.Result.Type.Bits)
 				if imm, ok := g.immOperand(in.Args[1]); ok && imm >= 0 && imm <= 63 {
 					if err := g.loadVal(in.Args[0], dst); err != nil {
 						return err
 					}
-					fmt.Fprintf(&g.out, "\t%s %s, %d\n", op, dst, imm)
+					fmt.Fprintf(&g.out, "\t%s %s, %d\n", op, shiftDst, imm)
 				} else {
 					// Capture a variable shift count before the destination
 					// register is overwritten by the value operand.
@@ -1322,7 +1354,7 @@ func (g *x64Gen) emitBinary(in *core.Instr) error {
 					if err := g.loadVal(in.Args[0], dst); err != nil {
 						return err
 					}
-					fmt.Fprintf(&g.out, "\t%s %s, cl\n", op, dst)
+					fmt.Fprintf(&g.out, "\t%s %s, cl\n", op, shiftDst)
 				}
 				g.canonReg(in.Result.Type, dst)
 				return nil
@@ -1402,11 +1434,16 @@ func (g *x64Gen) emitBinary(in *core.Instr) error {
 			}
 		}
 	}
+	shiftReg := gprNameForWidth("rax", in.Result.Type.Bits)
 	if immOp != "" {
 		if err := g.loadVal(in.Args[0], "rax"); err != nil {
 			return err
 		}
-		fmt.Fprintf(&g.out, "\t%s rax, %d\n", immOp, imm)
+		reg := "rax"
+		if immOp == "shl" || immOp == "shr" || immOp == "sar" {
+			reg = shiftReg
+		}
+		fmt.Fprintf(&g.out, "\t%s %s, %d\n", immOp, reg, imm)
 		g.canon(in.Result.Type)
 		return g.storeResult(in, "rax")
 	}
@@ -1434,11 +1471,11 @@ func (g *x64Gen) emitBinary(in *core.Instr) error {
 			g.out.WriteString("\tmov rax, rdx\n")
 		}
 	case core.OpShl:
-		g.out.WriteString("\tshl rax, cl\n")
+		fmt.Fprintf(&g.out, "\tshl %s, cl\n", shiftReg)
 	case core.OpLShr:
-		g.out.WriteString("\tshr rax, cl\n")
+		fmt.Fprintf(&g.out, "\tshr %s, cl\n", shiftReg)
 	case core.OpAShr:
-		g.out.WriteString("\tsar rax, cl\n")
+		fmt.Fprintf(&g.out, "\tsar %s, cl\n", shiftReg)
 	case core.OpAnd:
 		g.out.WriteString("\tand rax, rcx\n")
 	case core.OpOr:
