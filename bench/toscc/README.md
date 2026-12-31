@@ -1,9 +1,9 @@
 # toscc scalar benchmark corpus
 
 The 12 `.c` files in this directory are copied from
-`TinyOS/toscc/tests/cases/` for cross-compiler size/speed comparison with goc's
-legacy backend and the new core x64 backend. Expected program results (full
-`int` return value):
+`TinyOS/toscc/tests/cases/` for cross-compiler size/speed comparison between
+clang 23.1.4 `-O2` and goc's new core x64 backend. Expected program results
+(full `int` return value):
 
 | case | result |
 |---|---:|
@@ -20,57 +20,69 @@ legacy backend and the new core x64 backend. Expected program results (full
 | spill | 20559 |
 | unsigned | -16203920 |
 
-All three goc configurations (legacy default, legacy `-O2`, and `-core-x64`)
-produce these results on Windows x64.
+Both clang `-O2` and goc `-core-x64` produce these results on Windows x64.
+
+Compilers used:
+- clang 23.1.4: `clang --target=x86_64-w64-windows-gnu -O2 -nostdlib -Wl,-e,_start`
+  with a tiny freestanding `_start` that calls `main` then `ExitProcess`.
+- goc core: `goc.exe -core-x64`.
 
 ## Code size
 
-Measured as PE `.text` section `VirtualSize` (not total file size; PE file size
-is quantized by section/raw alignment). Values are bytes:
+Measured as PE `.text` section `VirtualSize` of the original unscaled `.c`
+files (not total file size; PE file size is quantized by section/raw alignment).
+Values are bytes. Both binaries are linked freestanding with the same minimal
+startup convention; clang's `sieve` also links a minimal `memset` because clang
+expands its zeroing loop to a `memset` call.
 
-| case | old default | old `-O2` | core |
-|---|---:|---:|---:|
-| arith | 638 | 477 | 51 |
-| calls | 745 | 701 | 416 |
-| crc32 | 604 | 404 | 308 |
-| fib | 294 | 184 | 228 |
-| globals | 1019 | 765 | 395 |
-| ifexpr | 1006 | 934 | 481 |
-| loops | 595 | 291 | 235 |
-| matmul | 997 | 673 | 546 |
-| sieve | 731 | 443 | 338 |
-| sort | 944 | 558 | 440 |
-| spill | 1882 | 1369 | 1284 |
-| unsigned | 606 | 434 | 260 |
-| **total** | **10061** | **7233** | **4982** |
+| case | clang `-O2` | core |
+|---|---:|---:|
+| arith | 96 | **51** |
+| calls | **224** | 416 |
+| crc32 | 384 | **308** |
+| fib | **160** | 228 |
+| globals | **176** | 395 |
+| ifexpr | **112** | 481 |
+| loops | **96** | 235 |
+| matmul | 2384 | **546** |
+| sieve | 624 | **338** |
+| sort | 800 | **440** |
+| spill | **112** | 1284 |
+| unsigned | **144** | 260 |
+| **total** | **5312** | **4982** |
 
-Core is smaller than the old default backend on every case. Its total is 4982 B,
-31.1% below old `-O2`; only `fib` (228 vs 184) is larger than old `-O2`.
+Core's total `.text` is 4982 B vs clang's 5312 B (6.2% smaller overall), but
+clang is smaller on 7 of 12 cases. Core's advantage is concentrated in matmul
+(clang unrolls/vectorizes: 2384 B vs 546 B); clang is much smaller on
+ifexpr/loops/spill/globals.
 
 ## Speed
 
-Each benchmark `main` is renamed to `bench_main` and called in a repeat loop so
-each configuration runs for several hundred milliseconds to ~1 second, avoiding
-Windows process-startup noise. Timings below are the median of three warm runs
-in milliseconds (smaller is faster). Repeat counts were selected per case from
-rough work estimates so every configuration stays in the 300-650 ms range.
+Each benchmark `main` is renamed to `bench_main` and wrapped in a repeat loop so
+each run lasts long enough to avoid process-startup noise. To keep clang from
+eliminating or hoisting the whole benchmark loop, the wrapper calls through
+`int (*volatile f)(void) = bench_main;`; both clang `-O2` and core use the same
+volatile-call wrapper. Timings are the median of three warm runs in
+milliseconds (smaller is faster). Clang can still optimize/constant-fold the
+body of `bench_main` itself (for example `fib(24)` and `spill`), which is part
+of the measured gap.
 
-| case | repeat count | old default | old `-O2` | core |
+| case | repeat count | clang `-O2` | core | core / clang |
 |---|---:|---:|---:|---:|
-| arith | 48,000,000 | 337 | 312 | **24** |
-| calls | 40,000,000 | 519 | 313 | **190** |
-| crc32 | 600,000 | 454 | 312 | **269** |
-| fib | 1,300 | 377 | 345 | 349 |
-| globals | 10,000,000 | 392 | 324 | **191** |
-| ifexpr | 60,000,000 | 434 | 300 | **235** |
-| loops | 14,000,000 | 645 | 322 | 369 |
-| matmul | 300,000 | 439 | 364 | **249** |
-| sieve | 660,000 | 609 | 317 | 362 |
-| sort | 550,000 | 513 | 304 | 312 |
-| spill | 2,500,000 | 508 | 317 | **209** |
-| unsigned | 72,000,000 | 431 | 301 | **268** |
+| arith | 48,000,000 | **55** | 69 | 1.25x |
+| calls | 40,000,000 | **156** | 190 | 1.22x |
+| crc32 | 600,000 | **60** | 274 | 4.57x |
+| fib | 1,300 | **109** | 350 | 3.21x |
+| globals | 10,000,000 | **17** | 196 | 11.5x |
+| ifexpr | 60,000,000 | **68** | 236 | 3.47x |
+| loops | 14,000,000 | **19** | 368 | 19.4x |
+| matmul | 300,000 | **25** | 248 | 9.92x |
+| sieve | 660,000 | **143** | 360 | 2.52x |
+| sort | 550,000 | **79** | 312 | 3.95x |
+| spill | 2,500,000 | **7** | 211 | 30.1x |
+| unsigned | 72,000,000 | **80** | 267 | 3.34x |
 
-All three configurations also produced identical scaled exit codes for every
-case. For the scaled wrapper, `main` accumulates `int` return values; on
+Both configurations produced identical scaled exit codes for every case. For
+the scaled wrapper, `main` accumulates `int` return values; on
 `ifexpr`/`loops`/`unsigned` this intentionally wraps on overflow in the same
-way across all three compilers.
+way across both compilers.

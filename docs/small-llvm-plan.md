@@ -713,43 +713,44 @@ __goc_iat_thunk_GetCurrentProcessId:
   goa `isa_test.go` 校验 `movzx/movsx` 字节寄存器编码；全量
   goa/core/goc/frontend 测试通过。
 - 基准对比（同一批无 libc 程序，预热后中位数）：
-  - 初始分配前 → 当前：`sieve 603→200ms`、`compute 145→109ms`、
+  - 初始分配前 → 当前 core：`sieve 603→200ms`、`compute 145→109ms`、
     `sort 366→85ms`、`fib 40→28ms`；`big` 体积 `31232→19456` 字节。
-  - 对照老 goc 默认（305/112/156/33ms，big 24576B）：四项运行速度均已反超，
-    `big` 体积也更小（19456 vs 24576）。
-  - 对照老 `-O2`（207/110/58/27ms，big 19456B）：`compute 109 vs 110ms`、
-    `sieve 200 vs 207ms` 略快、`fib 28 vs 27ms` 接近，`sort 85 vs 58ms`
-    （1.47x）仍有差距；下一步继续补 move coalescing、spill 槽复用与更激进的
-    CFG/分支块重排。
+  - 对照 clang 23.1.4 `-O2`（同机，freestanding start stub；自定义 sort 使用
+    MinGW CRT 提供所需栈探测）：clang/core 为 `sieve 50/200ms`、
+    `compute 88/109ms`、`sort 21/85ms`、`fib 5/28ms`（clang 将 `fib(30)` 常量
+    折叠）；core 仍落后 clang 约 1.2x–5.6x，下一步继续补 move coalescing、
+    spill 槽复用与更激进的 CFG/分支块重排。
 
 ## toscc 标量 benchmark 对照（12 例）
 
 - 将 `TinyOS/toscc/tests/cases/` 的 12 个标量基准复制到 `bench/toscc/` 作为
-  跨实现对照语料；老 goc 默认、老 goc `-O2`、新 core x64 的结果全部与 toscc
-  参考值一致（12/12）。
-- **代码大小**按 PE `.text` 节 `VirtualSize` 比较（不用被 512B 对齐量化的总文件
-  大小），单位字节：
-  - 逐例 old / oldO2 / core：arith 638/477/51、calls 745/701/416、
-    crc32 604/404/308、fib 294/184/228、globals 1019/765/395、
-    ifexpr 1006/934/481、loops 595/291/235、matmul 997/673/546、
-    sieve 731/443/338、sort 944/558/440、spill 1882/1369/1284、
-    unsigned 606/434/260。
-  - 总计：old **10061 B**、old `-O2` **7233 B**、core **4982 B**；core 比
-    老默认小 50.5%，比老 `-O2` 小 31.1%，并且每个用例都小于老默认。
-    相对 oldO2 仅 fib 大 44 B，其余 11 例均更小。
-- **速度**用 `bench_main` 包装并按每例选定的重复次数扩展到每配置约
-  300–650ms（预热后 3 次中位数，消除进程启动噪声；单位 ms，越短越快）：
-  - 逐例 old / oldO2 / core：arith 337/312/24、calls 519/313/190、
-    crc32 454/312/269、fib 377/345/349、globals 392/324/191、
-    ifexpr 434/300/235、loops 645/322/369、matmul 439/364/249、
-    sieve 609/317/362、sort 513/304/312、spill 508/317/209、
-    unsigned 431/301/268。
-  - 重复次数分别为 48M/40M/600k/1300/10M/60M/14M/300k/660k/550k/2.5M/72M；
-    三配置的 scaled 退出码逐例一致，结果也与 toscc 参考一致。
-  - 常量 cast 折叠 + 直接目的移位后，`arith` 折叠成常量返回（146→24ms，
-    254→51 B）、`unsigned` 311→268ms（317→260 B）、`crc32` 295→269ms、
-    `calls` 202→190ms；除 `fib/loops/sieve/sort` 外其余均快于 oldO2，
-    体积总计 5391→4982 B。
+  clang `-O2` 与 core x64 的对照语料；两者结果全部与 toscc 参考值一致
+  （12/12）。clang 使用 23.1.4 `--target=x86_64-w64-windows-gnu -O2 -nostdlib
+  -Wl,-e,_start` 和最小 freestanding `_start`；core 使用 `goc.exe -core-x64`。
+- **代码大小**按原始未缩放 `.c` 的 PE `.text` 节 `VirtualSize` 比较（不用被
+  512B 对齐量化的总文件大小），单位字节：
+  - 逐例 clang/core：arith 96/51、calls 224/416、crc32 384/308、
+    fib 160/228、globals 176/395、ifexpr 112/481、loops 96/235、
+    matmul 2384/546、sieve 624/338、sort 800/440、spill 112/1284、
+    unsigned 144/260。
+  - 总计：clang **5312 B**、core **4982 B**；core 总大小小 6.2%，但 clang 在
+    7 例更小（calls/fib/globals/ifexpr/loops/spill/unsigned），core 在
+    arith/crc32/matmul/sieve/sort 更小；matmul 的差距主要来自 clang 的展开/
+    向量化。
+- **速度**：每例把 `main` 改名为 `bench_main`，外层重复循环用
+  `int (*volatile f)(void) = bench_main; ... acc += f();` 调用，避免 clang 把
+  整个基准循环消除或外提；clang/core 使用同一份缩放源码。预热后 3 次中位数，
+  单位 ms，越短越快；重复次数分别为
+  48M/40M/600k/1300/10M/60M/14M/300k/660k/550k/2.5M/72M：
+  - 逐例 clang/core：arith 55/69、calls 156/190、crc32 60/274、
+    fib 109/350、globals 17/196、ifexpr 68/236、loops 19/368、
+    matmul 25/248、sieve 143/360、sort 79/312、spill 7/211、
+    unsigned 80/267。
+  - core/clang 比值：arith 1.25x、calls 1.22x、crc32 4.57x、fib 3.21x、
+    globals 11.5x、ifexpr 3.47x、loops 19.4x、matmul 9.92x、sieve 2.52x、
+    sort 3.95x、spill 30.1x、unsigned 3.34x；两者 scaled 退出码逐例一致。
+    volatile 调用阻止整循环消除，但 clang 仍会优化/常量折叠 `bench_main` 函数体
+    （如 `fib(24)`、`spill`），这是真实优化差距的一部分。
 
 ## 9. 风险与控制
 
