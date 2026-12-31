@@ -1669,6 +1669,51 @@ func (g *x64Gen) emitLoad(in *core.Instr) error {
 		return err
 	}
 	t := in.Result.Type
+	// Load directly into an allocated destination register when possible,
+	// avoiding a scratch load into rax/xmm0 followed by a register move.
+	directLoad := !strings.HasPrefix(mem, "[rip+")
+	if t != nil && t.IsFloat() {
+		dst := ""
+		if c := g.regAlloc.colorOf(in.Result); c != "" && directLoad {
+			dst = c
+			if t.Bits == 32 {
+				fmt.Fprintf(&g.out, "\tmovss %s, %s\n", dst, mem)
+			} else {
+				fmt.Fprintf(&g.out, "\tmovsd %s, %s\n", dst, mem)
+			}
+			return nil
+		}
+	} else if dst := g.regAlloc.colorOf(in.Result); dst != "" && gpr32Names[dst] != "" && directLoad {
+		d32 := gpr32Names[dst]
+		switch {
+		case t.IsPtr() || (t.IsInt() && t.Bits == 64):
+			fmt.Fprintf(&g.out, "\tmov %s, %s\n", dst, mem)
+		case t.IsInt() && t.Bits == 32:
+			if t.Signed {
+				fmt.Fprintf(&g.out, "\tmovsxd %s, dword %s\n", dst, mem)
+			} else {
+				fmt.Fprintf(&g.out, "\tmov %s, dword %s\n", d32, mem)
+			}
+		case t.IsInt() && t.Bits == 16:
+			if t.Signed {
+				fmt.Fprintf(&g.out, "\tmovsx %s, word %s\n", dst, mem)
+			} else {
+				fmt.Fprintf(&g.out, "\tmovzx %s, word %s\n", d32, mem)
+			}
+		case t.IsInt() && t.Bits == 8:
+			if t.Signed {
+				fmt.Fprintf(&g.out, "\tmovsx %s, byte %s\n", dst, mem)
+			} else {
+				fmt.Fprintf(&g.out, "\tmovzx %s, byte %s\n", d32, mem)
+			}
+		case t.IsInt() && t.Bits == 1:
+			fmt.Fprintf(&g.out, "\tmovzx %s, byte %s\n\tand %s, 1\n", d32, mem, d32)
+		default:
+			goto generic
+		}
+		return nil
+	}
+generic:
 	switch {
 	case t.IsPtr() || (t.IsInt() && t.Bits == 64):
 		fmt.Fprintf(&g.out, "\tmov rax, %s\n", mem)
@@ -1709,32 +1754,48 @@ func (g *x64Gen) emitStore(in *core.Instr) error {
 		return fmt.Errorf("store malformed")
 	}
 	t := in.Args[1].Type
-	if t != nil && t.IsFloat() {
-		mem, err := g.memAddress(in.Args[0], "rcx")
-		if err != nil {
-			return err
-		}
-		if err := g.loadFloat(in.Args[1], "xmm0"); err != nil {
-			return err
-		}
-		return g.storeFloatValueTo(in, mem, "xmm0")
-	}
 	mem, err := g.memAddress(in.Args[0], "rcx")
 	if err != nil {
 		return err
 	}
-	if err := g.loadVal(in.Args[1], "rax"); err != nil {
-		return err
+	if t != nil && t.IsFloat() {
+		xmm := "xmm0"
+		if c := g.regAlloc.colorOf(in.Args[1]); c != "" {
+			xmm = c
+		} else if err := g.loadFloat(in.Args[1], xmm); err != nil {
+			return err
+		}
+		return g.storeFloatValueTo(in, mem, xmm)
+	}
+	src := ""
+	if !strings.HasPrefix(mem, "[rip+") {
+		src = g.gprOf(in.Args[1])
+	}
+	if src == "" {
+		if err := g.loadVal(in.Args[1], "rax"); err != nil {
+			return err
+		}
+		src = "rax"
+	}
+	s64 := src
+	s32 := "eax"
+	if s64 != "rax" {
+		s32 = gpr32Names[s64]
+	}
+	s16, s8 := "ax", "al"
+	if s64 != "rax" {
+		s16 = gpr16Names[s64]
+		s8 = gpr8Names[s64]
 	}
 	switch {
 	case t.IsPtr() || (t.IsInt() && t.Bits == 64):
-		fmt.Fprintf(&g.out, "\tmov %s, rax\n", mem)
+		fmt.Fprintf(&g.out, "\tmov %s, %s\n", mem, s64)
 	case t.IsInt() && t.Bits == 32:
-		fmt.Fprintf(&g.out, "\tmov dword %s, eax\n", mem)
+		fmt.Fprintf(&g.out, "\tmov dword %s, %s\n", mem, s32)
 	case t.IsInt() && t.Bits == 16:
-		fmt.Fprintf(&g.out, "\tmov word %s, ax\n", mem)
+		fmt.Fprintf(&g.out, "\tmov word %s, %s\n", mem, s16)
 	case t.IsInt() && (t.Bits == 8 || t.Bits == 1):
-		fmt.Fprintf(&g.out, "\tmov byte %s, al\n", mem)
+		fmt.Fprintf(&g.out, "\tmov byte %s, %s\n", mem, s8)
 	default:
 		return fmt.Errorf("store of type %s is not supported in M2 initial backend", t)
 	}

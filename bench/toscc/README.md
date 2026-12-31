@@ -32,20 +32,20 @@ is quantized by section/raw alignment). Values are bytes:
 |---|---:|---:|---:|
 | arith | 638 | 477 | 254 |
 | calls | 745 | 701 | 479 |
-| crc32 | 604 | 404 | 376 |
+| crc32 | 604 | 404 | 370 |
 | fib | 294 | 184 | 228 |
-| globals | 1019 | 765 | 419 |
+| globals | 1019 | 765 | 410 |
 | ifexpr | 1006 | 934 | 481 |
 | loops | 595 | 291 | 235 |
-| matmul | 997 | 673 | 572 |
-| sieve | 731 | 443 | 344 |
-| sort | 944 | 558 | 461 |
+| matmul | 997 | 673 | 555 |
+| sieve | 731 | 443 | 338 |
+| sort | 944 | 558 | 440 |
 | spill | 1882 | 1369 | 1284 |
 | unsigned | 606 | 434 | 317 |
-| **total** | **10061** | **7233** | **5450** |
+| **total** | **10061** | **7233** | **5391** |
 
-Core is smaller than the old default backend on every case. Its total is 5450 B,
-24.7% below old `-O2`; only `fib` (228 vs 184) is larger than old `-O2`.
+Core is smaller than the old default backend on every case. Its total is 5391 B,
+25.5% below old `-O2`; only `fib` (228 vs 184) is larger than old `-O2`.
 
 ## Speed
 
@@ -59,16 +59,16 @@ rough work estimates so every configuration stays in the 300-650 ms range.
 |---|---:|---:|---:|---:|
 | arith | 48,000,000 | 337 | 312 | **146** |
 | calls | 40,000,000 | 519 | 313 | **202** |
-| crc32 | 600,000 | 454 | 312 | **296** |
+| crc32 | 600,000 | 454 | 312 | **295** |
 | fib | 1,300 | 377 | 345 | 348 |
-| globals | 10,000,000 | 392 | 324 | **199** |
-| ifexpr | 60,000,000 | 434 | 300 | **236** |
-| loops | 14,000,000 | 645 | 322 | 373 |
-| matmul | 300,000 | 439 | 364 | **254** |
-| sieve | 660,000 | 609 | 317 | 364 |
-| sort | 550,000 | 513 | 304 | 320 |
-| spill | 2,500,000 | 508 | 317 | **211** |
-| unsigned | 72,000,000 | 431 | 301 | 312 |
+| globals | 10,000,000 | 392 | 324 | **194** |
+| ifexpr | 60,000,000 | 434 | 300 | **235** |
+| loops | 14,000,000 | 645 | 322 | 371 |
+| matmul | 300,000 | 439 | 364 | **248** |
+| sieve | 660,000 | 609 | 317 | 363 |
+| sort | 550,000 | 513 | 304 | 313 |
+| spill | 2,500,000 | 508 | 317 | **209** |
+| unsigned | 72,000,000 | 431 | 301 | 311 |
 
 All three configurations also produced identical scaled exit codes for every
 case. For the scaled wrapper, `main` accumulates `int` return values; on
