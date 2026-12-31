@@ -159,6 +159,11 @@ func formatOperand(v *Value) string {
 			return "@" + v.Global.Name
 		}
 		return "@<nil>"
+	case VFunc:
+		if v.Func != nil {
+			return "@" + v.Func.Name
+		}
+		return "@<nil>"
 	default:
 		return valueRef(v)
 	}

@@ -385,7 +385,8 @@ int add(int a, int b);
 int getg(void);
 int main(void) {
     int a[3] = {1, 2, 3};
-    return add(getg(), 30) + add(a[0], a[2]);
+    int (*fp)(int, int) = add;
+    return fp(getg(), 30) + fp(a[0], a[2]);
 }`
 	if got := linkCoreObjectsAndExit(t, mainUnit, addUnit); got != 44 {
 		t.Fatalf("linked core objects exit = %d, want 44", got)
@@ -434,6 +435,30 @@ func TestCoreX64RelocatableBareExtern(t *testing.T) {
 	}
 }
 
+func TestCoreX64FunctionPointers(t *testing.T) {
+	coreRunExit(t, `
+int add(int a, int b) { return a + b; }
+int mul(int a, int b) { return a * b; }
+int sum6(int a, int b, int c, int d, int e, int f) {
+    return a + b + c + d + e + f;
+}
+int apply(int (*f)(int, int), int a, int b) { return f(a, b); }
+int (*gp)(int, int);
+int main(void) {
+    int (*fp)(int, int) = add;
+    int (*f6)(int, int, int, int, int, int) = sum6;
+    gp = mul;
+    int (*ops[2])(int, int) = {add, mul};
+    int r = fp(40, 2);
+    r = r + (*fp)(1, 2);
+    r = r + apply(gp, 3, 4);
+    r = r + ops[0](5, 6);
+    r = r + ops[1](2, 3);
+    r = r + f6(1, 2, 3, 4, 5, 6);
+    return r;
+}`, 95)
+}
+
 func TestCoreX64MatchesOldGoc(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Win64 PE execution is Windows-only in this slice")
@@ -448,6 +473,7 @@ func TestCoreX64MatchesOldGoc(t *testing.T) {
 		`int a[4] = {1, 2}; int b[2][2] = {{3, 4}, {[1] = 6}}; int main(void) { int c[3] = {[1] = 5}; return a[0] + a[1] + a[3] + b[0][0] + b[1][1] + c[1]; }`,
 		`int mix(int a,int b,int c,int d,int e,int f,int g){return a+2*b+3*c+4*d+5*e+6*f+7*g;} int main(void){return mix(7,6,5,4,3,2,1);}`,
 		`extern int GetCurrentProcessId(void), kernel32; int main(void) { return GetCurrentProcessId() > 0 ? 7 : 9; }`,
+		`int add(int a,int b){return a+b;} int mul(int a,int b){return a*b;} int apply(int (*f)(int,int),int a,int b){return f(a,b);} int main(void){int (*fp)(int,int)=add; int (*ops[2])(int,int)={add,mul}; return fp(40,2)+(*fp)(1,2)+apply(mul,3,4)+ops[0](5,6)+ops[1](2,3);}`,
 	}
 	for i, src := range srcs {
 		oldAsm := genAsm(t, src)

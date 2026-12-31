@@ -335,7 +335,7 @@ func verifyFunction(m *Module, fn *Function, fnSet map[*Function]bool, globals m
 			}
 		default:
 			if v.Def != nil || v.Block != nil {
-				return fmt.Errorf("constant/global value %s has a definition/block", v)
+				return fmt.Errorf("constant/global/function value %s has a definition/block", v)
 			}
 		}
 	}
@@ -415,6 +415,23 @@ func checkValueKind(m *Module, v *Value, fn *Function, globals map[string]*Globa
 		}
 		if !v.Type.Equal(PtrTo(v.Global.Type)) {
 			return fmt.Errorf("global value type %s does not match @%s", v.Type, v.Global.Name)
+		}
+	case VFunc:
+		if v.Func == nil {
+			return fmt.Errorf("function value has nil function")
+		}
+		found := false
+		for _, f := range m.Functions {
+			if f == v.Func {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("function @%s is not in this module", v.Func.Name)
+		}
+		if v.Func.Type == nil || !v.Type.Equal(PtrTo(v.Func.Type)) {
+			return fmt.Errorf("function value type %s does not match @%s", v.Type, v.Func.Name)
 		}
 	default:
 		return fmt.Errorf("unknown value kind %d", v.Kind)

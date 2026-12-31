@@ -249,6 +249,14 @@ func (g *x64Gen) loadVal(v *core.Value, reg string) error {
 			return fmt.Errorf("global value without global")
 		}
 		fmt.Fprintf(&g.out, "\tlea %s, [rip+%s]\n", reg, g.glbLabel(v.Global.Name))
+	case core.VFunc:
+		if v.Func == nil {
+			return fmt.Errorf("function value without function")
+		}
+		if v.Func.External && (!g.relocatable || v.Func.ImportLibrary != "") {
+			return fmt.Errorf("address of external function @%s is not implemented in core x64 backend", v.Func.Name)
+		}
+		fmt.Fprintf(&g.out, "\tlea %s, [rip+%s]\n", reg, g.fnLabel(v.Func.Name))
 	default:
 		return fmt.Errorf("unsupported value kind %d", v.Kind)
 	}
@@ -685,11 +693,21 @@ func (g *x64Gen) emitSelect(in *core.Instr) error {
 }
 
 func (g *x64Gen) emitCall(in *core.Instr) error {
-	if in.Callee == nil || in.Indirect != nil {
-		return fmt.Errorf("indirect core calls are not implemented in M2 initial backend")
+	if in.Callee == nil && in.Indirect == nil {
+		return fmt.Errorf("call has neither direct nor indirect callee")
 	}
-	if in.Callee.External && in.Callee.ImportLibrary == "" && !g.relocatable {
+	if in.Callee != nil && in.Indirect != nil {
+		return fmt.Errorf("call has both direct and indirect callee")
+	}
+	if in.Callee != nil && in.Callee.External && in.Callee.ImportLibrary == "" && !g.relocatable {
 		return fmt.Errorf("external call @%s has no import library; declare it as 'extern ret %s(args), dll;'", in.Callee.Name, in.Callee.Name)
+	}
+	// Evaluate the indirect target into r10 before loading arguments: r10 is
+	// not an argument register on Win64 and loadVal never clobbers it.
+	if in.Indirect != nil {
+		if err := g.loadVal(in.Indirect, "r10"); err != nil {
+			return err
+		}
 	}
 	// Win64 ABI: first four integral/pointer args go in rcx/rdx/r8/r9; the
 	// rest are placed above the 32-byte shadow (home) space at [rsp+32],
@@ -713,7 +731,11 @@ func (g *x64Gen) emitCall(in *core.Instr) error {
 		}
 		fmt.Fprintf(&g.out, "\tmov [rsp+%d], rax\n", 32+8*(i-4))
 	}
-	fmt.Fprintf(&g.out, "\tcall %s\n", g.fnLabel(in.Callee.Name))
+	if in.Indirect != nil {
+		g.out.WriteString("\tcall r10\n")
+	} else {
+		fmt.Fprintf(&g.out, "\tcall %s\n", g.fnLabel(in.Callee.Name))
+	}
 	fmt.Fprintf(&g.out, "\tadd rsp, %d\n", callAlloc)
 	if in.Result != nil {
 		g.canon(in.Result.Type)

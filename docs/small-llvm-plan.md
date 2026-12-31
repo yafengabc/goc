@@ -103,7 +103,7 @@ C AST (goc/frontend)
   - 外部函数原型自动转为 core `declare func`
   - `GenCoreModule(prog, linux)` + `goc -emit-core-ir`（/`--emit-core-ir`）文本输出
   - M1 明确拒绝：浮点、struct/union、字符串字面量、goto/label、内联汇编、
-    间接调用、varargs
+    varargs
   - `src/goc/coregen_test.go` 覆盖简单调用/if、循环/数组/指针、globals/外部声明/
     递归、逻辑短路/三目、零初始化指针，并验证旧 goc 路径仍可工作。
 - **M1 之后的下一步**：把 `coregen` 接入新的 x64 后端（M2），在此之前可先扩展
@@ -115,8 +115,8 @@ C AST (goc/frontend)
   - 每个 SSA 值/参数使用栈槽，phi 在分支边上做并行拷贝（带循环 temp 破环）
   - 支持 M1 coregen 的整数/指针/数组/控制流/递归/直接调用/全局标量
   - Win64 ABI 入口 `_start`（ExitProcess）、前 4 个参数走寄存器、其余走栈参数、16 字节栈对齐
-  - 支持 `-c` 生成可重定位 COFF 对象；暂限：仅 `x86_64-windows`、间接调用未实现，
-    可执行模式的外部调用需在原型上给出 DLL
+  - 支持 `-c` 生成可重定位 COFF 对象和函数指针/间接调用；暂限：仅
+    `x86_64-windows`，可执行模式的外部调用需在原型上给出 DLL
 - CLI：`goc -core-x64 -o app.exe prog.c` 走新核心 + 新 x64 后端；
   `goc -emit-core-ir prog.c` 输出文本 IR。
 - 测试：`corex64_test.go` 汇编并运行生成 PE，覆盖 if/call、循环/数组/指针、
@@ -196,6 +196,22 @@ C AST (goc/frontend)
   冲突；CLI 自动从源文件名取 unit。
 - 测试：核心对象单元（main + add/global）和 Win32 导入对象通过 gocld 实际链接并运行；
   多单元含同名 static 局部/全局/函数验证互不干扰；裸 extern 对象引用可链接到另一单元。
+
+## M2 函数指针与间接调用
+
+- core IR：新增 `ValueKind VFunc` + `Value.Func` 与 `Builder.FuncAddr`；`VFunc` 类型为
+  `*func`，验证器检查函数属于本模块且地址类型匹配。printer 以 `@func` 输出。
+- x64：`VFunc` 通过 `lea reg, [rip+func]` 取地址；`OpCall.Indirect` 先把目标装入
+  `r10`，再按 Win64 规则装载参数，最后 `call r10`（支持超过 4 个参数）。
+  对象模式下裸跨单元函数地址允许由链接器重定位；外部 DLL 函数取地址仍明确拒绝。
+- coregen：函数标识符/`&func` 求值为函数指针；`*fp` 作为函数指示符不再错误 load；
+  `fp(args)`、`(*fp)(args)`、函数指针参数/返回值、全局/局部函数指针变量、函数指针
+  数组初始化都通过 `Builder.CallIndirect` 降低；变量会按 C 语义遮蔽同名函数。
+- 仍明确拒绝：全局/static 函数指针常量的符号初值（需数据重定位），以及外部 DLL
+  函数的地址取值。
+- 测试：core IR 验证/打印；coregen IR 检查；x64 实际运行 `fp`/`*fp`/函数指针参数、
+  函数指针数组、全局函数指针、6 参数间接调用；多单元 COFF 对象用外部函数地址
+  跨单元链接，并与旧 goc 差分。
 
 ## 9. 风险与控制
 

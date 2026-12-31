@@ -350,6 +350,32 @@ func TestCoreGenRejectsStringArrayInit(t *testing.T) {
 	}
 }
 
+func TestCoreGenFunctionPointers(t *testing.T) {
+	src := `
+int add(int a, int b) { return a + b; }
+int mul(int a, int b) { return a * b; }
+int apply(int (*f)(int, int), int a, int b) { return f(a, b); }
+int (*gp)(int, int);
+int main(void) {
+    int (*fp)(int, int) = add;
+    gp = mul;
+    int (*ops[2])(int, int) = {add, mul};
+    return fp(40, 2) + (*fp)(1, 2) + apply(gp, 3, 4) + ops[0](5, 6) + ops[1](2, 3);
+}`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`func @apply(*(i32, i32) -> i32 %f, i32 %a, i32 %b) -> i32 {`,
+		`alloca *(i32, i32) -> i32`,
+		`store *(i32, i32) -> i32 @add,`,
+		`store *(i32, i32) -> i32 @mul, @gp`,
+		`call i32 %`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+}
+
 func TestCoreGenExternalImportLibrary(t *testing.T) {
 	src := `
 extern int GetCurrentProcessId(void), kernel32;

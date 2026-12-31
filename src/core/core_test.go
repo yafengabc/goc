@@ -364,6 +364,39 @@ func TestArrayLeafTypesAndGlobalInit(t *testing.T) {
 	}
 }
 
+func TestFuncAddrAndIndirectCall(t *testing.T) {
+	m := NewModule("fp", X86_64Windows())
+	add, err := m.NewFunction("add", FuncOf(I32, []*Type{I32, I32}, false), []string{"a", "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ba := NewBuilder(add)
+	ba.Ret(ba.Add(add.Params[0], add.Params[1]))
+	mainFn, _ := m.NewFunction("main", FuncOf(I32, nil, false), nil)
+	b := NewBuilder(mainFn)
+	fp := b.Alloca(PtrTo(add.Type), 8)
+	addr := b.FuncAddr(add)
+	b.Store(fp, addr, 8, false)
+	loaded := b.Load(fp, 8, false)
+	r := b.CallIndirect(loaded, b.ConstInt(40, I32), b.ConstInt(2, I32))
+	b.Ret(r)
+	if err := b.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	text := m.String()
+	for _, want := range []string{
+		`store *(i32, i32) -> i32 @add`,
+		`call i32 %t2(40, 2)`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("module print missing %q:\n%s", want, text)
+		}
+	}
+}
+
 func TestImportLibraryHint(t *testing.T) {
 	m := NewModule("imp", X86_64Windows())
 	decl, err := m.NewDeclaration("GetCurrentProcessId", FuncOf(I32, nil, false))

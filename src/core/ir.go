@@ -13,6 +13,7 @@ const (
 	VConstFloat
 	VConstNull
 	VGlobal
+	VFunc
 )
 
 // Value is an SSA virtual register, a function parameter, a constant or the
@@ -22,11 +23,12 @@ type Value struct {
 	Name   string
 	Kind   ValueKind
 	Type   *Type
-	Int    int64   // VConstInt
-	Float  float64 // VConstFloat (f32/f64; f128 needs later lowering)
-	Global *Global // VGlobal
-	Def    *Instr  // nil for params/constants/global values
-	Block  *Block  // defining block; entry for params, nil for constants
+	Int    int64     // VConstInt
+	Float  float64   // VConstFloat (f32/f64; f128 needs later lowering)
+	Global *Global   // VGlobal
+	Func   *Function // VFunc (function address)
+	Def    *Instr    // nil for params/constants/global values
+	Block  *Block    // defining block; entry for params, nil for constants
 	Owner  *Function
 }
 
@@ -39,6 +41,9 @@ func (v *Value) String() string {
 	}
 	if v.Kind == VParam {
 		return fmt.Sprintf("%%arg%d", v.ID)
+	}
+	if v.Kind == VFunc && v.Func != nil {
+		return "@" + v.Func.Name
 	}
 	return fmt.Sprintf("%%v%d", v.ID)
 }

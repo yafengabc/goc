@@ -64,11 +64,8 @@ func (fg *funcGen) typeOf(e frontend.Expr) (*frontend.Type, error) {
 		if t, ok := fg.cg.globalTyp[x.Name]; ok {
 			return t, nil
 		}
-		if fn, ok := fg.cg.funcs[x.Name]; ok {
-			_ = fn
-			if p, ok := fg.cg.protos[x.Name]; ok {
-				return frontend.PtrType(frontend.FuncType(p.Ret, p.ParamTypes)), nil
-			}
+		if fd := fg.cg.funcDeclFor(x.Name); fd != nil {
+			return frontend.PtrType(funcDeclFrontendType(fd)), nil
 		}
 		return nil, fmt.Errorf("unknown identifier %q", x.Name)
 	case *frontend.Unary:
@@ -141,6 +138,18 @@ func (fg *funcGen) typeOf(e frontend.Expr) (*frontend.Type, error) {
 	case *frontend.CastExpr:
 		return x.Typ, nil
 	case *frontend.Call:
+		if v := fg.lookupVar(x.Name); v != nil {
+			if ft := frontend.FuncTypeOf(v.typ); ft != nil {
+				return ft.Ret, nil
+			}
+			return nil, fmt.Errorf("called object %q is not a function pointer", x.Name)
+		}
+		if t, ok := fg.cg.globalTyp[x.Name]; ok {
+			if ft := frontend.FuncTypeOf(t); ft != nil {
+				return ft.Ret, nil
+			}
+			return nil, fmt.Errorf("called object %q is not a function pointer", x.Name)
+		}
 		return fg.lookupFuncReturnType(x.Name)
 	case *frontend.IndirectCall:
 		if x.UFCS != nil {
@@ -220,6 +229,24 @@ func (cg *coreGen) cfgPrototype(name string) (*frontend.FuncDecl, bool) {
 		return p, true
 	}
 	return nil, false
+}
+
+func (cg *coreGen) funcDeclFor(name string) *frontend.FuncDecl {
+	for _, fd := range cg.prog.Funcs {
+		if fd != nil && fd.Name == name && fd.Body != nil {
+			return fd
+		}
+	}
+	if p, ok := cg.protos[name]; ok {
+		return p
+	}
+	return nil
+}
+
+func funcDeclFrontendType(fd *frontend.FuncDecl) *frontend.Type {
+	ft := frontend.FuncType(fd.Ret, fd.ParamTypes)
+	ft.Variadic = fd.Variadic
+	return ft
 }
 
 func (fg *funcGen) constZero(ct *core.Type) (*core.Value, error) {
@@ -415,19 +442,49 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 			val, typ, err := fg.loadLValue(addr, fg.cg.globalTyp[x.Name])
 			return val, typ, err
 		}
-		if _, ok := fg.cg.funcs[x.Name]; ok {
-			return nil, nil, fmt.Errorf("function %q used as a value is not implemented in M1", x.Name)
+		if fd := fg.cg.funcDeclFor(x.Name); fd != nil {
+			fn, err := fg.lookupFunction(x.Name)
+			if err != nil {
+				return nil, nil, err
+			}
+			v := fg.b.FuncAddr(fn)
+			if v == nil {
+				return nil, nil, fg.b.Err()
+			}
+			return v, frontend.PtrType(funcDeclFrontendType(fd)), nil
 		}
 		return nil, nil, fmt.Errorf("unknown identifier %q", x.Name)
 	case *frontend.Unary:
 		switch x.Op {
 		case "&":
+			// &func is the same function pointer as the function designator;
+			// &var still needs an addressable object.
+			if id, ok := x.E.(*frontend.Ident); ok && fg.lookupVar(id.Name) == nil {
+				if _, isGlobal := fg.cg.globals[id.Name]; !isGlobal {
+					if fd := fg.cg.funcDeclFor(id.Name); fd != nil {
+						return fg.evalExpr(id)
+					}
+				}
+			}
 			addr, typ, err := fg.evalLValue(x.E)
 			if err != nil {
 				return nil, nil, err
 			}
 			return addr, frontend.PtrType(typ), nil
 		case "*":
+			// Dereferencing a function pointer yields a function designator,
+			// which immediately decays back to the same pointer in a value
+			// context. Never load the function's first instruction bytes.
+			if t, terr := fg.typeOf(x.E); terr == nil {
+				d := decayType(t)
+				if d != nil && d.Kind == frontend.KPtr && d.Elem != nil && d.Elem.Kind == frontend.KFunc {
+					v, _, err := fg.evalExpr(x.E)
+					if err != nil {
+						return nil, nil, err
+					}
+					return v, frontend.PtrType(d.Elem), nil
+				}
+			}
 			addr, typ, err := fg.evalLValue(x)
 			if err != nil {
 				return nil, nil, err
@@ -570,7 +627,7 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 		if x.UFCS != nil {
 			return fg.evalCall(x.UFCS)
 		}
-		return nil, nil, fmt.Errorf("indirect calls are not implemented in M1")
+		return fg.evalIndirectCall(x.Fn, x.Args)
 	case *frontend.Index:
 		addr, lt, err := fg.evalLValue(x)
 		if err != nil {
@@ -1014,6 +1071,20 @@ func (fg *funcGen) evalCondExpr(x *frontend.CondExpr) (*core.Value, *frontend.Ty
 }
 
 func (fg *funcGen) evalCall(x *frontend.Call) (*core.Value, *frontend.Type, error) {
+	// A local/global function-pointer variable shadows a same-named function,
+	// exactly as in C; "fp(args)" through such a variable is an indirect call.
+	if v := fg.lookupVar(x.Name); v != nil {
+		if frontend.FuncTypeOf(v.typ) != nil {
+			return fg.evalIndirectCall(&frontend.Ident{Name: x.Name}, x.Args)
+		}
+		return nil, nil, fmt.Errorf("called object %q is not a function pointer", x.Name)
+	}
+	if t, ok := fg.cg.globalTyp[x.Name]; ok {
+		if frontend.FuncTypeOf(t) != nil {
+			return fg.evalIndirectCall(&frontend.Ident{Name: x.Name}, x.Args)
+		}
+		return nil, nil, fmt.Errorf("called object %q is not a function pointer", x.Name)
+	}
 	fn, err := fg.lookupFunction(x.Name)
 	if err != nil {
 		return nil, nil, err
@@ -1051,4 +1122,49 @@ func (fg *funcGen) evalCall(x *frontend.Call) (*core.Value, *frontend.Type, erro
 		}
 	}
 	return res, retType, nil
+}
+
+// evalIndirectCall evaluates a call through a computed function-pointer value.
+// The callee expression is evaluated once before the arguments, matching C.
+func (fg *funcGen) evalIndirectCall(callee frontend.Expr, argExprs []frontend.Expr) (*core.Value, *frontend.Type, error) {
+	fv, _, err := fg.evalExpr(callee)
+	if err != nil {
+		return nil, nil, err
+	}
+	if fv == nil || fv.Type == nil || !fv.Type.IsPtr() || fv.Type.Elem == nil || fv.Type.Elem.Kind != core.FuncKind {
+		t := "nil"
+		if fv != nil && fv.Type != nil {
+			t = fv.Type.String()
+		}
+		return nil, nil, fmt.Errorf("indirect call target has type %s, want function pointer", t)
+	}
+	ftCore := fv.Type.Elem
+	if len(argExprs) < len(ftCore.Params) || (!ftCore.Variadic && len(argExprs) != len(ftCore.Params)) {
+		return nil, nil, fmt.Errorf("indirect call: got %d args, want %d", len(argExprs), len(ftCore.Params))
+	}
+	args := make([]*core.Value, 0, len(argExprs))
+	for i, ae := range argExprs {
+		v, at, err := fg.evalExpr(ae)
+		if err != nil {
+			return nil, nil, err
+		}
+		if i < len(ftCore.Params) {
+			v, err = fg.convertForType(v, at, ftCore.Params[i])
+			if err != nil {
+				return nil, nil, fmt.Errorf("indirect call arg %d: %w", i, err)
+			}
+		}
+		args = append(args, v)
+	}
+	res := fg.b.CallIndirect(fv, args...)
+	// Resolve the C-level return type for the expression result.
+	ct, err := fg.typeOf(callee)
+	if err != nil {
+		return nil, nil, err
+	}
+	ft := frontend.FuncTypeOf(decayType(ct))
+	if ft == nil || ft.Ret == nil {
+		return nil, nil, fmt.Errorf("cannot resolve indirect call signature")
+	}
+	return res, ft.Ret, nil
 }

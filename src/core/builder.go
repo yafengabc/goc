@@ -120,6 +120,23 @@ func (b *Builder) GlobalAddr(g *Global) *Value {
 	return val
 }
 
+// FuncAddr returns a pointer-to-function value naming fn. It is usable as an
+// operand, stored/loaded through function-pointer objects, or passed as the
+// indirect callee of CallIndirect.
+func (b *Builder) FuncAddr(fn *Function) *Value {
+	if fn == nil || fn.Type == nil || fn.Type.Kind != FuncKind {
+		b.fail("function address needs a function")
+		return nil
+	}
+	typ := PtrTo(fn.Type)
+	if b.Fn == nil {
+		return &Value{Kind: VFunc, Type: typ, Func: fn}
+	}
+	val := b.Fn.newValue(VFunc, typ, "")
+	val.Func = fn
+	return val
+}
+
 // Binary operations. Both operands must have the same type; the result type
 // equals the operand type.
 func (b *Builder) binary(op Opcode, x, y *Value) *Value {
