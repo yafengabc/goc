@@ -973,12 +973,23 @@ func (g *x64Gen) emitBlock(fn *core.Function, b *core.Block) error {
 	if len(b.Instrs) > 0 {
 		fused = g.fusedICmpForTerm(b, b.Instrs[len(b.Instrs)-1])
 	}
+	skipSelectCmp := map[*core.Instr]bool{}
+	for _, in := range b.Instrs {
+		if in != nil && in.Op == core.OpSelect {
+			if cmp := g.icmpForSelect(b, in); cmp != nil {
+				skipSelectCmp[cmp] = true
+			}
+		}
+	}
 	for _, in := range b.Instrs {
 		if in.Op == core.OpPhi {
 			continue // phis are materialized on incoming edges
 		}
 		if in == fused {
 			continue // emitted as part of the fused conditional branch
+		}
+		if skipSelectCmp[in] {
+			continue // emitted as part of the fused select
 		}
 		if err := g.emitInstr(fn, b, in); err != nil {
 			return err
@@ -1171,7 +1182,7 @@ func (g *x64Gen) emitInstr(fn *core.Function, b *core.Block, in *core.Instr) err
 	case core.OpGEP:
 		return g.emitGEP(in)
 	case core.OpSelect:
-		return g.emitSelect(in)
+		return g.emitSelect(b, in)
 	case core.OpCall:
 		return g.emitCall(in)
 	case core.OpBr:
@@ -2079,18 +2090,95 @@ func (g *x64Gen) addIndex(baseReg string, idx *core.Value, size int64) error {
 	return nil
 }
 
-func (g *x64Gen) emitSelect(in *core.Instr) error {
+func (g *x64Gen) icmpForSelect(b *core.Block, in *core.Instr) *core.Instr {
+	if b == nil || in == nil || in.Op != core.OpSelect || len(in.Args) != 3 {
+		return nil
+	}
+	cond := in.Args[0]
+	if cond == nil || cond.Def == nil || cond.Def.Op != core.OpICmp ||
+		cond.Block != b || len(cond.Def.Args) != 2 {
+		return nil
+	}
+	if g.useCount[cond] != 1 {
+		return nil
+	}
+	return cond.Def
+}
+
+func cmpCondSuffix(pred core.CmpPred) (string, bool) {
+	switch pred {
+	case core.CmpEq:
+		return "e", true
+	case core.CmpNe:
+		return "ne", true
+	case core.CmpSlt:
+		return "l", true
+	case core.CmpSle:
+		return "le", true
+	case core.CmpSgt:
+		return "g", true
+	case core.CmpSge:
+		return "ge", true
+	case core.CmpUlt:
+		return "b", true
+	case core.CmpUle:
+		return "be", true
+	case core.CmpUgt:
+		return "a", true
+	case core.CmpUge:
+		return "ae", true
+	}
+	return "", false
+}
+
+// emitCmpFlags writes a cmp for a fused integer comparison. Subsequent mov/lea
+// operand loads do not disturb the flags, so a following cmovcc can use them.
+func (g *x64Gen) emitCmpFlags(a, b *core.Value) error {
+	if a == nil || b == nil {
+		return fmt.Errorf("icmp has nil operand")
+	}
+	r0 := g.gprOf(a)
+	r1 := g.gprOf(b)
+	imm, hasImm := g.immOperand(b)
+	switch {
+	case r0 != "" && hasImm:
+		fmt.Fprintf(&g.out, "\tcmp %s, %d\n", r0, imm)
+	case r0 != "" && r1 != "":
+		fmt.Fprintf(&g.out, "\tcmp %s, %s\n", r0, r1)
+	case r0 != "":
+		if err := g.loadVal(b, "rcx"); err != nil {
+			return err
+		}
+		fmt.Fprintf(&g.out, "\tcmp %s, rcx\n", r0)
+	case hasImm:
+		if err := g.loadVal(a, "rax"); err != nil {
+			return err
+		}
+		fmt.Fprintf(&g.out, "\tcmp rax, %d\n", imm)
+	default:
+		if err := g.loadVal(a, "rax"); err != nil {
+			return err
+		}
+		if err := g.loadVal(b, "rcx"); err != nil {
+			return err
+		}
+		g.out.WriteString("\tcmp rax, rcx\n")
+	}
+	return nil
+}
+
+func (g *x64Gen) emitSelect(b *core.Block, in *core.Instr) error {
 	if len(in.Args) != 3 || in.Result == nil {
 		return fmt.Errorf("select malformed")
 	}
-	if err := g.loadVal(in.Args[0], "rax"); err != nil {
-		return err
-	}
-	lFalse := g.nextLabel("self")
-	lEnd := g.nextLabel("sele")
-	g.out.WriteString("\ttest rax, rax\n")
-	fmt.Fprintf(&g.out, "\tjz %s\n", lFalse)
 	if in.Result.Type.IsFloat() {
+		if err := g.loadVal(in.Args[0], "rax"); err != nil {
+			return err
+		}
+		lFalse := g.nextLabel("self")
+		lEnd := g.nextLabel("sele")
+		g.out.WriteString("\ttest rax, rax\n")
+		fmt.Fprintf(&g.out, "\tjz %s\n", lFalse)
 		if err := g.loadFloat(in.Args[1], "xmm0"); err != nil {
 			return err
 		}
@@ -2102,17 +2190,36 @@ func (g *x64Gen) emitSelect(in *core.Instr) error {
 		fmt.Fprintf(&g.out, "%s:\n", lEnd)
 		return g.storeResultFloat(in, "xmm0")
 	}
-	if err := g.loadVal(in.Args[1], "rax"); err != nil {
+	cc := "ne"
+	if cmp := g.icmpForSelect(b, in); cmp != nil {
+		suffix, ok := cmpCondSuffix(cmp.Pred)
+		if !ok {
+			return fmt.Errorf("unsupported integer predicate %s", cmp.Pred)
+		}
+		if err := g.emitCmpFlags(cmp.Args[0], cmp.Args[1]); err != nil {
+			return err
+		}
+		cc = suffix
+	} else {
+		if err := g.loadVal(in.Args[0], "rdx"); err != nil {
+			return err
+		}
+		g.out.WriteString("\ttest rdx, rdx\n")
+	}
+	dst := "rax"
+	if c := g.regAlloc.colorOf(in.Result); c != "" && gpr32Names[c] != "" {
+		dst = c
+	}
+	// mov/lea operand loads preserve the flags; load true first in case it
+	// shares the destination register with the final false value.
+	if err := g.loadVal(in.Args[1], "rcx"); err != nil {
 		return err
 	}
-	fmt.Fprintf(&g.out, "\tjmp %s\n", lEnd)
-	fmt.Fprintf(&g.out, "%s:\n", lFalse)
-	if err := g.loadVal(in.Args[2], "rax"); err != nil {
+	if err := g.loadVal(in.Args[2], dst); err != nil {
 		return err
 	}
-	fmt.Fprintf(&g.out, "%s:\n", lEnd)
-	g.canon(in.Result.Type)
-	return g.storeResult(in, "rax")
+	fmt.Fprintf(&g.out, "\tcmov%s %s, rcx\n", cc, dst)
+	return g.storeResult(in, dst)
 }
 
 func (g *x64Gen) emitCall(in *core.Instr) error {

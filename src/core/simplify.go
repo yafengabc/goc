@@ -624,7 +624,8 @@ func simplifyFunction(fn *Function) error {
 	applyRewrites()
 	for round := 0; round < 16; round++ {
 		phiChanged := foldTrivialPhis(fn, repl, resolve)
-		if phiChanged {
+		selChanged := foldDiamondSelect(fn, repl)
+		if phiChanged || selChanged {
 			applyRewrites()
 		}
 		beforeBlocks := len(fn.Blocks)
@@ -639,7 +640,7 @@ func simplifyFunction(fn *Function) error {
 		for _, b := range fn.Blocks {
 			afterInstrs += len(b.Instrs)
 		}
-		if !phiChanged && beforeBlocks == len(fn.Blocks) && beforeInstrs == afterInstrs {
+		if !phiChanged && !selChanged && beforeBlocks == len(fn.Blocks) && beforeInstrs == afterInstrs {
 			break
 		}
 	}
@@ -1094,6 +1095,148 @@ func foldTrivialPhis(fn *Function, repl map[*Value]*Value, resolve func(*Value) 
 		}
 	}
 	return changed
+}
+
+// foldDiamondSelect converts a one-arm empty diamond into OpSelect:
+//
+//	B: condbr cond, M, F        B: s = select cond, trueVal, falseVal
+//	F: br M                 =>      br M
+//	M: p = phi [B: trueVal], [F: falseVal]
+//
+// and the mirrored form where the false edge goes directly to M. It removes
+// conditional branches, phi nodes and the now-empty arm block, reducing code
+// size and enabling a branchless backend select.
+func foldDiamondSelect(fn *Function, repl map[*Value]*Value) bool {
+	if fn == nil || len(fn.Blocks) < 3 {
+		return false
+	}
+	cfg := BuildCFG(fn)
+	dt := Dominators(fn, cfg)
+	dropped := map[*Value]bool{}
+	for _, b := range fn.Blocks {
+		if b == nil || len(b.Instrs) == 0 {
+			continue
+		}
+		term := b.Instrs[len(b.Instrs)-1]
+		if term == nil || term.Op != OpCondBr || len(term.Args) != 1 || term.Args[0] == nil {
+			continue
+		}
+		cond := term.Args[0]
+		try := func(M, arm *Block, trueDirect bool) bool {
+			if M == nil || arm == nil || M == b || arm == b || M == arm || M == fn.Entry {
+				return false
+			}
+			if trueDirect {
+				if term.True != M || term.False != arm {
+					return false
+				}
+			} else {
+				if term.False != M || term.True != arm {
+					return false
+				}
+			}
+			if len(arm.Instrs) != 1 {
+				return false
+			}
+			at := arm.Instrs[0]
+			if at == nil || at.Op != OpBr || at.Target != M {
+				return false
+			}
+			if len(cfg.Preds[arm]) != 1 || cfg.Preds[arm][0] != b {
+				return false
+			}
+			pm := cfg.Preds[M]
+			if len(pm) != 2 || !((pm[0] == b && pm[1] == arm) || (pm[0] == arm && pm[1] == b)) {
+				return false
+			}
+			if dt != nil && (!dt.Dominates(b, M) || dt.Dominates(M, b)) {
+				return false
+			}
+			var phis []*Instr
+			for _, in := range M.Instrs {
+				if in == nil || in.Op != OpPhi {
+					break
+				}
+				phis = append(phis, in)
+			}
+			if len(phis) == 0 {
+				return false
+			}
+			type selInfo struct {
+				phi    *Instr
+				tv, fv *Value
+			}
+			infos := make([]selInfo, 0, len(phis))
+			for _, phi := range phis {
+				if len(phi.Incoming) != 2 {
+					return false
+				}
+				var vb, va *Value
+				for _, inc := range phi.Incoming {
+					if inc.Block == b {
+						vb = inc.Value
+					} else if inc.Block == arm {
+						va = inc.Value
+					}
+				}
+				if vb == nil || va == nil {
+					return false
+				}
+				tv, fv := vb, va
+				if !trueDirect {
+					tv, fv = va, vb
+				}
+				infos = append(infos, selInfo{phi: phi, tv: tv, fv: fv})
+			}
+			termIdx := len(b.Instrs) - 1
+			selInstrs := make([]*Instr, 0, len(infos))
+			for _, si := range infos {
+				res := fn.newValue(VReg, si.phi.Result.Type, "")
+				sel := &Instr{Op: OpSelect, Args: []*Value{cond, si.tv, si.fv}, Result: res}
+				res.Def = sel
+				res.Block = b
+				repl[si.phi.Result] = res
+				dropped[si.phi.Result] = true
+				selInstrs = append(selInstrs, sel)
+			}
+			M.Instrs = M.Instrs[len(phis):]
+			tail := make([]*Instr, 0, len(selInstrs)+1)
+			tail = append(tail, selInstrs...)
+			tail = append(tail, term)
+			b.Instrs = append(b.Instrs[:termIdx], tail...)
+			term.Op = OpBr
+			term.Args = nil
+			term.Target = M
+			term.True, term.False = nil, nil
+			if len(dropped) > 0 {
+				kept := fn.Values[:0]
+				for _, v := range fn.Values {
+					if v != nil && !dropped[v] {
+						kept = append(kept, v)
+					}
+				}
+				fn.Values = kept
+			}
+			return true
+		}
+		// False arm is an empty block jumping to the direct true target M.
+		if term.False != nil && term.False != b && term.False != term.True &&
+			len(term.False.Instrs) == 1 && term.False.Instrs[0] != nil &&
+			term.False.Instrs[0].Op == OpBr {
+			if try(term.False.Instrs[0].Target, term.False, true) {
+				return true
+			}
+		}
+		// True arm is an empty block jumping to the direct false target M.
+		if term.True != nil && term.True != b && term.True != term.False &&
+			len(term.True.Instrs) == 1 && term.True.Instrs[0] != nil &&
+			term.True.Instrs[0].Op == OpBr {
+			if try(term.True.Instrs[0].Target, term.True, false) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func simplifyCFG(fn *Function) error {

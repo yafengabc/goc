@@ -142,6 +142,16 @@ int main(void) {
 }`, 3)
 }
 
+func TestCoreX64DiamondSelect(t *testing.T) {
+	coreRunExit(t, `
+int g = 5;
+int main(void) {
+    int a = g > 3 ? 10 : 20;
+    int b = g < 3 ? 30 : 40;
+    return a + b;
+}`, 50)
+}
+
 func TestCoreX64LinearExpression(t *testing.T) {
 	coreRunExit(t, `
 int gn = 7;
@@ -1509,7 +1519,7 @@ int main(void) { return pick(1); }`)
 	if _, err := EmitCoreX64(mod); err != nil {
 		t.Fatalf("EmitCoreX64: %v", err)
 	}
-	afterAlloca, afterMem, phis := 0, 0, 0
+	afterAlloca, afterMem, phis, selects := 0, 0, 0, 0
 	for _, fn := range mod.Functions {
 		for _, b := range fn.Blocks {
 			for _, in := range b.Instrs {
@@ -1520,6 +1530,8 @@ int main(void) { return pick(1); }`)
 					afterMem++
 				case core.OpPhi:
 					phis++
+				case core.OpSelect:
+					selects++
 				}
 			}
 		}
@@ -1527,8 +1539,8 @@ int main(void) { return pick(1); }`)
 	if afterAlloca != 0 || afterMem != 0 {
 		t.Errorf("scalar memory ops survived backend mem2reg: alloca=%d mem=%d", afterAlloca, afterMem)
 	}
-	if phis == 0 {
-		t.Errorf("expected a phi after promoting if/else local")
+	if phis+selects == 0 {
+		t.Errorf("expected a phi or select after promoting if/else local")
 	}
 }
 

@@ -1148,6 +1148,41 @@ func TestSimplifyLinearize(t *testing.T) {
 	}
 }
 
+func TestSimplifyDiamondSelect(t *testing.T) {
+	m := NewModule("diamond", X86_64Windows())
+	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{I1}, false), []string{"c"})
+	c := fn.Params[0]
+	arm := fn.NewBlock("arm")
+	merge := fn.NewBlock("merge")
+	b := NewBuilder(fn)
+	b.CondBr(c, merge, arm)
+	b.SetBlock(arm)
+	b.Br(merge)
+	b.SetBlock(merge)
+	phi := b.Phi(I32)
+	b.AddIncoming(phi, fn.Entry, b.ConstInt(10, I32))
+	b.AddIncoming(phi, arm, b.ConstInt(20, I32))
+	b.Ret(phi.Result)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	if n := countOps(fn, OpPhi); n != 0 {
+		t.Fatalf("diamond phi survived: %d\n%s", n, fn.Dump())
+	}
+	if n := countOps(fn, OpSelect); n != 1 {
+		t.Fatalf("expected one select, got %d\n%s", n, fn.Dump())
+	}
+	if fn.BlockByName("arm") != nil {
+		t.Fatalf("empty arm block survived:\n%s", fn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
 func TestSimplifySignedPow2DivMod(t *testing.T) {
 	m := NewModule("sdivpow2", X86_64Windows())
 	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{I32}, false), []string{"x"})
