@@ -1383,6 +1383,65 @@ func simplifyCFG(fn *Function) error {
 			changed = true
 		}
 		if !changed {
+			// Merge linear blocks A -> B when B has exactly one predecessor A
+			// and neither block has phis. This ports toscc's cleanupCFG block
+			// merging and exposes larger straight-line regions to memory/GVN
+			// folds.
+			mergeCFG := BuildCFG(fn)
+			for _, a := range fn.Blocks {
+				if a == nil || len(a.Instrs) == 0 {
+					continue
+				}
+				if a.Instrs[0] != nil && a.Instrs[0].Op == OpPhi {
+					continue
+				}
+				term := a.Instrs[len(a.Instrs)-1]
+				if term == nil || term.Op != OpBr || term.Target == nil {
+					continue
+				}
+				bb := term.Target
+				if bb == a || bb == fn.Entry || len(bb.Instrs) == 0 {
+					continue
+				}
+				if bb.Instrs[0] != nil && bb.Instrs[0].Op == OpPhi {
+					continue
+				}
+				preds := mergeCFG.Preds[bb]
+				if len(preds) != 1 || preds[0] != a {
+					continue
+				}
+				a.Instrs = append(a.Instrs[:len(a.Instrs)-1], bb.Instrs...)
+				for _, in := range bb.Instrs {
+					if in != nil && in.Result != nil {
+						in.Result.Block = a
+					}
+				}
+				for _, blk := range fn.Blocks {
+					for _, in := range blk.Instrs {
+						if in == nil || in.Op != OpPhi {
+							continue
+						}
+						for i := range in.Incoming {
+							if in.Incoming[i].Block == bb {
+								in.Incoming[i].Block = a
+							}
+						}
+					}
+				}
+				keptBlocks := fn.Blocks[:0]
+				for _, blk := range fn.Blocks {
+					if blk == bb {
+						continue
+					}
+					blk.Index = len(keptBlocks)
+					keptBlocks = append(keptBlocks, blk)
+				}
+				fn.Blocks = keptBlocks
+				changed = true
+				break
+			}
+		}
+		if !changed {
 			return nil
 		}
 	}

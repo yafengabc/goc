@@ -838,6 +838,31 @@ func TestSimplifyCFGConstantBranches(t *testing.T) {
 	}
 }
 
+func TestSimplifyMergeLinearBlocks(t *testing.T) {
+	m := NewModule("merge", X86_64Windows())
+	fn, _ := m.NewFunction("f", FuncOf(I32, nil, false), nil)
+	b1 := fn.NewBlock("b1")
+	b2 := fn.NewBlock("b2")
+	b := NewBuilder(fn)
+	b.Br(b1)
+	b.SetBlock(b1)
+	b.Br(b2)
+	b.SetBlock(b2)
+	b.Ret(b.ConstInt(5, I32))
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	if len(fn.Blocks) != 1 {
+		t.Fatalf("linear blocks not merged: %d blocks\n%s", len(fn.Blocks), fn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
 func TestSimplifyTrivialPhiSameValue(t *testing.T) {
 	m := NewModule("phitrivial", X86_64Windows())
 	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{I1}, false), []string{"c"})
