@@ -969,6 +969,27 @@ __goc_iat_thunk_GetCurrentProcessId:
     sort 1.46x、spill 1.00x、unsigned 1.01x；两者 scaled 退出码逐例一致。
     volatile 调用阻止整循环消除，但 clang 仍会优化/常量折叠 `bench_main` 函数体
     （如 `fib(24)`、`spill`），这是真实优化差距的一部分。
+- 循环旋转实验：按 P1 尝试把 header 条件克隆到 preheader/latch、header 变成
+  phi+Br 的通用旋转（含 exit phi/外部直接使用 header phi 的合并）；正确性测试
+  通过，但 A/B 结果明显变差：总 `.text` 2090→2217 B（calls 165→193、
+  crc32 253→264、sieve 291→325、sort 328→374），速度也变慢（sort
+  180→265 ms）。原因是 header phi 边复制在 entry/latch 被复制且引入额外分支。
+  因此当前保留 fallthrough 布局、不启用该旋转实现。
+
+## 输入驱动 benchmark（3 例）
+
+- 为降低 12 例闭式程序被 clang 常量折叠/向量化的口径失真，新增
+  `bench/input/`：`array_sum.c`（volatile 运行时数组长度初始化+加权求和）、
+  `sort_input.c`（volatile seed 初始化+插入排序+求和）、`calls_input.c`
+  （运行时 n 的递归 fib）。clang 使用同版本 `-Os -nostdlib -Wl,-e,_start`
+  与最小 `_start`，core 使用 `goc -core-x64`；缩放版通过 `-DSCALED` 启用
+  文件内 `REPEAT=800000/300000/40000` 的 bench_main 调用循环，4 次中位数。
+- 基线（clang/core）：
+  - `.text`：array_sum 160/239、sort_input 608/369、calls_input 128/182 B
+  - 速度：array_sum 188/328 ms、sort_input 162/236 ms、calls_input 239/371 ms
+    （core/clang 1.74x / 1.46x / 1.55x）
+  - 两侧 unscaled/scaled 退出码逐例一致；sort_input 体积 core 已更小但 clang
+    仍向量化初始化/求和，后续可用于验证 i32 表示重构与调用开销优化。
 
 ## 9. 风险与控制
 
