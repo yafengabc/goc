@@ -167,6 +167,10 @@ func (b *Builder) AShr(x, y *Value) *Value { return b.binary(OpAShr, x, y) }
 func (b *Builder) And(x, y *Value) *Value  { return b.binary(OpAnd, x, y) }
 func (b *Builder) Or(x, y *Value) *Value   { return b.binary(OpOr, x, y) }
 func (b *Builder) Xor(x, y *Value) *Value  { return b.binary(OpXor, x, y) }
+func (b *Builder) FAdd(x, y *Value) *Value { return b.binary(OpFAdd, x, y) }
+func (b *Builder) FSub(x, y *Value) *Value { return b.binary(OpFSub, x, y) }
+func (b *Builder) FMul(x, y *Value) *Value { return b.binary(OpFMul, x, y) }
+func (b *Builder) FDiv(x, y *Value) *Value { return b.binary(OpFDiv, x, y) }
 
 func (b *Builder) cmp(op Opcode, pred CmpPred, x, y *Value, resultType *Type) *Value {
 	if x == nil || y == nil {
@@ -213,6 +217,8 @@ func (b *Builder) SIToFP(v *Value, dst *Type) *Value   { return b.cast(OpSIToFP,
 func (b *Builder) UIToFP(v *Value, dst *Type) *Value   { return b.cast(OpUIToFP, v, dst) }
 func (b *Builder) FPToSI(v *Value, dst *Type) *Value   { return b.cast(OpFPToSI, v, dst) }
 func (b *Builder) FPToUI(v *Value, dst *Type) *Value   { return b.cast(OpFPToUI, v, dst) }
+func (b *Builder) FPExt(v *Value, dst *Type) *Value    { return b.cast(OpFPExt, v, dst) }
+func (b *Builder) FPTrunc(v *Value, dst *Type) *Value  { return b.cast(OpFPTrunc, v, dst) }
 
 // Memory operations.
 func (b *Builder) Alloca(allocType *Type, align int) *Value {

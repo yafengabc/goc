@@ -2,6 +2,7 @@ package compiler
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -449,7 +450,11 @@ func (g *x64Gen) loadVal(v *core.Value, reg string) error {
 	case core.VConstInt:
 		fmt.Fprintf(&g.out, "\tmov %s, %d\n", reg, v.Int)
 	case core.VConstFloat:
-		return fmt.Errorf("float constants not supported in M2 initial backend")
+		if v.Type != nil && v.Type.Bits == 32 {
+			fmt.Fprintf(&g.out, "\tmov %s, %d\n", reg, int64(math.Float32bits(float32(v.Float))))
+		} else {
+			fmt.Fprintf(&g.out, "\tmov %s, %d\n", reg, int64(math.Float64bits(v.Float)))
+		}
 	case core.VConstNull:
 		fmt.Fprintf(&g.out, "\tmov %s, 0\n", reg)
 	case core.VGlobal:
@@ -549,6 +554,64 @@ func (g *x64Gen) storeResult(in *core.Instr, reg string) error {
 	return nil
 }
 
+func (g *x64Gen) loadFloat(v *core.Value, xmm string) error {
+	if v == nil || v.Type == nil || !v.Type.IsFloat() {
+		return fmt.Errorf("float operand has non-float type")
+	}
+	switch v.Kind {
+	case core.VReg, core.VParam:
+		off, err := g.slotOf(v)
+		if err != nil {
+			return err
+		}
+		if v.Type.Bits == 32 {
+			fmt.Fprintf(&g.out, "\tmovss %s, [rbp%d]\n", xmm, off)
+		} else {
+			fmt.Fprintf(&g.out, "\tmovsd %s, [rbp%d]\n", xmm, off)
+		}
+	case core.VConstFloat:
+		if v.Type.Bits == 32 {
+			bits := math.Float32bits(float32(v.Float))
+			fmt.Fprintf(&g.out, "\tmov eax, %d\n\tmovd %s, eax\n", bits, xmm)
+		} else {
+			bits := int64(math.Float64bits(v.Float))
+			fmt.Fprintf(&g.out, "\tmov rax, %d\n\tmovq %s, rax\n", bits, xmm)
+		}
+	default:
+		return fmt.Errorf("value %s is not a float value", v)
+	}
+	return nil
+}
+
+func (g *x64Gen) storeResultFloat(in *core.Instr, xmm string) error {
+	if in.Result == nil {
+		return nil
+	}
+	off, err := g.slotOf(in.Result)
+	if err != nil {
+		return err
+	}
+	if in.Result.Type.Bits == 32 {
+		fmt.Fprintf(&g.out, "\tmovss [rbp%d], %s\n", off, xmm)
+	} else {
+		fmt.Fprintf(&g.out, "\tmovsd [rbp%d], %s\n", off, xmm)
+	}
+	return nil
+}
+
+func (g *x64Gen) storeFloatValueTo(in *core.Instr, addrReg, xmm string) error {
+	if len(in.Args) != 2 {
+		return fmt.Errorf("store malformed")
+	}
+	t := in.Args[1].Type
+	if t.Bits == 32 {
+		fmt.Fprintf(&g.out, "\tmovss [%s], %s\n", addrReg, xmm)
+	} else {
+		fmt.Fprintf(&g.out, "\tmovsd [%s], %s\n", addrReg, xmm)
+	}
+	return nil
+}
+
 // canon extends/truncates the low bits of rax to the canonical 64-bit
 // representation of integer type t: signed values sign-extended, unsigned
 // values zero-extended. This is what keeps casts/comparisons/division simple.
@@ -584,16 +647,33 @@ func (g *x64Gen) emitFunction(fn *core.Function) error {
 	if err := g.prepareFrame(fn); err != nil {
 		return fmt.Errorf("func @%s: %w", fn.Name, err)
 	}
+	if fn.Type != nil && fn.Type.Ret != nil && fn.Type.Ret.IsAggregate() {
+		return fmt.Errorf("func @%s: aggregate return values are not implemented in M2", fn.Name)
+	}
+	for _, p := range fn.Params {
+		if p.Type != nil && p.Type.IsAggregate() {
+			return fmt.Errorf("func @%s: aggregate parameters are not implemented in M2", fn.Name)
+		}
+	}
 	g.curFn = fn
 	g.fnPrefix = asmIdent(fn.Name)
 	fmt.Fprintf(&g.out, "%s:\n", g.fnLabel(fn.Name))
 	g.out.WriteString("\tpush rbp\n\tmov rbp, rsp\n")
 	g.emitStackAlloc(g.frame)
 	argRegs := []string{"rcx", "rdx", "r8", "r9"}
+	xmmArgRegs := []string{"xmm0", "xmm1", "xmm2", "xmm3"}
 	for i, p := range fn.Params {
 		off := g.slots[p]
 		if i < len(argRegs) {
-			fmt.Fprintf(&g.out, "\tmov [rbp%d], %s\n", off, argRegs[i])
+			if p.Type != nil && p.Type.IsFloat() {
+				if p.Type.Bits == 32 {
+					fmt.Fprintf(&g.out, "\tmovss [rbp%d], %s\n", off, xmmArgRegs[i])
+				} else {
+					fmt.Fprintf(&g.out, "\tmovsd [rbp%d], %s\n", off, xmmArgRegs[i])
+				}
+			} else {
+				fmt.Fprintf(&g.out, "\tmov [rbp%d], %s\n", off, argRegs[i])
+			}
 		} else {
 			// Win64 home space occupies [rbp+16..+47]; stack arguments start
 			// at [rbp+48] (5th parameter) and continue upward.
@@ -659,14 +739,15 @@ func (g *x64Gen) emitInstr(fn *core.Function, b *core.Block, in *core.Instr) err
 	case core.OpAdd, core.OpSub, core.OpMul, core.OpUDiv, core.OpSDiv, core.OpURem, core.OpSRem,
 		core.OpShl, core.OpLShr, core.OpAShr, core.OpAnd, core.OpOr, core.OpXor:
 		return g.emitBinary(in)
+	case core.OpFAdd, core.OpFSub, core.OpFMul, core.OpFDiv:
+		return g.emitFloatBinary(in)
 	case core.OpICmp:
 		return g.emitICmp(in)
 	case core.OpFCmp:
-		return fmt.Errorf("float compare not supported")
-	case core.OpTrunc, core.OpZExt, core.OpSExt, core.OpPtrToInt, core.OpIntToPtr, core.OpBitCast:
+		return g.emitFCmp(in)
+	case core.OpTrunc, core.OpZExt, core.OpSExt, core.OpPtrToInt, core.OpIntToPtr, core.OpBitCast,
+		core.OpSIToFP, core.OpUIToFP, core.OpFPToSI, core.OpFPToUI, core.OpFPExt, core.OpFPTrunc:
 		return g.emitCast(in)
-	case core.OpSIToFP, core.OpUIToFP, core.OpFPToSI, core.OpFPToUI:
-		return fmt.Errorf("float conversion not supported")
 	case core.OpAlloca:
 		off, ok := g.objOff[in]
 		if !ok {
@@ -762,6 +843,78 @@ func (g *x64Gen) emitBinary(in *core.Instr) error {
 	return g.storeResult(in, "rax")
 }
 
+func (g *x64Gen) emitFloatBinary(in *core.Instr) error {
+	if len(in.Args) != 2 || in.Result == nil || !in.Result.Type.IsFloat() {
+		return fmt.Errorf("float binary %s malformed", in.Op)
+	}
+	if err := g.loadFloat(in.Args[0], "xmm0"); err != nil {
+		return err
+	}
+	if err := g.loadFloat(in.Args[1], "xmm1"); err != nil {
+		return err
+	}
+	suf := "sd"
+	if in.Result.Type.Bits == 32 {
+		suf = "ss"
+	}
+	var op string
+	switch in.Op {
+	case core.OpFAdd:
+		op = "add" + suf
+	case core.OpFSub:
+		op = "sub" + suf
+	case core.OpFMul:
+		op = "mul" + suf
+	case core.OpFDiv:
+		op = "div" + suf
+	default:
+		return fmt.Errorf("unsupported float op %s", in.Op)
+	}
+	fmt.Fprintf(&g.out, "\t%s xmm0, xmm1\n", op)
+	return g.storeResultFloat(in, "xmm0")
+}
+
+func (g *x64Gen) emitFCmp(in *core.Instr) error {
+	if len(in.Args) != 2 || in.Result == nil {
+		return fmt.Errorf("fcmp malformed")
+	}
+	t := in.Args[0].Type
+	if t == nil || !t.IsFloat() || !t.Equal(in.Args[1].Type) {
+		return fmt.Errorf("fcmp needs two matching float operands")
+	}
+	if err := g.loadFloat(in.Args[0], "xmm0"); err != nil {
+		return err
+	}
+	if err := g.loadFloat(in.Args[1], "xmm1"); err != nil {
+		return err
+	}
+	cmp := "ucomisd"
+	if t.Bits == 32 {
+		cmp = "ucomiss"
+	}
+	fmt.Fprintf(&g.out, "\t%s xmm0, xmm1\n", cmp)
+	switch in.Pred {
+	case core.CmpOeq, core.CmpEq:
+		// Ordered equal: ZF=1 and PF=0.
+		g.out.WriteString("\tsete al\n\tsetnp cl\n\tand al, cl\n")
+	case core.CmpOne, core.CmpNe:
+		// C != is true when unordered or not equal.
+		g.out.WriteString("\tsetne al\n\tsetp cl\n\tor al, cl\n")
+	case core.CmpOlt:
+		g.out.WriteString("\tsetb al\n\tsetnp cl\n\tand al, cl\n")
+	case core.CmpOle:
+		g.out.WriteString("\tsetbe al\n\tsetnp cl\n\tand al, cl\n")
+	case core.CmpOgt:
+		g.out.WriteString("\tseta al\n")
+	case core.CmpOge:
+		g.out.WriteString("\tsetae al\n")
+	default:
+		return fmt.Errorf("unsupported float predicate %s", in.Pred)
+	}
+	g.out.WriteString("\tmovzx eax, al\n")
+	return g.storeResult(in, "rax")
+}
+
 func (g *x64Gen) emitICmp(in *core.Instr) error {
 	if len(in.Args) != 2 || in.Result == nil {
 		return fmt.Errorf("icmp malformed")
@@ -807,10 +960,70 @@ func (g *x64Gen) emitCast(in *core.Instr) error {
 		return fmt.Errorf("cast %s malformed", in.Op)
 	}
 	src := in.Args[0]
+	dst := in.Result.Type
+	switch in.Op {
+	case core.OpSIToFP, core.OpUIToFP:
+		if err := g.loadVal(src, "rax"); err != nil {
+			return err
+		}
+		if in.Op == core.OpSIToFP {
+			g.canon(src.Type)
+			suf := "sd"
+			if dst.Bits == 32 {
+				suf = "ss"
+			}
+			fmt.Fprintf(&g.out, "\tcvtsi2%s xmm0, rax\n", suf)
+		} else if src.Type.IsInt() && src.Type.Bits == 64 && !src.Type.Signed {
+			// Unsigned 64-bit: convert with the sign-bit halving trick.
+			pos := g.nextLabel("uitofp_pos")
+			done := g.nextLabel("uitofp_done")
+			g.out.WriteString("\ttest rax, rax\n")
+			fmt.Fprintf(&g.out, "\tjns %s\n", pos)
+			g.out.WriteString("\tmov rcx, rax\n\tand rcx, 1\n\tshr rax, 1\n\tor rax, rcx\n")
+			g.out.WriteString("\tcvtsi2sd xmm0, rax\n\taddsd xmm0, xmm0\n")
+			fmt.Fprintf(&g.out, "\tjmp %s\n%s:\n", done, pos)
+			g.out.WriteString("\tcvtsi2sd xmm0, rax\n")
+			fmt.Fprintf(&g.out, "%s:\n", done)
+			if dst.Bits == 32 {
+				g.out.WriteString("\tcvtsd2ss xmm0, xmm0\n")
+			}
+		} else {
+			// Unsigned widths <= 32 zero-extend into a non-negative int64.
+			g.canon(src.Type)
+			suf := "sd"
+			if dst.Bits == 32 {
+				suf = "ss"
+			}
+			fmt.Fprintf(&g.out, "\tcvtsi2%s xmm0, rax\n", suf)
+		}
+		return g.storeResultFloat(in, "xmm0")
+	case core.OpFPToSI, core.OpFPToUI:
+		if err := g.loadFloat(src, "xmm0"); err != nil {
+			return err
+		}
+		if src.Type.Bits == 32 {
+			g.out.WriteString("\tcvttss2si rax, xmm0\n")
+		} else {
+			g.out.WriteString("\tcvttsd2si rax, xmm0\n")
+		}
+		g.canon(dst)
+		return g.storeResult(in, "rax")
+	case core.OpFPExt:
+		if err := g.loadFloat(src, "xmm0"); err != nil {
+			return err
+		}
+		g.out.WriteString("\tcvtss2sd xmm0, xmm0\n")
+		return g.storeResultFloat(in, "xmm0")
+	case core.OpFPTrunc:
+		if err := g.loadFloat(src, "xmm0"); err != nil {
+			return err
+		}
+		g.out.WriteString("\tcvtsd2ss xmm0, xmm0\n")
+		return g.storeResultFloat(in, "xmm0")
+	}
 	if err := g.loadVal(src, "rax"); err != nil {
 		return err
 	}
-	dst := in.Result.Type
 	switch in.Op {
 	case core.OpTrunc:
 		g.canon(dst)
@@ -870,6 +1083,12 @@ func (g *x64Gen) emitLoad(in *core.Instr) error {
 		}
 	case t.IsInt() && t.Bits == 1:
 		g.out.WriteString("\tmovzx eax, byte [rcx]\n\tand eax, 1\n")
+	case t.IsFloat() && t.Bits == 32:
+		g.out.WriteString("\tmovss xmm0, [rcx]\n")
+		return g.storeResultFloat(in, "xmm0")
+	case t.IsFloat() && t.Bits == 64:
+		g.out.WriteString("\tmovsd xmm0, [rcx]\n")
+		return g.storeResultFloat(in, "xmm0")
 	default:
 		return fmt.Errorf("load of type %s is not supported in M2 initial backend", t)
 	}
@@ -880,13 +1099,22 @@ func (g *x64Gen) emitStore(in *core.Instr) error {
 	if len(in.Args) != 2 {
 		return fmt.Errorf("store malformed")
 	}
+	t := in.Args[1].Type
+	if t != nil && t.IsFloat() {
+		if err := g.loadVal(in.Args[0], "rcx"); err != nil {
+			return err
+		}
+		if err := g.loadFloat(in.Args[1], "xmm0"); err != nil {
+			return err
+		}
+		return g.storeFloatValueTo(in, "rcx", "xmm0")
+	}
 	if err := g.loadVal(in.Args[0], "rcx"); err != nil {
 		return err
 	}
 	if err := g.loadVal(in.Args[1], "rax"); err != nil {
 		return err
 	}
-	t := in.Args[1].Type
 	switch {
 	case t.IsPtr() || (t.IsInt() && t.Bits == 64):
 		g.out.WriteString("\tmov [rcx], rax\n")
@@ -979,6 +1207,18 @@ func (g *x64Gen) emitSelect(in *core.Instr) error {
 	lEnd := g.nextLabel("sele")
 	g.out.WriteString("\ttest rax, rax\n")
 	fmt.Fprintf(&g.out, "\tjz %s\n", lFalse)
+	if in.Result.Type.IsFloat() {
+		if err := g.loadFloat(in.Args[1], "xmm0"); err != nil {
+			return err
+		}
+		fmt.Fprintf(&g.out, "\tjmp %s\n", lEnd)
+		fmt.Fprintf(&g.out, "%s:\n", lFalse)
+		if err := g.loadFloat(in.Args[2], "xmm0"); err != nil {
+			return err
+		}
+		fmt.Fprintf(&g.out, "%s:\n", lEnd)
+		return g.storeResultFloat(in, "xmm0")
+	}
 	if err := g.loadVal(in.Args[1], "rax"); err != nil {
 		return err
 	}
@@ -1002,6 +1242,14 @@ func (g *x64Gen) emitCall(in *core.Instr) error {
 	if in.Callee != nil && in.Callee.External && in.Callee.ImportLibrary == "" && !g.relocatable {
 		return fmt.Errorf("external call @%s has no import library; declare it as 'extern ret %s(args), dll;'", in.Callee.Name, in.Callee.Name)
 	}
+	for _, a := range in.Args {
+		if a.Type != nil && a.Type.IsAggregate() {
+			return fmt.Errorf("aggregate call arguments are not implemented in M2")
+		}
+	}
+	if in.Result != nil && in.Result.Type.IsAggregate() {
+		return fmt.Errorf("aggregate call results are not implemented in M2")
+	}
 	// Evaluate the indirect target into r10 before loading arguments: r10 is
 	// not an argument register on Win64 and loadVal never clobbers it.
 	if in.Indirect != nil {
@@ -1009,27 +1257,52 @@ func (g *x64Gen) emitCall(in *core.Instr) error {
 			return err
 		}
 	}
-	// Win64 ABI: first four integral/pointer args go in rcx/rdx/r8/r9; the
-	// rest are placed above the 32-byte shadow (home) space at [rsp+32],
-	// [rsp+40], ... . Keep rsp 16-byte aligned before the call.
+	// Win64 ABI: argument positions 0..3 use rcx/rdx/r8/r9 for integer or
+	// pointer arguments, or xmm0..xmm3 for float/double arguments; arguments
+	// from position 4 onward live above the 32-byte home space at
+	// [rsp+32+8*(i-4)]. Keep rsp 16-byte aligned before the call.
 	stackArgs := len(in.Args) - 4
 	if stackArgs < 0 {
 		stackArgs = 0
 	}
 	callAlloc := roundUpInt(32+8*stackArgs, 16)
 	argRegs := []string{"rcx", "rdx", "r8", "r9"}
+	xmmArgRegs := []string{"xmm0", "xmm1", "xmm2", "xmm3"}
 	fmt.Fprintf(&g.out, "\tsub rsp, %d\n", callAlloc)
-	for i, a := range in.Args {
-		if i < len(argRegs) {
-			if err := g.loadVal(a, argRegs[i]); err != nil {
+	// Stack arguments first, using scratch registers rax/xmm4 so they cannot
+	// clobber the incoming register-argument slots.
+	for i := 4; i < len(in.Args); i++ {
+		a := in.Args[i]
+		slot := 32 + 8*(i-4)
+		if a.Type != nil && a.Type.IsFloat() {
+			if err := g.loadFloat(a, "xmm4"); err != nil {
 				return err
+			}
+			if a.Type.Bits == 32 {
+				fmt.Fprintf(&g.out, "\tmovss [rsp+%d], xmm4\n", slot)
+			} else {
+				fmt.Fprintf(&g.out, "\tmovsd [rsp+%d], xmm4\n", slot)
 			}
 			continue
 		}
 		if err := g.loadVal(a, "rax"); err != nil {
 			return err
 		}
-		fmt.Fprintf(&g.out, "\tmov [rsp+%d], rax\n", 32+8*(i-4))
+		fmt.Fprintf(&g.out, "\tmov [rsp+%d], rax\n", slot)
+	}
+	for i, a := range in.Args {
+		if i >= len(argRegs) {
+			break
+		}
+		if a.Type != nil && a.Type.IsFloat() {
+			if err := g.loadFloat(a, xmmArgRegs[i]); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := g.loadVal(a, argRegs[i]); err != nil {
+			return err
+		}
 	}
 	if in.Indirect != nil {
 		g.out.WriteString("\tcall r10\n")
@@ -1038,6 +1311,9 @@ func (g *x64Gen) emitCall(in *core.Instr) error {
 	}
 	fmt.Fprintf(&g.out, "\tadd rsp, %d\n", callAlloc)
 	if in.Result != nil {
+		if in.Result.Type.IsFloat() {
+			return g.storeResultFloat(in, "xmm0")
+		}
 		g.canon(in.Result.Type)
 		return g.storeResult(in, "rax")
 	}
@@ -1180,11 +1456,17 @@ func normalizeCaseConst(v int64, t *core.Type) int64 {
 
 func (g *x64Gen) emitRet(fn *core.Function, in *core.Instr) error {
 	if len(in.Args) == 1 {
-		if err := g.loadVal(in.Args[0], "rax"); err != nil {
-			return err
-		}
-		if in.Args[0].Type != nil {
-			g.canon(in.Args[0].Type)
+		if in.Args[0].Type != nil && in.Args[0].Type.IsFloat() {
+			if err := g.loadFloat(in.Args[0], "xmm0"); err != nil {
+				return err
+			}
+		} else {
+			if err := g.loadVal(in.Args[0], "rax"); err != nil {
+				return err
+			}
+			if in.Args[0].Type != nil {
+				g.canon(in.Args[0].Type)
+			}
 		}
 	} else {
 		g.out.WriteString("\txor eax, eax\n")
@@ -1277,6 +1559,12 @@ func (g *x64Gen) emitGlobals() error {
 						val = uint64(v.Int)
 					case core.VConstNull:
 						val = 0
+					case core.VConstFloat:
+						if lt.Bits == 32 {
+							val = uint64(math.Float32bits(float32(v.Float)))
+						} else {
+							val = math.Float64bits(v.Float)
+						}
 					default:
 						return fmt.Errorf("global array @%s element %d initializer kind not supported", gl.Name, i)
 					}
@@ -1303,7 +1591,15 @@ func (g *x64Gen) emitGlobals() error {
 			continue
 		}
 		if gl.Type.IsStruct() {
-			return fmt.Errorf("struct global @%s not supported in M2 initial backend", gl.Name)
+			if gl.Init != nil || len(gl.InitElems) != 0 || len(gl.InitBytes) != 0 {
+				return fmt.Errorf("global struct @%s initializer is not implemented in M2", gl.Name)
+			}
+			sz, err := g.ti.SizeOf(gl.Type)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(&bss, "%s resb %d\n", label, sz)
+			continue
 		}
 		if gl.Init != nil && (gl.Init.Kind == core.VFunc || gl.Init.Kind == core.VGlobal) {
 			ptrLabel, err := g.dataPointerLabel(gl.Init)
@@ -1322,6 +1618,12 @@ func (g *x64Gen) emitGlobals() error {
 				val = gl.Init.Int
 			case core.VConstNull:
 				val = 0
+			case core.VConstFloat:
+				if gl.Type.Bits == 32 {
+					val = int64(math.Float32bits(float32(gl.Init.Float)))
+				} else {
+					val = int64(math.Float64bits(gl.Init.Float))
+				}
 			default:
 				return fmt.Errorf("global @%s initializer kind not supported", gl.Name)
 			}

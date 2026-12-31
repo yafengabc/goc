@@ -238,10 +238,30 @@ func (cg *coreGen) convertType(t *frontend.Type) (*core.Type, error) {
 			params[i] = pt
 		}
 		return core.FuncOf(ret, params, t.Variadic), nil
-	case frontend.KStruct, frontend.KUnion:
-		return nil, fmt.Errorf("struct/union lowering is not implemented in M1")
-	case frontend.KFloat, frontend.KDouble, frontend.KLongDouble:
-		return nil, fmt.Errorf("floating-point lowering is not implemented in M1")
+	case frontend.KStruct:
+		fields := make([]core.Field, 0, len(t.Members))
+		for _, m := range t.Members {
+			if m == nil || m.BitWidth > 0 {
+				return nil, fmt.Errorf("bit-field struct members are not implemented in M1")
+			}
+			ft, err := cg.convertType(m.Type)
+			if err != nil {
+				return nil, fmt.Errorf("struct member %s: %w", m.Name, err)
+			}
+			fields = append(fields, core.Field{Name: m.Name, Type: ft})
+		}
+		if len(fields) == 0 {
+			return nil, fmt.Errorf("empty struct type is not implemented in M1")
+		}
+		return core.StructOf(t.Tag, fields...), nil
+	case frontend.KUnion:
+		return nil, fmt.Errorf("union lowering is not implemented in M1")
+	case frontend.KFloat:
+		return core.F32, nil
+	case frontend.KDouble:
+		return core.F64, nil
+	case frontend.KLongDouble:
+		return nil, fmt.Errorf("long double lowering is not implemented in M1")
 	case frontend.KBitInt:
 		return nil, fmt.Errorf("_BitInt lowering is not implemented in M1")
 	}
@@ -347,6 +367,8 @@ func (cg *coreGen) addGlobal(g *frontend.DeclStmt) error {
 					cg.globals[g.Name].InitElems = vals
 				}
 			}
+		} else if g.Typ.Kind == frontend.KStruct {
+			return fmt.Errorf("global @%s: struct initializer is not implemented in M1", g.Name)
 		} else {
 			initExpr := g.Init
 			if bi, ok := initExpr.(*frontend.BraceInit); ok {
@@ -727,6 +749,13 @@ func (cg *coreGen) constInit(e frontend.Expr, ct *core.Type) (*core.Value, error
 		}
 		return &core.Value{Kind: core.VGlobal, Type: pt, Global: g}, nil
 	case *frontend.NumLit:
+		if ct.IsFloat() {
+			f := x.Fval
+			if !x.IsFloat && x.Kind != frontend.TDouble && !x.IsLongDouble {
+				f = float64(x.Val)
+			}
+			return &core.Value{Kind: core.VConstFloat, Type: ct, Float: f}, nil
+		}
 		if ct.IsPtr() {
 			if x.Val == 0 {
 				return &core.Value{Kind: core.VConstNull, Type: ct}, nil
@@ -742,6 +771,13 @@ func (cg *coreGen) constInit(e frontend.Expr, ct *core.Type) (*core.Value, error
 			n, ok := x.E.(*frontend.NumLit)
 			if !ok || ct.IsPtr() {
 				return nil, fmt.Errorf("unsupported unary constant initializer")
+			}
+			if ct.IsFloat() {
+				f := n.Fval
+				if !n.IsFloat && n.Kind != frontend.TDouble && !n.IsLongDouble {
+					f = float64(n.Val)
+				}
+				return &core.Value{Kind: core.VConstFloat, Type: ct, Float: -f}, nil
 			}
 			return &core.Value{Kind: core.VConstInt, Type: ct, Int: -n.Val}, nil
 		}

@@ -534,6 +534,36 @@ func TestGlobalInitBytes(t *testing.T) {
 	}
 }
 
+func TestFloatOpsAndConversions(t *testing.T) {
+	m := NewModule("fpops", X86_64Windows())
+	fn, _ := m.NewFunction("f", FuncOf(F64, []*Type{F64, F32}, false), []string{"x", "y"})
+	b := NewBuilder(fn)
+	x := fn.Params[0]
+	y := fn.Params[1]
+	y64 := b.FPExt(y, F64)
+	two := b.ConstFloat(2.0, F64)
+	mul := b.FMul(y64, two)
+	sum := b.FAdd(x, mul)
+	cmp := b.FCmp(CmpOgt, sum, b.ConstFloat(0, F64))
+	sel := b.Select(cmp, sum, b.FSub(sum, sum))
+	r := b.FPTrunc(sel, F32)
+	r64 := b.FPExt(r, F64)
+	tr := b.FDiv(r64, b.ConstFloat(2.0, F64))
+	b.Ret(tr)
+	if err := b.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify float IR: %v", err)
+	}
+	text := m.String()
+	for _, want := range []string{`fpext %y to f64`, `fmul`, `fadd`, `fcmp ogt`, `fsub`, `fptrunc`, `fdiv`} {
+		if !strings.Contains(text, want) {
+			t.Errorf("float IR missing %q:\n%s", want, text)
+		}
+	}
+}
+
 func TestImportLibraryHint(t *testing.T) {
 	m := NewModule("imp", X86_64Windows())
 	decl, err := m.NewDeclaration("GetCurrentProcessId", FuncOf(I32, nil, false))

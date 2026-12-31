@@ -633,6 +633,17 @@ func verifyInstr(m *Module, fn *Function, b *Block, in *Instr, blocks map[*Block
 			return fmt.Errorf("operand types differ: %s vs %s", args[0].Type, args[1].Type)
 		}
 		return checkResult(args[0].Type)
+	case OpFAdd, OpFSub, OpFMul, OpFDiv:
+		if err := checkArgCount(2); err != nil {
+			return err
+		}
+		if !args[0].Type.IsFloat() {
+			return fmt.Errorf("operand type %s is not float", args[0].Type)
+		}
+		if !args[1].Type.Equal(args[0].Type) {
+			return fmt.Errorf("operand types differ: %s vs %s", args[0].Type, args[1].Type)
+		}
+		return checkResult(args[0].Type)
 	case OpICmp:
 		if err := checkArgCount(2); err != nil {
 			return err
@@ -717,6 +728,22 @@ func verifyInstr(m *Module, fn *Function, b *Block, in *Instr, blocks map[*Block
 		}
 		if !args[0].Type.IsFloat() || in.Result == nil || !in.Result.Type.IsInt() {
 			return fmt.Errorf("%s needs float source and integer destination", in.Op)
+		}
+		return nil
+	case OpFPExt:
+		if err := checkArgCount(1); err != nil {
+			return err
+		}
+		if !args[0].Type.IsFloat() || in.Result == nil || !in.Result.Type.IsFloat() || in.Result.Type.Bits <= args[0].Type.Bits {
+			return fmt.Errorf("fpext needs narrower float source to wider float destination")
+		}
+		return nil
+	case OpFPTrunc:
+		if err := checkArgCount(1); err != nil {
+			return err
+		}
+		if !args[0].Type.IsFloat() || in.Result == nil || !in.Result.Type.IsFloat() || in.Result.Type.Bits >= args[0].Type.Bits {
+			return fmt.Errorf("fptrunc needs wider float source to narrower float destination")
 		}
 		return nil
 	case OpAlloca:

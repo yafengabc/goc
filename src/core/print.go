@@ -200,12 +200,13 @@ func formatInstr(in *Instr) string {
 	pre := formatResult(in)
 	switch in.Op {
 	case OpAdd, OpSub, OpMul, OpUDiv, OpSDiv, OpURem, OpSRem,
-		OpShl, OpLShr, OpAShr, OpAnd, OpOr, OpXor:
+		OpShl, OpLShr, OpAShr, OpAnd, OpOr, OpXor,
+		OpFAdd, OpFSub, OpFMul, OpFDiv:
 		return fmt.Sprintf("%s%s %s, %s", pre, in.Op, formatOperand(in.Args[0]), formatOperand(in.Args[1]))
 	case OpICmp, OpFCmp:
 		return fmt.Sprintf("%s%s %s %s, %s", pre, in.Op, in.Pred, formatOperand(in.Args[0]), formatOperand(in.Args[1]))
 	case OpTrunc, OpZExt, OpSExt, OpPtrToInt, OpIntToPtr, OpBitCast,
-		OpSIToFP, OpUIToFP, OpFPToSI, OpFPToUI:
+		OpSIToFP, OpUIToFP, OpFPToSI, OpFPToUI, OpFPExt, OpFPTrunc:
 		return fmt.Sprintf("%s%s %s to %s", pre, in.Op, formatOperand(in.Args[0]), in.Result.Type)
 	case OpAlloca:
 		s := fmt.Sprintf("%salloca %s", pre, in.AllocType)

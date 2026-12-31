@@ -622,14 +622,42 @@ int main(void) { return GetCurrentProcessId() > 0 ? 7 : 9; }`
 	}
 }
 
-func TestCoreGenRejectsUnsupportedFloat(t *testing.T) {
-	prog, err := parseCoreModule(t, `double f(double x) { return x + 1.0; }`)
+func TestCoreGenFloatAndStructIR(t *testing.T) {
+	src := `
+struct Pair { int a; double b; };
+struct Pair gp;
+double f(double x, float y) { return x + y * 2.0; }
+int main(void) {
+    struct Pair p = {3, 1.5};
+    p.b = f(p.b, 2.0f);
+    return p.a + (int)p.b;
+}`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`global @gp : @Pair {a: i32, b: f64} = zeroinitializer`,
+		`func @f(f64 %x, f32 %y) -> f64 {`,
+		`fpext %t5 to f64`,
+		`fmul %t7, 2`,
+		`fadd %t4, %t8`,
+		`alloca @Pair {a: i32, b: f64}`,
+		`gep %t0, 0, 1`,
+		`store f64 1.5, %t15`,
+		`fptosi %t33 to i32`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+}
+
+func TestCoreGenRejectsLongDouble(t *testing.T) {
+	prog, err := parseCoreModule(t, `int main(void) { long double x = 1.0L; return (int)x; }`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if mod, err := GenCoreModule(prog, false); err == nil || mod != nil {
-		t.Fatalf("expected M1 float rejection, got module=%v err=%v", mod, err)
-	} else if !strings.Contains(err.Error(), "floating-point") {
-		t.Fatalf("unexpected float error: %v", err)
+		t.Fatalf("expected long double rejection, got module=%v err=%v", mod, err)
+	} else if !strings.Contains(err.Error(), "long double") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }

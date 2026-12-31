@@ -30,6 +30,30 @@ func integerPromote(t *frontend.Type) *frontend.Type {
 	return t
 }
 
+func isFrontendFloat(t *frontend.Type) bool {
+	return t != nil && (t.Kind == frontend.KFloat || t.Kind == frontend.KDouble || t.Kind == frontend.KLongDouble)
+}
+
+// commonFrontendArith implements the usual arithmetic conversions for the
+// scalar types coregen supports: any float operand makes the result float,
+// with double dominating float; integer-only operands use integer promotion.
+func commonFrontendArith(a, b *frontend.Type) (*frontend.Type, error) {
+	a, b = decayType(a), decayType(b)
+	if a == nil || b == nil || !a.IsArith() || !b.IsArith() {
+		return nil, fmt.Errorf("arithmetic needs arithmetic operands")
+	}
+	if isFrontendFloat(a) || isFrontendFloat(b) {
+		if a.Kind == frontend.KLongDouble || b.Kind == frontend.KLongDouble {
+			return nil, fmt.Errorf("long double arithmetic is not implemented in M1")
+		}
+		if a.Kind == frontend.KDouble || b.Kind == frontend.KDouble {
+			return frontend.DoubleType(), nil
+		}
+		return frontend.FloatType(), nil
+	}
+	return commonFrontendInt(a, b)
+}
+
 func commonFrontendInt(a, b *frontend.Type) (*frontend.Type, error) {
 	a = integerPromote(decayType(a))
 	b = integerPromote(decayType(b))
@@ -111,8 +135,10 @@ func (fg *funcGen) typeOf(e frontend.Expr) (*frontend.Type, error) {
 			if ld.Kind == frontend.KPtr && rd.Kind == frontend.KPtr && x.Op == "-" {
 				return &frontend.Type{Kind: frontend.KInt, Width: 8, Signed: true}, nil
 			}
-			return commonFrontendInt(ld, rd)
-		case "*", "/", "%", "&", "|", "^", "<<", ">>":
+			return commonFrontendArith(ld, rd)
+		case "*", "/":
+			return commonFrontendArith(lt, rt)
+		case "%", "&", "|", "^", "<<", ">>":
 			return commonFrontendInt(decayType(lt), decayType(rt))
 		}
 		return nil, fmt.Errorf("unsupported binary operator %q", x.Op)
@@ -134,7 +160,7 @@ func (fg *funcGen) typeOf(e frontend.Expr) (*frontend.Type, error) {
 		if decayType(tt).Kind == frontend.KPtr || decayType(et).Kind == frontend.KPtr {
 			return decayType(tt), nil
 		}
-		return commonFrontendInt(tt, et)
+		return commonFrontendArith(tt, et)
 	case *frontend.CastExpr:
 		return x.Typ, nil
 	case *frontend.Call:
@@ -175,7 +201,25 @@ func (fg *funcGen) typeOf(e frontend.Expr) (*frontend.Type, error) {
 		}
 		return bt.Elem, nil
 	case *frontend.MemberExpr:
-		return nil, fmt.Errorf("struct/union member access is not implemented in M1")
+		bt, err := fg.typeOf(x.Base)
+		if err != nil {
+			return nil, err
+		}
+		bt = decayType(bt)
+		if x.Arrow {
+			if bt.Kind != frontend.KPtr || bt.Elem == nil {
+				return nil, fmt.Errorf("'->' base is not a pointer")
+			}
+			bt = bt.Elem
+		}
+		if bt.Kind != frontend.KStruct {
+			return nil, fmt.Errorf("member access on non-struct type")
+		}
+		idx := frontend.MemberIndex(bt, x.Name)
+		if idx < 0 {
+			return nil, fmt.Errorf("struct has no member %q", x.Name)
+		}
+		return bt.Members[idx].Type, nil
 	case *frontend.IncDecExpr:
 		return fg.typeOf(x.E)
 	case *frontend.SizeofExpr:
@@ -257,6 +301,8 @@ func (fg *funcGen) constZero(ct *core.Type) (*core.Value, error) {
 		return fg.b.ConstInt(0, ct), nil
 	case ct.IsPtr():
 		return fg.b.ConstNull(ct), nil
+	case ct.IsFloat():
+		return fg.b.ConstFloat(0, ct), nil
 	default:
 		return nil, fmt.Errorf("no zero constant for type %s in M1", ct)
 	}
@@ -281,6 +327,27 @@ func (fg *funcGen) convertValue(v *core.Value, dst *core.Type) (*core.Value, err
 				return fg.b.SExt(v, dst), nil
 			}
 			return fg.b.ZExt(v, dst), nil
+		}
+		return fg.b.BitCast(v, dst), nil
+	}
+	if v.Type.IsInt() && dst.IsFloat() {
+		if v.Type.Signed {
+			return fg.b.SIToFP(v, dst), nil
+		}
+		return fg.b.UIToFP(v, dst), nil
+	}
+	if v.Type.IsFloat() && dst.IsInt() {
+		if dst.Signed {
+			return fg.b.FPToSI(v, dst), nil
+		}
+		return fg.b.FPToUI(v, dst), nil
+	}
+	if v.Type.IsFloat() && dst.IsFloat() {
+		if dst.Bits > v.Type.Bits {
+			return fg.b.FPExt(v, dst), nil
+		}
+		if dst.Bits < v.Type.Bits {
+			return fg.b.FPTrunc(v, dst), nil
 		}
 		return fg.b.BitCast(v, dst), nil
 	}
@@ -317,6 +384,9 @@ func (fg *funcGen) toBool(v *core.Value) (*core.Value, error) {
 	}
 	if v.Type.IsPtr() {
 		return fg.b.ICmp(core.CmpNe, v, fg.b.ConstNull(v.Type)), nil
+	}
+	if v.Type.IsFloat() {
+		return fg.b.FCmp(core.CmpOne, v, fg.b.ConstFloat(0, v.Type)), nil
 	}
 	return nil, fmt.Errorf("condition has unsupported type %s", v.Type)
 }
@@ -386,7 +456,42 @@ func (fg *funcGen) evalLValue(e frontend.Expr) (*core.Value, *frontend.Type, err
 		}
 		return basePtr, elemType, nil
 	case *frontend.MemberExpr:
-		return nil, nil, fmt.Errorf("struct/union member access is not implemented in M1")
+		var baseAddr *core.Value
+		var st *frontend.Type
+		if x.Arrow {
+			p, pt, err := fg.evalExpr(x.Base)
+			if err != nil {
+				return nil, nil, err
+			}
+			pt = decayType(pt)
+			if pt.Kind != frontend.KPtr || pt.Elem == nil || pt.Elem.Kind != frontend.KStruct {
+				return nil, nil, fmt.Errorf("'->' base is not a pointer to struct")
+			}
+			if !p.Type.IsPtr() || p.Type.Elem == nil || p.Type.Elem.Kind != core.StructKind {
+				return nil, nil, fmt.Errorf("'->' base has non-struct core pointer type %s", p.Type)
+			}
+			baseAddr, st = p, pt.Elem
+		} else {
+			a, bt, err := fg.evalLValue(x.Base)
+			if err != nil {
+				return nil, nil, err
+			}
+			if bt.Kind != frontend.KStruct {
+				return nil, nil, fmt.Errorf("member access on non-struct type")
+			}
+			baseAddr, st = a, bt
+		}
+		idx := frontend.MemberIndex(st, x.Name)
+		if idx < 0 {
+			return nil, nil, fmt.Errorf("struct has no member %q", x.Name)
+		}
+		zero := fg.b.ConstInt(0, core.I64)
+		fi := fg.b.ConstInt(int64(idx), core.I64)
+		addr := fg.b.GEP(baseAddr, zero, fi)
+		if addr == nil {
+			return nil, nil, fg.b.Err()
+		}
+		return addr, st.Members[idx].Type, nil
 	case *frontend.CommaExpr:
 		// The right side must be an lvalue for (a, x) = v; evaluate left for side effects.
 		if _, _, err := fg.evalExpr(x.Left); err != nil {
@@ -408,6 +513,9 @@ func (fg *funcGen) loadLValue(addr *core.Value, typ *frontend.Type) (*core.Value
 		p := fg.b.GEP(addr, zero, zero)
 		return p, frontend.PtrType(typ.Elem), nil
 	}
+	if typ.Kind == frontend.KStruct || typ.Kind == frontend.KUnion {
+		return nil, nil, fmt.Errorf("struct/union values cannot be loaded as rvalues in M1; access members instead")
+	}
 	if _, err := fg.cg.convertType(typ); err != nil {
 		return nil, nil, err
 	}
@@ -425,6 +533,13 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 		ct, err := fg.cg.convertType(ft)
 		if err != nil {
 			return nil, ft, err
+		}
+		if ct.IsFloat() {
+			f := x.Fval
+			if !x.IsFloat && x.Kind != frontend.TDouble && !x.IsLongDouble {
+				f = float64(x.Val)
+			}
+			return fg.b.ConstFloat(f, ct), ft, nil
 		}
 		if !ct.IsInt() {
 			return nil, ft, fmt.Errorf("non-integer literal is not implemented in M1")
@@ -520,6 +635,9 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 			if err != nil {
 				return nil, nil, err
 			}
+			if ct.IsFloat() {
+				return fg.b.FSub(fg.b.ConstFloat(0, ct), v), pt, nil
+			}
 			return fg.b.Sub(fg.b.ConstInt(0, ct), v), pt, nil
 		case "!":
 			v, _, err := fg.evalExpr(x.E)
@@ -542,6 +660,9 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 			ct, err := fg.cg.convertType(t)
 			if err != nil {
 				return nil, nil, err
+			}
+			if ct.IsFloat() {
+				return nil, nil, fmt.Errorf("bitwise '~' on float is not supported")
 			}
 			v, err = fg.convertValue(v, ct)
 			if err != nil {
@@ -587,6 +708,24 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 		ct, err := fg.cg.convertType(typ)
 		if err != nil {
 			return nil, nil, err
+		}
+		if ct.IsFloat() {
+			old, err = fg.convertValue(old, ct)
+			if err != nil {
+				return nil, nil, err
+			}
+			one := fg.b.ConstFloat(1, ct)
+			var nv *core.Value
+			if x.Op == "++" {
+				nv = fg.b.FAdd(old, one)
+			} else {
+				nv = fg.b.FSub(old, one)
+			}
+			fg.b.Store(addr, nv, 0, false)
+			if x.Prefix {
+				return nv, typ, nil
+			}
+			return old, typ, nil
 		}
 		var delta *core.Value
 		if ct.IsPtr() {
@@ -645,7 +784,11 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 		}
 		return fg.loadLValue(addr, lt)
 	case *frontend.MemberExpr:
-		return nil, nil, fmt.Errorf("struct/union member access is not implemented in M1")
+		addr, lt, err := fg.evalLValue(x)
+		if err != nil {
+			return nil, nil, err
+		}
+		return fg.loadLValue(addr, lt)
 	case *frontend.CondExpr:
 		return fg.evalCondExpr(x)
 	case *frontend.SizeofExpr:
@@ -717,6 +860,10 @@ func (fg *funcGen) evalAssign(lhs, rhs frontend.Expr, op string, wantValue bool)
 }
 
 func (fg *funcGen) applyCompound(op string, lv *core.Value, lt *frontend.Type, rv *core.Value, rt *frontend.Type) (*core.Value, *frontend.Type, error) {
+	ld0, rd0 := decayType(lt), decayType(rt)
+	if (isFrontendFloat(ld0) || isFrontendFloat(rd0)) && (op == "+" || op == "-" || op == "*" || op == "/") {
+		return fg.evalBinaryValues(op, lv, lt, rv, rt)
+	}
 	switch op {
 	case "+", "-":
 		ld, rd := decayType(lt), decayType(rt)
@@ -758,6 +905,39 @@ func (fg *funcGen) evalBinary(x *frontend.Binary) (*core.Value, *frontend.Type, 
 
 func (fg *funcGen) evalBinaryValues(op string, lv *core.Value, lt *frontend.Type, rv *core.Value, rt *frontend.Type) (*core.Value, *frontend.Type, error) {
 	ldt, rdt := decayType(lt), decayType(rt)
+	if (isFrontendFloat(ldt) || isFrontendFloat(rdt)) && ldt.IsArith() && rdt.IsArith() {
+		switch op {
+		case "+", "-", "*", "/":
+			common, err := commonFrontendArith(ldt, rdt)
+			if err != nil {
+				return nil, nil, err
+			}
+			ct, err := fg.cg.convertType(common)
+			if err != nil {
+				return nil, nil, err
+			}
+			lv, err = fg.convertValue(lv, ct)
+			if err != nil {
+				return nil, nil, err
+			}
+			rv, err = fg.convertValue(rv, ct)
+			if err != nil {
+				return nil, nil, err
+			}
+			var out *core.Value
+			switch op {
+			case "+":
+				out = fg.b.FAdd(lv, rv)
+			case "-":
+				out = fg.b.FSub(lv, rv)
+			case "*":
+				out = fg.b.FMul(lv, rv)
+			case "/":
+				out = fg.b.FDiv(lv, rv)
+			}
+			return out, common, nil
+		}
+	}
 	switch op {
 	case "==", "!=", "<", ">", "<=", ">=":
 		return fg.evalCompare(op, lv, ldt, rv, rdt)
@@ -865,6 +1045,40 @@ func (fg *funcGen) evalBinaryValues(op string, lv *core.Value, lt *frontend.Type
 func (fg *funcGen) evalCompare(op string, lv *core.Value, lt *frontend.Type, rv *core.Value, rt *frontend.Type) (*core.Value, *frontend.Type, error) {
 	var pred core.CmpPred
 	var ct *core.Type
+	if isFrontendFloat(lt) || isFrontendFloat(rt) {
+		common, err := commonFrontendArith(lt, rt)
+		if err != nil {
+			return nil, nil, err
+		}
+		ct, err = fg.cg.convertType(common)
+		if err != nil {
+			return nil, nil, err
+		}
+		lv, err = fg.convertValue(lv, ct)
+		if err != nil {
+			return nil, nil, err
+		}
+		rv, err = fg.convertValue(rv, ct)
+		if err != nil {
+			return nil, nil, err
+		}
+		switch op {
+		case "==":
+			pred = core.CmpOeq
+		case "!=":
+			pred = core.CmpOne
+		case "<":
+			pred = core.CmpOlt
+		case "<=":
+			pred = core.CmpOle
+		case ">":
+			pred = core.CmpOgt
+		case ">=":
+			pred = core.CmpOge
+		}
+		cmp := fg.b.FCmp(pred, lv, rv)
+		return fg.b.ZExt(cmp, core.I32), frontend.IntType(), nil
+	}
 	if lt.Kind == frontend.KPtr || rt.Kind == frontend.KPtr {
 		if lt.Kind != frontend.KPtr || rt.Kind != frontend.KPtr {
 			// Allow comparing a pointer with a null integer constant.

@@ -644,6 +644,84 @@ int main(int argc, char **argv) {
 	coreRunArgsExit(t, src, []string{`a"b`, `C:\temp\file`, `dir with space\`}, 7)
 }
 
+func TestCoreX64Structs(t *testing.T) {
+	src := `
+struct Point { int x; int y; };
+struct Point gp;
+int sum(struct Point *p) { return p->x + p->y; }
+int main(void) {
+    struct Point p = {3, 4};
+    struct Point q;
+    q.x = 10;
+    q.y = 20;
+    gp.x = 5;
+    return sum(&p) + sum(&q) + gp.x;
+}`
+	coreRunExit(t, src, 42)
+	if runtime.GOOS == "windows" {
+		if got := linkCoreObjectsAndExit(t, src); got != 42 {
+			t.Fatalf("object struct exit = %d, want 42", got)
+		}
+	}
+}
+
+func TestCoreX64Floats(t *testing.T) {
+	src := `
+double gd = 1.5;
+double mix(double a, float b) { return a + b * 2.0; }
+int main(void) {
+    double x = 1.25;
+    float y = 2.5f;
+    double r = mix(x, y) + gd;
+    return (int)(r * 10.0);
+}`
+	coreRunExit(t, src, 77)
+	if runtime.GOOS == "windows" {
+		if got := linkCoreObjectsAndExit(t, src); got != 77 {
+			t.Fatalf("object float exit = %d, want 77", got)
+		}
+	}
+}
+
+func TestCoreX64MixedStructFloat(t *testing.T) {
+	src := `
+struct Vec { double x; double y; };
+struct Pt { int a; int b; };
+double garr[3] = {0.5, 1.5, 2.5};
+double dot(struct Vec *a, struct Vec *b) { return a->x * b->x + a->y * b->y; }
+int main(void) {
+    struct Vec a = {1.5, 2.0};
+    struct Vec b = {.y = 4.0, .x = -0.5};
+    struct Pt ps[2] = {{5, 6}, {7, 8}};
+    double d = dot(&a, &b);
+    int i = (int)(d * 2.0);
+    float f = (float)d;
+    if (f > 7.0f && f < 8.0f) i += 1;
+    double g = garr[2];
+    i += (int)(g * 2.0);
+    i += ps[1].b;
+    return i;
+}`
+	coreRunExit(t, src, 28)
+	if runtime.GOOS == "windows" {
+		if got := linkCoreObjectsAndExit(t, src); got != 28 {
+			t.Fatalf("object mixed struct/float exit = %d, want 28", got)
+		}
+	}
+}
+
+func TestCoreX64RejectsStructByValue(t *testing.T) {
+	prog, err := parseCoreModule(t, `struct P { int x; }; int f(struct P p) { return p.x; } int main(void) { struct P p = {1}; return f(p); }`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mod, err := GenCoreModule(prog, false); err == nil {
+		if _, err := EmitCoreX64(mod); err == nil {
+			t.Fatalf("expected struct-by-value rejection")
+		}
+	}
+}
+
 func TestCoreX64StringLiterals(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Win32 import + string execution is Windows-only")

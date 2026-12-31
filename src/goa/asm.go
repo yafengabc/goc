@@ -1938,7 +1938,8 @@ func (a *Assembler) encode(mnem string, ops []Operand, ln string) error {
 		a.emitByte(0x05)
 		return nil
 	case "movsd", "movss", "addsd", "subsd", "mulsd", "divsd", "sqrtsd",
-		"xorpd", "ucomisd", "comisd", "cvtsi2sd", "cvtsi2ss", "cvttsd2si",
+		"xorpd", "ucomisd", "ucomiss", "comisd", "cvtsi2sd", "cvtsi2ss",
+		"cvttsd2si", "cvttss2si",
 		"cvtss2sd", "cvtsd2ss", "minsd", "minss", "maxsd", "maxss",
 		"andpd", "andps", "orpd", "orps", "pand", "pandn", "por",
 		"andnpd", "andnps", "pxor", "xorps", "movmskpd", "movmskps",
@@ -3271,8 +3272,11 @@ var sseSpec = map[string]struct {
 	"sqrtsd":    {0xF2, 0x51, false, false},
 	"xorpd":     {0x66, 0x57, false, false},
 	"ucomisd":   {0x66, 0x2E, false, false},
+	"ucomiss":   {0x00, 0x2E, false, false},
 	"cvtsi2sd":  {0xF2, 0x2A, true, false},
+	"cvtsi2ss":  {0xF3, 0x2A, true, false},
 	"cvttsd2si": {0xF2, 0x2C, true, false},
+	"cvttss2si": {0xF3, 0x2C, true, false},
 	// The packed double<->int32 conversions, all 0F E6 with the prefix
 	// selecting the direction: 66 truncating pd->dq, F2 rounding pd->dq,
 	// F3 dq->pd. goclib's printf reaches these whenever a double has to be
@@ -3407,10 +3411,10 @@ func (a *Assembler) encodeSSE(mnem string, ops []Operand, ln string) error {
 	// generic path below assumes the XMM operand is always the reg field,
 	// which would swap the two and silently produce e.g. "cvttsd2si rax,xmm1"
 	// for "cvttsd2si rcx,xmm0".
-	if mnem == "cvttsd2si" {
+	if mnem == "cvttsd2si" || mnem == "cvttss2si" {
 		gp, src := ops[0], ops[1]
 		if gp.isXMM || src.kind != K_REG && src.kind != K_MEM {
-			return fmt.Errorf("cvttsd2si needs GP dst: %q", ln)
+			return fmt.Errorf("%s needs GP dst: %q", mnem, ln)
 		}
 		a.emitSSEPrefix(spec.prefix)
 		if src.kind == K_MEM {

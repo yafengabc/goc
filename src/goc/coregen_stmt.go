@@ -134,6 +134,19 @@ func (fg *funcGen) emitLocalDecl(d *frontend.DeclStmt) error {
 		}
 		return nil
 	}
+	if d.Typ.Kind == frontend.KStruct {
+		if d.Init == nil {
+			return nil
+		}
+		bi, ok := d.Init.(*frontend.BraceInit)
+		if !ok {
+			return fmt.Errorf("local struct %s initializer must use braces in M1", d.Name)
+		}
+		if err := fg.emitStructBraceInit(addr, d.Typ, bi); err != nil {
+			return fmt.Errorf("local struct %s initializer: %w", d.Name, err)
+		}
+		return nil
+	}
 	initExpr := d.Init
 	if bi, braced := initExpr.(*frontend.BraceInit); braced {
 		// C23 {} zero-initialises a scalar; the single-element braced form is
@@ -171,6 +184,8 @@ func (fg *funcGen) zeroValueForType(t *core.Type) (*core.Value, error) {
 		return fg.b.ConstNull(t), nil
 	case t.IsInt():
 		return fg.b.ConstInt(0, t), nil
+	case t.IsFloat():
+		return fg.b.ConstFloat(0, t), nil
 	default:
 		return nil, fmt.Errorf("zero initializer for type %s is not implemented in M1", t)
 	}
@@ -191,8 +206,8 @@ func (fg *funcGen) zeroArray(addr *core.Value, typ *frontend.Type) error {
 	}
 	for i := 0; i < typ.Len; i++ {
 		elemAddr := fg.arrayElemAddr(addr, i)
-		if typ.Elem.Kind == frontend.KArr {
-			if err := fg.zeroArray(elemAddr, typ.Elem); err != nil {
+		if typ.Elem.Kind == frontend.KArr || typ.Elem.Kind == frontend.KStruct {
+			if err := fg.zeroTypedObject(elemAddr, typ.Elem); err != nil {
 				return err
 			}
 			continue
@@ -206,6 +221,124 @@ func (fg *funcGen) zeroArray(addr *core.Value, typ *frontend.Type) error {
 			return err
 		}
 		fg.b.Store(elemAddr, z, 0, false)
+	}
+	return nil
+}
+
+func (fg *funcGen) structFieldAddr(addr *core.Value, idx int) *core.Value {
+	zero := fg.b.ConstInt(0, core.I64)
+	fi := fg.b.ConstInt(int64(idx), core.I64)
+	return fg.b.GEP(addr, zero, fi)
+}
+
+// zeroTypedObject zeroes a local object of scalar, array, or struct type by
+// issuing stores to every scalar leaf.
+func (fg *funcGen) zeroTypedObject(addr *core.Value, typ *frontend.Type) error {
+	if typ == nil {
+		return fmt.Errorf("nil zero-initializer type")
+	}
+	switch typ.Kind {
+	case frontend.KArr:
+		return fg.zeroArray(addr, typ)
+	case frontend.KStruct:
+		for i, m := range typ.Members {
+			if m == nil || m.BitWidth > 0 {
+				return fmt.Errorf("bit-field struct members are not implemented in M1")
+			}
+			if err := fg.zeroTypedObject(fg.structFieldAddr(addr, i), m.Type); err != nil {
+				return err
+			}
+		}
+		return nil
+	case frontend.KUnion:
+		return fmt.Errorf("union initializer is not implemented in M1")
+	default:
+		ct, err := fg.cg.convertType(typ)
+		if err != nil {
+			return err
+		}
+		z, err := fg.zeroValueForType(ct)
+		if err != nil {
+			return err
+		}
+		fg.b.Store(addr, z, 0, false)
+		return nil
+	}
+}
+
+func (fg *funcGen) emitStructBraceInit(addr *core.Value, typ *frontend.Type, bi *frontend.BraceInit) error {
+	if typ == nil || typ.Kind != frontend.KStruct {
+		return fmt.Errorf("brace initializer target is not a struct")
+	}
+	if err := fg.zeroTypedObject(addr, typ); err != nil {
+		return err
+	}
+	return fg.writeStructBraceElems(addr, typ, bi)
+}
+
+func (fg *funcGen) writeStructBraceElems(addr *core.Value, typ *frontend.Type, bi *frontend.BraceInit) error {
+	if bi == nil {
+		return nil
+	}
+	for i, el := range bi.Elems {
+		if el.DesigIdx >= 0 {
+			return fmt.Errorf("array designator \"[%d] =\" is only valid in an array initializer", el.DesigIdx)
+		}
+		idx := i
+		if el.Desig != "" {
+			idx = frontend.MemberIndex(typ, el.Desig)
+			if idx < 0 {
+				return fmt.Errorf("struct has no member %q", el.Desig)
+			}
+		}
+		if idx < 0 || idx >= len(typ.Members) {
+			continue
+		}
+		m := typ.Members[idx]
+		if m == nil || m.BitWidth > 0 {
+			return fmt.Errorf("bit-field struct members are not implemented in M1")
+		}
+		faddr := fg.structFieldAddr(addr, idx)
+		if nbi, ok := el.E.(*frontend.BraceInit); ok {
+			switch m.Type.Kind {
+			case frontend.KStruct:
+				if err := fg.writeStructBraceElems(faddr, m.Type, nbi); err != nil {
+					return err
+				}
+			case frontend.KArr:
+				if err := fg.writeArrayBraceElems(faddr, m.Type, nbi); err != nil {
+					return err
+				}
+			default:
+				return fmt.Errorf("braced initializer for scalar struct member type %s", m.Type)
+			}
+			continue
+		}
+		if m.Type.Kind == frontend.KStruct {
+			return fmt.Errorf("struct-valued member initializer requires nested braces in M1")
+		}
+		if m.Type.Kind == frontend.KArr {
+			if sl, ok := el.E.(*frontend.StrLit); ok && m.Type.Elem != nil && m.Type.Elem.IsChar() {
+				if err := fg.writeLocalStringArrayBytes(faddr, m.Type, sl); err != nil {
+					return err
+				}
+				continue
+			}
+			return fmt.Errorf("array struct member initializer requires braces or a string literal in M1")
+		}
+		ect, err := fg.cg.convertType(m.Type)
+		if err != nil {
+			return err
+		}
+		iv, it, err := fg.evalExpr(el.E)
+		if err != nil {
+			return err
+		}
+		iv, err = fg.convertForType(iv, it, ect)
+		if err != nil {
+			return err
+		}
+		fg.b.Store(faddr, iv, 0, false)
 	}
 	return nil
 }
@@ -257,19 +390,31 @@ func (fg *funcGen) writeArrayBraceElems(addr *core.Value, typ *frontend.Type, bi
 		}
 		elemAddr := fg.arrayElemAddr(addr, idx)
 		if nbi, ok := el.E.(*frontend.BraceInit); ok {
-			if typ.Elem.Kind != frontend.KArr {
+			switch typ.Elem.Kind {
+			case frontend.KArr:
+				if err := fg.writeArrayBraceElems(elemAddr, typ.Elem, nbi); err != nil {
+					return err
+				}
+			case frontend.KStruct:
+				if err := fg.writeStructBraceElems(elemAddr, typ.Elem, nbi); err != nil {
+					return err
+				}
+			default:
 				return fmt.Errorf("braced initializer for scalar array element type %s", typ.Elem)
-			}
-			if err := fg.writeArrayBraceElems(elemAddr, typ.Elem, nbi); err != nil {
-				return err
 			}
 			continue
 		}
+		if typ.Elem.Kind == frontend.KStruct {
+			return fmt.Errorf("struct array element requires a nested braced initializer in M1")
+		}
 		if typ.Elem.Kind == frontend.KArr {
-			if _, isStr := el.E.(*frontend.StrLit); isStr {
-				return fmt.Errorf("string literal array initializer is not implemented in M1")
+			if sl, ok := el.E.(*frontend.StrLit); ok && typ.Elem.Elem != nil && typ.Elem.Elem.IsChar() {
+				if err := fg.writeLocalStringArrayBytes(elemAddr, typ.Elem, sl); err != nil {
+					return err
+				}
+				continue
 			}
-			return fmt.Errorf("nested array element requires a braced initializer in M1")
+			return fmt.Errorf("nested array element requires a braced initializer or string literal in M1")
 		}
 		ect, err := fg.cg.convertType(typ.Elem)
 		if err != nil {
@@ -291,7 +436,7 @@ func (fg *funcGen) writeArrayBraceElems(addr *core.Value, typ *frontend.Type, bi
 // emitLocalStringArrayInit initializes a local char array from a narrow string
 // literal: zero the whole array, then store the literal bytes (the terminating
 // NUL is already part of the zeroed tail).
-func (fg *funcGen) emitLocalStringArrayInit(addr *core.Value, typ *frontend.Type, sl *frontend.StrLit) error {
+func (fg *funcGen) writeLocalStringArrayBytes(addr *core.Value, typ *frontend.Type, sl *frontend.StrLit) error {
 	if sl == nil {
 		return fmt.Errorf("nil string initializer")
 	}
@@ -303,9 +448,6 @@ func (fg *funcGen) emitLocalStringArrayInit(addr *core.Value, typ *frontend.Type
 	}
 	if len(sl.Bytes)+1 > typ.Len {
 		return fmt.Errorf("string literal of %d bytes does not fit in char array of %d bytes", len(sl.Bytes), typ.Len)
-	}
-	if err := fg.zeroArray(addr, typ); err != nil {
-		return err
 	}
 	ect, err := fg.cg.convertType(typ.Elem)
 	if err != nil {
@@ -322,6 +464,13 @@ func (fg *funcGen) emitLocalStringArrayInit(addr *core.Value, typ *frontend.Type
 	return nil
 }
 
+func (fg *funcGen) emitLocalStringArrayInit(addr *core.Value, typ *frontend.Type, sl *frontend.StrLit) error {
+	if err := fg.zeroArray(addr, typ); err != nil {
+		return err
+	}
+	return fg.writeLocalStringArrayBytes(addr, typ, sl)
+}
+
 // emitStaticLocal lowers a function-local static variable to a module-level
 // core Global. Static storage has static lifetime, so the initializer is folded
 // at compile time; zero-initialized objects (including arrays) need no Init.
@@ -329,6 +478,9 @@ func (fg *funcGen) emitStaticLocal(d *frontend.DeclStmt, ct *core.Type) error {
 	isArray := d.Typ.Kind == frontend.KArr
 	g := fg.cg.newStaticGlobal(d.Name, ct)
 	if d.Init != nil {
+		if d.Typ.Kind == frontend.KStruct {
+			return fmt.Errorf("static local struct %q initializer is not implemented in M1", d.Name)
+		}
 		if isArray {
 			if sl, ok := d.Init.(*frontend.StrLit); ok {
 				raw, err := fg.cg.stringArrayInitBytes(d.Typ, sl)

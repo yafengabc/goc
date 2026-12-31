@@ -102,8 +102,8 @@ C AST (goc/frontend)
   - if/switch/while/for/do-while、break/continue、return、直接函数调用（含递归）
   - 外部函数原型自动转为 core `declare func`
   - `GenCoreModule(prog, linux)` + `goc -emit-core-ir`（/`--emit-core-ir`）文本输出
-  - M1 明确拒绝：浮点、struct/union、宽字符串、goto/label、内联汇编、
-    varargs
+  - 明确拒绝：union、long double、宽字符串、bit-field、goto/label、内联汇编、
+    varargs（基础 struct 与 float/double 已支持）
   - `src/goc/coregen_test.go` 覆盖简单调用/if、循环/数组/指针、globals/外部声明/
     递归、逻辑短路/三目、零初始化指针，并验证旧 goc 路径仍可工作。
 - **M1 之后的下一步**：把 `coregen` 接入新的 x64 后端（M2），在此之前可先扩展
@@ -345,6 +345,36 @@ __goc_iat_thunk_GetCurrentProcessId:
   指针数组与 char 数组字节 IR；x64 实际运行全局/static/局部字符串和本机循环 +
   kernel32 `lstrlenA`，PE 可执行与 COFF 对象链接路径结果一致。
 - 仍明确拒绝宽字符串（`L"..."`）字面量及其数组初始化。
+
+## M2 C 语言特性：基础 struct 与 float/double
+
+### struct
+- `convertType` 将 C `struct` 映射为 `core.StructOf`（字段顺序/类型），布局、大小、对齐
+  和字段偏移由 core `TargetInfo` 统一计算；含 bit-field 的 struct 和 union 明确拒绝。
+- `evalLValue` 支持 `.` 与 `->` 成员访问（按结构字段索引生成 `gep base, 0, field`），
+  支持嵌套成员、结构体数组、指向结构体的指针以及 `&s.member`。
+- 局部 struct 支持位置/指定 `.field =` 花括号初始化：先递归清零所有标量叶子（含
+  嵌套 struct、数组、浮点/指针），再按源顺序写入字段；支持 struct 数组嵌套括号初始化。
+- 零初始化全局/static struct 进入 `.bss`；struct 按值赋值、按值参数/返回以及全局
+  struct 花括号常量初始化尚未实现并明确报错。
+- 测试：PE 可执行与 COFF 对象路径运行 `struct Point p = {3,4};`、`->`、全局 struct、
+  嵌套 struct/浮点字段和 struct 数组初始化。
+
+### float / double
+- core 新增 `fadd/fsub/fmul/fdiv` 与 `fpext/fptrunc` 指令（验证/打印/builder）。
+- `coregen`：`float -> f32`、`double -> f64`；浮点字面量/负号/全局/static/数组常量；
+  算术、比较（IEEE 有序谓词，处理 NaN 的 `==/!=` 基本语义）、条件真假、自增自减、
+  复合赋值；整数↔浮点转换、float↔double 扩展截断；长整型 `long double` 仍明确拒绝。
+- x64 后端：使用 SSE2 标量指令（`movss/movsd/addss..`、`ucomiss/ucomisd`、`cvtsi2ss/sd`、
+  `cvttss2si/sd2si`、`cvtss2sd/cvtsd2ss`）和 XMM 临时寄存器；值槽保存原始浮点位型；
+  浮点全局/数组按位写入 `.data`。
+- Win64 ABI：前 4 个参数按位置分别进入 `rcx/rdx/r8/r9`（整数/指针）或
+  `xmm0..3`（float/double），第 5 个起放栈上；浮点返回值经 `xmm0`，调用结果保存回
+  栈槽；间接调用/多参数继续走统一调用序列。
+- `goa` 补齐单精度 SSE 指令编码：`ucomiss`（无前缀）、`cvtsi2ss`、`cvttss2si` 等。
+- 测试：`double`/`float` 函数参数与返回、全局/数组常量、条件比较、int/double/float
+  转换、struct 内浮点字段，PE 可执行与 COFF 对象路径结果一致。已知边界：极端
+  unsigned 64-bit 浮点转换未做完整范围处理。
 
 ## 9. 风险与控制
 

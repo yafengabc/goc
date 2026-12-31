@@ -164,6 +164,12 @@ const (
 	OpOr
 	OpXor
 
+	// Scalar floating-point arithmetic.
+	OpFAdd
+	OpFSub
+	OpFMul
+	OpFDiv
+
 	// Comparisons: result is i1.
 	OpICmp
 	OpFCmp
@@ -179,6 +185,8 @@ const (
 	OpUIToFP
 	OpFPToSI
 	OpFPToUI
+	OpFPExt
+	OpFPTrunc
 
 	// Memory and address operations.
 	OpAlloca
@@ -201,10 +209,12 @@ var opNames = map[Opcode]string{
 	OpAdd: "add", OpSub: "sub", OpMul: "mul", OpUDiv: "udiv", OpSDiv: "sdiv",
 	OpURem: "urem", OpSRem: "srem", OpShl: "shl", OpLShr: "lshr", OpAShr: "ashr",
 	OpAnd: "and", OpOr: "or", OpXor: "xor",
+	OpFAdd: "fadd", OpFSub: "fsub", OpFMul: "fmul", OpFDiv: "fdiv",
 	OpICmp: "icmp", OpFCmp: "fcmp",
 	OpTrunc: "trunc", OpZExt: "zext", OpSExt: "sext",
 	OpPtrToInt: "ptrtoint", OpIntToPtr: "inttoptr", OpBitCast: "bitcast",
 	OpSIToFP: "sitofp", OpUIToFP: "uitofp", OpFPToSI: "fptosi", OpFPToUI: "fptoui",
+	OpFPExt: "fpext", OpFPTrunc: "fptrunc",
 	OpAlloca: "alloca", OpLoad: "load", OpStore: "store", OpGEP: "gep",
 	OpPhi: "phi", OpSelect: "select", OpCall: "call",
 	OpBr: "br", OpCondBr: "condbr", OpSwitch: "switch", OpRet: "ret",
