@@ -38,6 +38,7 @@ type x64Gen struct {
 	pushRBPAlign bool
 	frame        int
 	callArea     int
+	directRet    map[*core.Value]bool
 	tempSlot     int
 	fnPrefix     string
 	relocatable  bool
@@ -435,6 +436,27 @@ func (g *x64Gen) prepareFrame(fn *core.Function) error {
 				if inc.Value != nil {
 					g.useCount[inc.Value]++
 				}
+			}
+		}
+	}
+	// Calls whose result is immediately returned and used nowhere else can
+	// leave their result in rax/xmm0 directly, avoiding result-register moves.
+	g.directRet = map[*core.Value]bool{}
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for i, in := range b.Instrs {
+			if in == nil || in.Op != core.OpRet || len(in.Args) != 1 || in.Args[0] == nil || i == 0 {
+				continue
+			}
+			v := in.Args[0]
+			if v.Def == nil || v.Def.Op != core.OpCall || b.Instrs[i-1] != v.Def ||
+				g.useCount[v] != 1 || v.Type == nil {
+				continue
+			}
+			if v.Type.IsFloat() || v.Type.IsPtr() || (v.Type.IsInt() && v.Type.Bits >= 32) {
+				g.directRet[v] = true
 			}
 		}
 	}
@@ -2670,6 +2692,9 @@ func (g *x64Gen) emitCall(in *core.Instr) error {
 		fmt.Fprintf(&g.out, "\tcall %s\n", g.fnLabel(in.Callee.Name))
 	}
 	if in.Result != nil {
+		if g.directRet[in.Result] {
+			return nil
+		}
 		if in.Result.Type.IsFloat() {
 			return g.storeResultFloat(in, "xmm0")
 		}
@@ -3136,7 +3161,9 @@ func normalizeCaseConst(v int64, t *core.Type) int64 {
 
 func (g *x64Gen) emitRet(fn *core.Function, in *core.Instr) error {
 	if len(in.Args) == 1 {
-		if in.Args[0].Type != nil && in.Args[0].Type.IsFloat() {
+		if g.directRet[in.Args[0]] {
+			// The call result is already in rax/xmm0.
+		} else if in.Args[0].Type != nil && in.Args[0].Type.IsFloat() {
 			if err := g.loadFloat(in.Args[0], "xmm0"); err != nil {
 				return err
 			}

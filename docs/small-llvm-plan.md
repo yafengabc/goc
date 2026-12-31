@@ -888,6 +888,17 @@ __goc_iat_thunk_GetCurrentProcessId:
     165→140 ms、`calls` 183→158 ms。输入驱动三例同步下降：
     array_sum 239→219 B/328→239 ms、sort_input 369→351 B/236→188 ms、
     calls_input 182→159 B。新增 `TestCoreX64I32LowWordRepresentation`
+  - LSR 条件 preheader 放宽：在 globalcache/DCE/i32 表示约定落地后，重新
+    A/B 允许简单索引在条件 preheader 上也做指针归纳（此前为避免额外活跃
+    指针寄存器而跳过）。`globals` 211→210、`sort` 314→312；`sort` 速度
+    201→159 ms（总和 loop 也被指针化），`matmul` 430 B/107 ms；
+    `globals` 210 B/152 ms；输入驱动 array_sum 219→207 B、sort_input
+    351→343 B、calls_input 159→147 B
+  - 直接 call-return 结果复用：当 `OpCall` 的结果仅被紧邻的 `OpRet`
+    使用且类型无需额外规范化（float/pointer/i32/i64）时，call 结果直接留在
+    rax/xmm0，跳过 storeResult 与 emitRet 的两次搬运；`fib` 135→129 B
+    （仅比 clang 128 B 大 1 B），输入 calls_input 147 B。新增
+    `TestCoreX64DirectCallReturn`
 - 测试：`TestCoreX64RegisterAllocationPressure` 在 PE 与 COFF 对象路径运行
   12 个整数和 12 个 double 的循环轮换 phi（强制 GPR/XMM 压力与 spill）、
   跨调用浮点值保活及 helper 调用，结果 42；`TestSimplifyConditionsGVNAndDCE`、
@@ -918,7 +929,7 @@ __goc_iat_thunk_GetCurrentProcessId:
   `TestLSRAffineDynamicBase`、`TestLSRDecrementScaledIndex`、
   `TestDCERemovesDeadPhiCycle`、`TestCacheGlobalArrayBase`、
   `TestCoreX64FixedCallArea`、`TestLayoutBlocksPrefersFallthroughSuccessor`、
-  `TestCoreX64I32LowWordRepresentation`
+  `TestCoreX64I32LowWordRepresentation`、`TestCoreX64DirectCallReturn`
   校验条件折叠、常量代数化简、常量 cast 折叠、有符号 2 次幂 div/rem、窄扩展
   折叠、trunc 前冗余 mask、平凡 phi 折叠、仿射线性式规范化、菱形选择
   if-conversion（含双非空纯臂投机+select）、不可达函数裁剪（含全局函数指针
@@ -962,26 +973,27 @@ __goc_iat_thunk_GetCurrentProcessId:
 - **代码大小**按原始未缩放 `.c` 的 PE `.text` 节 `VirtualSize` 比较（不用被
   512B 对齐量化的总文件大小），单位字节：
   - 逐例 clang/core：arith 64/36、calls 160/149、crc32 240/231、
-    fib 128/135、globals 192/211、ifexpr 80/52、loops 96/36、
-    matmul 752/427、sieve 432/285、sort 400/314、spill 80/36、
+    fib 128/129、globals 192/210、ifexpr 80/52、loops 96/36、
+    matmul 752/430、sieve 432/285、sort 400/312、spill 80/36、
     unsigned 96/36。
-  - 总计：clang **2720 B**、core **1948 B**；core 总大小比 clang 小约 28%，
+  - 总计：clang **2720 B**、core **1942 B**；core 总大小比 clang 小约 29%，
     clang 在 2 例更小（fib/globals），core 在
     arith/calls/crc32/ifexpr/loops/matmul/sieve/sort/spill/unsigned 更小
     （unsigned 由 if-conversion 暴露内联+常量折叠，212→36 B；sort 经布尔
-    phi 穿透、直接 ALU、push/pop 与 LSR 到 314 B）。
+    phi 穿透、直接 ALU、push/pop 与 LSR 到 312 B；fib 129 B 仅比 clang
+    128 B 大 1 B）。
 - **速度**：每例把 `main` 改名为 `bench_main`，外层重复循环用
   `int (*volatile f)(void) = bench_main; ... acc += f();` 调用，避免 clang 把
   整个基准循环消除或外提；clang/core 使用同一份缩放源码。预热后 3 次中位数，
   单位 ms，越短越快；重复次数分别为
   48M/40M/600k/1300/10M/60M/14M/300k/660k/550k/2.5M/72M：
-  - 逐例 clang/core：arith 56/55、calls 155/158、crc32 209/231、
-    fib 141/217、globals 47/140、ifexpr 68/68、loops 118/19、
-    matmul 48/110、sieve 191/301、sort 123/201、spill 7/7、
+  - 逐例 clang/core：arith 56/55、calls 155/158、crc32 209/226、
+    fib 141/218、globals 47/152、ifexpr 68/69、loops 118/19、
+    matmul 48/107、sieve 191/317、sort 123/159、spill 7/7、
     unsigned 80/81。
-  - core/clang 比值：arith 0.98x、calls 1.02x、crc32 1.11x、fib 1.54x、
-    globals 2.98x、ifexpr 1.00x、loops 0.16x、matmul 2.29x、sieve 1.58x、
-    sort 1.63x、spill 1.00x、unsigned 1.01x；两者 scaled 退出码逐例一致。
+  - core/clang 比值：arith 0.98x、calls 1.02x、crc32 1.08x、fib 1.55x、
+    globals 3.23x、ifexpr 1.01x、loops 0.16x、matmul 2.23x、sieve 1.66x、
+    sort 1.29x、spill 1.00x、unsigned 1.01x；两者 scaled 退出码逐例一致。
     volatile 调用阻止整循环消除，但 clang 仍会优化/常量折叠 `bench_main` 函数体
     （如 `fib(24)`、`spill`），这是真实优化差距的一部分。
 - 循环旋转实验：按 P1 尝试把 header 条件克隆到 preheader/latch、header 变成
@@ -1000,9 +1012,9 @@ __goc_iat_thunk_GetCurrentProcessId:
   与最小 `_start`，core 使用 `goc -core-x64`；缩放版通过 `-DSCALED` 启用
   文件内 `REPEAT=800000/300000/40000` 的 bench_main 调用循环，4 次中位数。
 - 基线（clang/core）：
-  - `.text`：array_sum 160/219、sort_input 608/351、calls_input 128/159 B
-  - 速度：array_sum 187/239 ms、sort_input 161/188 ms、calls_input 239/370 ms
-    （core/clang 1.28x / 1.17x / 1.55x）
+  - `.text`：array_sum 160/207、sort_input 608/343、calls_input 128/147 B
+  - 速度：array_sum 186/217 ms、sort_input 162/186 ms、calls_input 240/371 ms
+    （core/clang 1.17x / 1.15x / 1.55x）
   - 两侧 unscaled/scaled 退出码逐例一致；sort_input 体积 core 已更小但 clang
     仍向量化初始化/求和，后续可用于验证 i32 表示重构与调用开销优化。
 

@@ -1649,6 +1649,16 @@ int main(void) {
 }`, 42)
 }
 
+func TestCoreX64DirectCallReturn(t *testing.T) {
+	coreRunExit(t, `
+int sum(int n) {
+    if (n <= 0) return 0;
+    return n + sum(n - 1);
+}
+int tail(int n) { return sum(n); }
+int main(void) { return tail(4); }`, 10)
+}
+
 func TestCoreX64FixedCallArea(t *testing.T) {
 	asm := coreAsmFor(t, `
 int f(int n) {

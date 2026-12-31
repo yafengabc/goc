@@ -357,8 +357,6 @@ func runLSR(fn *Function) bool {
 			continue
 		}
 		// Pointer phis shared by identical (base, leading indices, induction).
-		preCond := len(lp.preheader.Instrs) > 0 &&
-			lp.preheader.Instrs[len(lp.preheader.Instrs)-1].Op == OpCondBr
 		ptrPhis := map[string]*Value{}
 		for _, b := range fn.Blocks {
 			if !lp.blocks[b] {
@@ -399,14 +397,6 @@ func runLSR(fn *Function) bool {
 						if aff.coeff > maxCoeff {
 							continue
 						}
-					}
-					// A condition-block preheader often serves as a loop guard.
-					// Only take the affine dynamic-base/scaled forms there;
-					// plain induction pointers are left to unconditional
-					// preheaders to avoid extra pointer live ranges in small
-					// guarded loops.
-					if preCond && aff.base == nil && aff.coeff == 1 {
-						continue
 					}
 
 					var keyB []byte
