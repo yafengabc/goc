@@ -826,15 +826,54 @@ func TestSimplifyCFGConstantBranches(t *testing.T) {
 	if fn.BlockByName("merge") == nil {
 		t.Errorf("merge block was removed:\n%s", fn.Dump())
 	}
-	var phi *Instr
-	for _, in := range merge.Instrs {
-		if in.Op == OpPhi {
-			phi = in
-			break
+	if n := countOps(fn, OpPhi); n != 0 {
+		t.Errorf("trivial phi survived: %d\n%s", n, fn.Dump())
+	}
+	ret := merge.Instrs[len(merge.Instrs)-1]
+	if ret == nil || ret.Op != OpRet || len(ret.Args) != 1 || ret.Args[0].Kind != VConstInt || ret.Args[0].Int != 10 {
+		t.Errorf("return did not receive chosen phi value: %v\n%s", ret, fn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
+func TestSimplifyTrivialPhiSameValue(t *testing.T) {
+	m := NewModule("phitrivial", X86_64Windows())
+	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{I1}, false), []string{"c"})
+	left := fn.NewBlock("left")
+	right := fn.NewBlock("right")
+	merge := fn.NewBlock("merge")
+	b := NewBuilder(fn)
+	b.CondBr(fn.Params[0], left, right)
+	b.SetBlock(left)
+	b.Br(merge)
+	b.SetBlock(right)
+	b.Br(merge)
+	b.SetBlock(merge)
+	p := b.Phi(I32)
+	b.AddIncoming(p, left, b.ConstInt(42, I32))
+	b.AddIncoming(p, right, b.ConstInt(42, I32))
+	b.Ret(p.Result)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	if n := countOps(fn, OpPhi); n != 0 {
+		t.Fatalf("all-equal phi survived: %d\n%s", n, fn.Dump())
+	}
+	var ret *Instr
+	for _, b := range fn.Blocks {
+		for _, in := range b.Instrs {
+			if in != nil && in.Op == OpRet {
+				ret = in
+			}
 		}
 	}
-	if phi == nil || len(phi.Incoming) != 1 || phi.Incoming[0].Block != fn.Entry || phi.Incoming[0].Value.Int != 10 {
-		t.Errorf("phi incoming not pruned to chosen edge: %v\n%s", phi, fn.Dump())
+	if ret == nil || len(ret.Args) != 1 || ret.Args[0].Kind != VConstInt || ret.Args[0].Int != 42 {
+		t.Fatalf("return did not receive phi value: %v\n%s", ret, fn.Dump())
 	}
 	if err := m.Verify(); err != nil {
 		t.Fatalf("post-verify: %v", err)

@@ -42,18 +42,18 @@ expands its zeroing loop to a `memset` call.
 | crc32 | 384 | **308** |
 | fib | **160** | 228 |
 | globals | **176** | 395 |
-| ifexpr | **112** | 481 |
+| ifexpr | **112** | 303 |
 | loops | **96** | 235 |
 | matmul | 2384 | **543** |
 | sieve | 624 | **338** |
 | sort | 800 | **440** |
 | spill | **112** | 1284 |
-| unsigned | **144** | 260 |
-| **total** | **5312** | **4979** |
+| unsigned | **144** | 245 |
+| **total** | **5312** | **4786** |
 
-Core's total `.text` is 4979 B vs clang's 5312 B (6.3% smaller overall), but
+Core's total `.text` is 4786 B vs clang's 5312 B (9.9% smaller overall), but
 clang is smaller on 7 of 12 cases. Core's advantage is concentrated in matmul
-(clang unrolls/vectorizes: 2384 B vs 543 B); clang is much smaller on
+(clang unrolls/vectorizes: 2384 B vs 543 B); clang is still much smaller on
 ifexpr/loops/spill/globals.
 
 ## Speed
@@ -70,17 +70,17 @@ of the measured gap.
 | case | repeat count | clang `-O2` | core | core / clang |
 |---|---:|---:|---:|---:|
 | arith | 48,000,000 | **55** | 71 | 1.29x |
-| calls | 40,000,000 | **156** | 190 | 1.22x |
+| calls | 40,000,000 | **156** | 192 | 1.23x |
 | crc32 | 600,000 | **60** | 266 | 4.43x |
-| fib | 1,300 | **109** | 349 | 3.20x |
+| fib | 1,300 | **109** | 348 | 3.19x |
 | globals | 10,000,000 | **17** | 195 | 11.5x |
-| ifexpr | 60,000,000 | **68** | 235 | 3.46x |
+| ifexpr | 60,000,000 | **68** | 153 | 2.25x |
 | loops | 14,000,000 | **19** | 370 | 19.5x |
-| matmul | 300,000 | **25** | 248 | 9.92x |
-| sieve | 660,000 | **143** | 363 | 2.54x |
-| sort | 550,000 | **79** | 313 | 3.96x |
-| spill | 2,500,000 | **7** | 211 | 30.1x |
-| unsigned | 72,000,000 | **80** | 268 | 3.35x |
+| matmul | 300,000 | **25** | 249 | 9.96x |
+| sieve | 660,000 | **143** | 356 | 2.49x |
+| sort | 550,000 | **79** | 312 | 3.95x |
+| spill | 2,500,000 | **7** | 210 | 30.0x |
+| unsigned | 72,000,000 | **80** | 266 | 3.33x |
 
 Both configurations produced identical scaled exit codes for every case. For
 the scaled wrapper, `main` accumulates `int` return values; on

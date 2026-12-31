@@ -620,8 +620,26 @@ func simplifyFunction(fn *Function) error {
 	applyRewrites()
 	foldGEPIndexExts(fn)
 	runLICM(fn, cfg, dt)
-	if err := simplifyCFG(fn); err != nil {
-		return err
+	for round := 0; round < 16; round++ {
+		phiChanged := foldTrivialPhis(fn, repl, resolve)
+		if phiChanged {
+			applyRewrites()
+		}
+		beforeBlocks := len(fn.Blocks)
+		beforeInstrs := 0
+		for _, b := range fn.Blocks {
+			beforeInstrs += len(b.Instrs)
+		}
+		if err := simplifyCFG(fn); err != nil {
+			return err
+		}
+		afterInstrs := 0
+		for _, b := range fn.Blocks {
+			afterInstrs += len(b.Instrs)
+		}
+		if !phiChanged && beforeBlocks == len(fn.Blocks) && beforeInstrs == afterInstrs {
+			break
+		}
 	}
 	runLSR(fn)
 
@@ -1028,6 +1046,52 @@ func threadBlockEdge(src *Block, dst **Block) bool {
 	}
 	*dst = final
 	return true
+}
+
+// foldTrivialPhis removes phis whose non-self incoming values are all the same
+// (including a lone entry edge after CFG pruning). This is the core IR
+// equivalent of toscc's trivial-phi cleanup; it exposes constant branches that
+// simplifyCFG can then fold away.
+func foldTrivialPhis(fn *Function, repl map[*Value]*Value, resolve func(*Value) *Value) bool {
+	if fn == nil {
+		return false
+	}
+	changed := false
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in == nil || in.Op != OpPhi || in.Result == nil {
+				continue
+			}
+			var chosen *Value
+			differs := false
+			for _, inc := range in.Incoming {
+				v := inc.Value
+				if resolve != nil {
+					v = resolve(v)
+				}
+				if v == nil || v == in.Result {
+					continue
+				}
+				if chosen == nil {
+					chosen = v
+					continue
+				}
+				if chooseKey := simplifyValueKey(chosen, resolve); chooseKey != simplifyValueKey(v, resolve) {
+					differs = true
+					break
+				}
+			}
+			if chosen == nil || differs {
+				continue
+			}
+			repl[in.Result] = chosen
+			changed = true
+		}
+	}
+	return changed
 }
 
 func simplifyCFG(fn *Function) error {
