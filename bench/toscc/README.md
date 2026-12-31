@@ -46,12 +46,12 @@ because clang expands zeroing loops to `memset` calls at `-Os`.
 | loops | **96** | 220 |
 | matmul | 752 | **523** |
 | sieve | 432 | **323** |
-| sort | **400** | 437 |
+| sort | **400** | 404 |
 | spill | **80** | 110 |
 | unsigned | 96 | **39** |
-| **total** | **2720** | **2673** |
+| **total** | **2720** | **2640** |
 
-Core's total `.text` is 2673 B vs clang `-Os` 2720 B (core about 2% smaller),
+Core's total `.text` is 2640 B vs clang `-Os` 2720 B (core about 3% smaller),
 and clang `-Os` is smaller on 7 of 12 cases. Core is smaller on arith (39 vs
 64 B), ifexpr (55 vs 80 B), matmul (523 vs 752 B), sieve (323 vs 432 B), and
 unsigned (39 vs 96 B); the gap is largest on loops, fib, and crc32.
@@ -69,16 +69,16 @@ of the measured gap.
 
 | case | repeat count | clang `-Os` | core | core / clang |
 |---|---:|---:|---:|---:|
-| arith | 48,000,000 | **56** | 56 | 1.00x |
-| calls | 40,000,000 | **155** | 184 | 1.19x |
-| crc32 | 600,000 | **209** | 262 | 1.25x |
-| fib | 1,300 | **141** | 343 | 2.43x |
+| arith | 48,000,000 | **56** | 55 | 0.98x |
+| calls | 40,000,000 | **155** | 183 | 1.18x |
+| crc32 | 600,000 | **209** | 261 | 1.25x |
+| fib | 1,300 | **141** | 342 | 2.43x |
 | globals | 10,000,000 | **47** | 187 | 3.98x |
-| ifexpr | 60,000,000 | **68** | 69 | 1.01x |
+| ifexpr | 60,000,000 | **68** | 68 | 1.00x |
 | loops | 14,000,000 | **118** | 369 | 3.13x |
 | matmul | 300,000 | **48** | 248 | 5.17x |
 | sieve | 660,000 | **191** | 364 | 1.91x |
-| sort | 550,000 | **123** | 314 | 2.55x |
+| sort | 550,000 | **123** | 264 | 2.15x |
 | spill | 2,500,000 | **7** | 26 | 3.71x |
 | unsigned | 72,000,000 | **80** | 82 | 1.03x |
 
