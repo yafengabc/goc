@@ -607,9 +607,10 @@ __goc_iat_thunk_GetCurrentProcessId:
 - 新增 `src/goc/coreregalloc.go`：在 SSA core IR 上做活性分析、干涉图构造与
   Chaitin-Briggs 简化/选择式图着色，参考 toscc 的 `regalloc.go` 结构与 spill
   cost 思路。
-  - 物理寄存器调色板：GPR `rbx/rsi/rdi/r12-r15`，XMM `xmm6-xmm15`；均为
-    Win64 非易失寄存器，后端其余代码生成固定使用 caller-saved 临时寄存器，
-    因此分配值与现有 scratch/参数装载不冲突。
+  - 物理寄存器调色板：GPR 混合 caller/callee-saved（`r8-r11` 与
+    `rbx/rsi/rdi/r12-r15`），XMM `xmm6-xmm15`。跨调用/调用实参使用的值被标记
+    `crossesCall`，只用非易失 GPR；非变参参数避开 `r8/r9` 以免装参覆盖后续入参；
+    非易失寄存器在 prologue/epilogue 仅按实际使用保存/恢复。
   - SSA 活性：phi operand 计入前驱边使用，phi result/parameters 计入块入口定义；
     def-vs-live-out、块入口同时活跃值团、entry defs 两两干涉。
   - spill cost 按自然循环嵌套加权（1/8/64/512，上限 6 层），度数/代价启发式选择
@@ -626,14 +627,25 @@ __goc_iat_thunk_GetCurrentProcessId:
     链式复制顺序）。
   - prologue 按参数位置装入分配寄存器或 spill 槽；变参函数先把 rcx/rdx/r8/r9
     溢出到 home space，再按槽位把固定参数装入寄存器/XMM 或栈槽。
+- 新增 core SSA 化简 pass `src/core/simplify.go`（`core.Simplify`，在 mem2reg 后、
+  后端降低前运行）：
+  - 折叠 `icmp ne (zext i1 %x), 0` → `%x`（消除 C 条件经 i32 布尔中转的比较链）
+    与常量条件 `select`
+  - 支配树作用域 GVN：对纯算术/比较/转换/GEP/select 做全局值编号，复用支配位置
+    已有的相同表达式
+  - 传递删除无使用的纯指令并清理函数值表；后端 x64 出口自动运行 Simplify
 - 测试：`TestCoreX64RegisterAllocationPressure` 在 PE 与 COFF 对象路径运行
   12 个整数和 12 个 double 的循环轮换 phi（强制 GPR/XMM 压力与 spill）、
-  跨调用浮点值保活及 helper 调用，结果 42；全量 core/goc/frontend 测试通过。
-- 基准对比（同一批无 libc 程序，预热后中位数，最新 core vs 分配前 core）：
-  `sieve 603→478ms`、`compute 145→111ms`、`sort 366→238ms`、
-  `fib 40→32ms`；`big` 可执行体积 `31232→28672` 字节；`compute` 已与老默认版
-  持平（约 111ms vs 112ms），其余仍慢于老 `-O2`，后续可继续扩展 caller-saved
-  调色板、coalescing、窥孔/寻址折叠与循环优化。
+  跨调用浮点值保活及 helper 调用，结果 42；`TestSimplifyConditionsGVNAndDCE`
+  校验条件折叠、GVN 去重与 DCE；全量 core/goc/frontend 测试通过。
+- 基准对比（同一批无 libc 程序，预热后中位数）：
+  - 初始分配前 → 当前：`sieve 603→376ms`、`compute 145→110ms`、
+    `sort 366→123ms`、`fib 40→29ms`；`big` 体积 `31232→26112` 字节。
+  - 对照老 goc 默认：`compute 110 vs 112ms`、`fib 29 vs 33ms`、
+    `sort 123 vs 156ms` 已反超，`sieve 376 vs 305ms` 仍慢约 1.23x。
+  - 对照老 `-O2`：`compute 110 vs 110ms`、`fib 29 vs 27ms` 接近，
+    `sieve 376 vs 207ms`、`sort 123 vs 58ms` 仍有差距；下一步继续补
+    真正 coalescing、spill 槽复用、循环 LICM/LSR 与窥孔/寻址折叠。
 
 ## 9. 风险与控制
 

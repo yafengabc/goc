@@ -682,6 +682,60 @@ func TestImportLibraryHint(t *testing.T) {
 	}
 }
 
+func TestSimplifyConditionsGVNAndDCE(t *testing.T) {
+	m := NewModule("simp", X86_64Windows())
+	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{I32, I32}, false), []string{"x", "y"})
+	thenB := fn.NewBlock("then")
+	elseB := fn.NewBlock("else")
+	merge := fn.NewBlock("merge")
+	b := NewBuilder(fn)
+	x, y := fn.Params[0], fn.Params[1]
+	cmp := b.ICmp(CmpSlt, x, y)
+	z := b.ZExt(cmp, I32)
+	cond := b.ICmp(CmpNe, z, b.ConstInt(0, I32))
+	b.CondBr(cond, thenB, elseB)
+
+	b.SetBlock(thenB)
+	_ = b.Add(x, y)
+	t2 := b.Add(x, y)
+	b.Br(merge)
+
+	b.SetBlock(elseB)
+	t3 := b.Sub(x, y)
+	b.Br(merge)
+
+	b.SetBlock(merge)
+	phi := b.Phi(I32)
+	b.AddIncoming(phi, thenB, t2)
+	b.AddIncoming(phi, elseB, t3)
+	b.Ret(phi.Result)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	if got := countOps(fn, OpZExt); got != 0 {
+		t.Errorf("zext survived simplify: %d\n%s", got, fn.Dump())
+	}
+	if got := countOps(fn, OpAdd); got != 1 {
+		t.Errorf("duplicate add survived GVN: %d\n%s", got, fn.Dump())
+	}
+	// condbr must now branch directly on the original i1 comparison.
+	var condbr *Instr
+	for _, in := range fn.Entry.Instrs {
+		if in.Op == OpCondBr {
+			condbr = in
+		}
+	}
+	if condbr == nil || len(condbr.Args) != 1 || condbr.Args[0] != cmp {
+		t.Errorf("condbr did not fold to original i1 comparison: %v\n%s", condbr, fn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
 func TestPassManager(t *testing.T) {
 	m := buildSumModule(t)
 	pm := Pipeline(VerifyPass{})

@@ -6,13 +6,20 @@ import (
 	"goc/core"
 )
 
-// x64 callee-saved register palettes. The current core x64 code generator uses
-// rax/rcx/rdx/r8-r11 and xmm0-xmm5 as fixed scratch/argument registers, so the
-// allocator works with the registers the emitter never touches directly:
-// rbx/rsi/rdi/r12-r15 and xmm6-xmm15. All chosen registers are nonvolatile
-// under the Win64 ABI and are saved/restored by the function prologue/epilogue
-// only when actually used.
-var coreGPRRegs = []string{"rbx", "rsi", "rdi", "r12", "r13", "r14", "r15"}
+// x64 allocator register palettes. rax/rcx/rdx and xmm0-xmm5 are fixed scratch
+// / call-argument registers in corex64.go and are not allocated. r8-r11 are
+// caller-saved: they are available to values that do not live across a call;
+// values live across or used by a call are restricted to the nonvolatile
+// registers. rbx/rsi/rdi/r12-r15 and xmm6-xmm15 are nonvolatile under Win64 and
+// are saved/restored by the prologue/epilogue only when used.
+var coreCallerGPR = []string{"r8", "r9", "r10", "r11"}
+var coreCalleeGPR = []string{"rbx", "rsi", "rdi", "r12", "r13", "r14", "r15"}
+var coreGPRRegs = append(append([]string{}, coreCallerGPR...), coreCalleeGPR...)
+
+// Non-variadic parameters must not be loaded into an incoming argument
+// register (r8/r9) before a later parameter has read that incoming register.
+// r10/r11 are not argument registers, so they remain usable for parameters.
+var coreParamGPRRegs = append([]string{"r10", "r11"}, coreCalleeGPR...)
 var coreXMMRegs = []string{"xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"}
 
 type coreRegAllocResult struct {
@@ -114,13 +121,16 @@ func allocateCoreRegisters(fn *core.Function) *coreRegAllocResult {
 			}
 		}
 	}
+	paramIDs := map[int]bool{}
 	if ei, ok := bidx[fn.Entry]; ok {
 		for _, p := range fn.Params {
 			if id, ok := idx[p]; ok {
 				entryDefs[ei][id] = true
+				paramIDs[id] = true
 			}
 		}
 	}
+	fnVariadic := fn.Type != nil && fn.Type.Variadic
 
 	operandIDs := func(in *core.Instr) []int {
 		if in == nil {
@@ -206,6 +216,45 @@ func allocateCoreRegisters(fn *core.Function) *coreRegAllocResult {
 		}
 		if !changed {
 			break
+		}
+	}
+
+	// Mark values that must survive across (or be available to set up) a call.
+	// Those cannot use caller-saved colors; a call result itself is defined by
+	// the call and is not marked.
+	crossesCall := make([]bool, n)
+	for bi, b := range fn.Blocks {
+		live := cloneIDSet(liveOut[bi])
+		for ii := len(b.Instrs) - 1; ii >= 0; ii-- {
+			in := b.Instrs[ii]
+			if in == nil || in.Op == core.OpPhi {
+				continue
+			}
+			ops := operandIDs(in)
+			if in.Op == core.OpCall {
+				resID := -1
+				if in.Result != nil {
+					if id, ok := idx[in.Result]; ok {
+						resID = id
+					}
+				}
+				for id := range live {
+					if id != resID {
+						crossesCall[id] = true
+					}
+				}
+				for _, id := range ops {
+					crossesCall[id] = true
+				}
+			}
+			if in.Result != nil {
+				if id, ok := idx[in.Result]; ok {
+					delete(live, id)
+				}
+			}
+			for _, u := range ops {
+				live[u] = true
+			}
 		}
 	}
 
@@ -339,7 +388,7 @@ func allocateCoreRegisters(fn *core.Function) *coreRegAllocResult {
 		}
 	}
 
-	colorClass := func(ids []int, palette []string) map[int]string {
+	colorClass := func(ids []int, paletteFor func(int) []string) map[int]string {
 		inSet := map[int]bool{}
 		for _, id := range ids {
 			inSet[id] = true
@@ -347,7 +396,6 @@ func allocateCoreRegisters(fn *core.Function) *coreRegAllocResult {
 		removed := map[int]bool{}
 		stack := make([]int, 0, len(ids))
 		remaining := len(ids)
-		k := len(palette)
 		for remaining > 0 {
 			chosen := -1
 			for _, id := range ids {
@@ -360,7 +408,7 @@ func allocateCoreRegisters(fn *core.Function) *coreRegAllocResult {
 						deg++
 					}
 				}
-				if deg < k {
+				if deg < len(paletteFor(id)) {
 					chosen = id
 					break
 				}
@@ -392,9 +440,13 @@ func allocateCoreRegisters(fn *core.Function) *coreRegAllocResult {
 			remaining--
 		}
 		colors := map[int]string{}
-		inPalette := map[string]bool{}
-		for _, p := range palette {
-			inPalette[p] = true
+		colorAllowed := func(id int, c string) bool {
+			for _, p := range paletteFor(id) {
+				if p == c {
+					return true
+				}
+			}
+			return false
 		}
 		for i := len(stack) - 1; i >= 0; i-- {
 			id := stack[i]
@@ -411,13 +463,13 @@ func allocateCoreRegisters(fn *core.Function) *coreRegAllocResult {
 			}
 			sort.Ints(hintIDs)
 			for _, h := range hintIDs {
-				if c, ok := colors[h]; ok && inPalette[c] && !used[c] {
+				if c, ok := colors[h]; ok && !used[c] && colorAllowed(id, c) {
 					chosen = c
 					break
 				}
 			}
 			if chosen == "" {
-				for _, c := range palette {
+				for _, c := range paletteFor(id) {
 					if !used[c] {
 						chosen = c
 						break
@@ -441,8 +493,16 @@ func allocateCoreRegisters(fn *core.Function) *coreRegAllocResult {
 	}
 	sort.Ints(gprIDs)
 	sort.Ints(xmmIDs)
-	gprColors := colorClass(gprIDs, coreGPRRegs)
-	xmmColors := colorClass(xmmIDs, coreXMMRegs)
+	gprColors := colorClass(gprIDs, func(id int) []string {
+		if crossesCall[id] {
+			return coreCalleeGPR
+		}
+		if !fnVariadic && paramIDs[id] {
+			return coreParamGPRRegs
+		}
+		return coreGPRRegs
+	})
+	xmmColors := colorClass(xmmIDs, func(int) []string { return coreXMMRegs })
 	usedG := map[string]bool{}
 	usedX := map[string]bool{}
 	for id, c := range gprColors {

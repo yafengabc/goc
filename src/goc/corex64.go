@@ -91,6 +91,11 @@ func EmitCoreX64WithOptions(m *core.Module, opts CoreX64Options) (string, error)
 	if err := core.PromoteAllocas(m); err != nil {
 		return "", fmt.Errorf("core promote allocas: %w", err)
 	}
+	// Scalar simplification + dead pure instruction elimination before the
+	// register allocator/back end sees the SSA values.
+	if err := core.Simplify(m); err != nil {
+		return "", fmt.Errorf("core simplify: %w", err)
+	}
 	g := &x64Gen{mod: m, ti: m.Target, relocatable: opts.Relocatable}
 	for _, fn := range m.Functions {
 		if fn != nil && !fn.External && fn.Name == "main" {
@@ -403,6 +408,9 @@ func (g *x64Gen) prepareFrame(fn *core.Function) error {
 	}
 	// Spill slots for nonvolatile physical registers this function uses.
 	for _, r := range g.regAlloc.usedGPR {
+		if !isCalleeSavedGPR(r) {
+			continue
+		}
 		used = roundUpInt(used, 8)
 		used += 8
 		g.saveSlots[r] = -used
@@ -445,6 +453,14 @@ func (g *x64Gen) prepareFrame(fn *core.Function) error {
 		return fmt.Errorf("function frame too large: %d", g.frame)
 	}
 	return nil
+}
+
+func isCalleeSavedGPR(r string) bool {
+	switch r {
+	case "rbx", "rsi", "rdi", "r12", "r13", "r14", "r15":
+		return true
+	}
+	return false
 }
 
 func (g *x64Gen) slotOf(v *core.Value) (int, error) {
@@ -725,8 +741,12 @@ func (g *x64Gen) emitFunction(fn *core.Function) error {
 	g.out.WriteString("\tpush rbp\n\tmov rbp, rsp\n")
 	g.emitStackAlloc(g.frame)
 	// Save every nonvolatile physical register used by the register allocator
-	// before loading parameters into them.
+	// before loading parameters into them. Caller-saved allocated registers
+	// (r8-r11) need no save/restore.
 	for _, r := range g.regAlloc.usedGPR {
+		if !isCalleeSavedGPR(r) {
+			continue
+		}
 		fmt.Fprintf(&g.out, "\tmov [rbp%d], %s\n", g.saveSlots[r], r)
 	}
 	for _, x := range g.regAlloc.usedXMM {
@@ -734,15 +754,18 @@ func (g *x64Gen) emitFunction(fn *core.Function) error {
 	}
 	argRegs := []string{"rcx", "rdx", "r8", "r9"}
 	xmmArgRegs := []string{"xmm0", "xmm1", "xmm2", "xmm3"}
-	if fn.Type != nil && fn.Type.Variadic {
-		// Variadic ABI: all incoming register args are spilled into the
-		// contiguous home space [rbp+16+8*i], followed by stack arguments.
+	variadic := fn.Type != nil && fn.Type.Variadic
+	if variadic {
+		// Variadic ABI: spill all incoming register args into the contiguous
+		// home space [rbp+16+8*i] (stack args continue at [rbp+48]). va_start
+		// points into this array and fixed parameters reload from it.
 		for i, reg := range argRegs {
 			fmt.Fprintf(&g.out, "\tmov [rbp+%d], %s\n", 16+8*i, reg)
 		}
 		for i, p := range fn.Params {
 			src := 16 + 8*i
-			if c := g.regAlloc.colorOf(p); c != "" {
+			c := g.regAlloc.colorOf(p)
+			if c != "" {
 				if p.Type != nil && p.Type.IsFloat() {
 					if p.Type.Bits == 32 {
 						fmt.Fprintf(&g.out, "\tmovss %s, [rbp+%d]\n", c, src)
@@ -760,8 +783,9 @@ func (g *x64Gen) emitFunction(fn *core.Function) error {
 	} else {
 		for i, p := range fn.Params {
 			c := g.regAlloc.colorOf(p)
+			isFloat := p.Type != nil && p.Type.IsFloat()
 			if i < len(argRegs) {
-				if p.Type != nil && p.Type.IsFloat() {
+				if isFloat {
 					if c != "" {
 						if p.Type.Bits == 32 {
 							fmt.Fprintf(&g.out, "\tmovss %s, %s\n", c, xmmArgRegs[i])
@@ -776,35 +800,26 @@ func (g *x64Gen) emitFunction(fn *core.Function) error {
 							fmt.Fprintf(&g.out, "\tmovsd [rbp%d], %s\n", off, xmmArgRegs[i])
 						}
 					}
-				} else {
-					if c != "" {
-						fmt.Fprintf(&g.out, "\tmov %s, %s\n", c, argRegs[i])
-					} else {
-						off := g.slots[p]
-						fmt.Fprintf(&g.out, "\tmov [rbp%d], %s\n", off, argRegs[i])
-					}
-				}
-			} else {
-				// Win64 home space occupies [rbp+16..+47]; stack arguments start
-				// at [rbp+48] (5th parameter) and continue upward.
-				src := 48 + 8*(i-4)
-				if p.Type != nil && p.Type.IsFloat() {
-					if c != "" {
-						if p.Type.Bits == 32 {
-							fmt.Fprintf(&g.out, "\tmovss %s, [rbp+%d]\n", c, src)
-						} else {
-							fmt.Fprintf(&g.out, "\tmovsd %s, [rbp+%d]\n", c, src)
-						}
-					} else {
-						off := g.slots[p]
-						fmt.Fprintf(&g.out, "\tmov rax, [rbp+%d]\n\tmov [rbp%d], rax\n", src, off)
-					}
 				} else if c != "" {
-					fmt.Fprintf(&g.out, "\tmov %s, [rbp+%d]\n", c, src)
+					fmt.Fprintf(&g.out, "\tmov %s, %s\n", c, argRegs[i])
 				} else {
 					off := g.slots[p]
-					fmt.Fprintf(&g.out, "\tmov rax, [rbp+%d]\n\tmov [rbp%d], rax\n", src, off)
+					fmt.Fprintf(&g.out, "\tmov [rbp%d], %s\n", off, argRegs[i])
 				}
+				continue
+			}
+			src := 48 + 8*(i-4)
+			if isFloat && c != "" {
+				if p.Type.Bits == 32 {
+					fmt.Fprintf(&g.out, "\tmovss %s, [rbp+%d]\n", c, src)
+				} else {
+					fmt.Fprintf(&g.out, "\tmovsd %s, [rbp+%d]\n", c, src)
+				}
+			} else if c != "" {
+				fmt.Fprintf(&g.out, "\tmov %s, [rbp+%d]\n", c, src)
+			} else {
+				off := g.slots[p]
+				fmt.Fprintf(&g.out, "\tmov rax, [rbp+%d]\n\tmov [rbp%d], rax\n", src, off)
 			}
 		}
 	}
@@ -1961,6 +1976,9 @@ func (g *x64Gen) emitRet(fn *core.Function, in *core.Instr) error {
 	// Restore the nonvolatile registers this function used. Return values are
 	// already in rax/xmm0, which are not part of the allocated palette.
 	for _, r := range g.regAlloc.usedGPR {
+		if !isCalleeSavedGPR(r) {
+			continue
+		}
 		fmt.Fprintf(&g.out, "\tmov %s, [rbp%d]\n", r, g.saveSlots[r])
 	}
 	for _, x := range g.regAlloc.usedXMM {
