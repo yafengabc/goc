@@ -783,6 +783,15 @@ __goc_iat_thunk_GetCurrentProcessId:
     edge 块入边。短路的 `&&`/`||` 不再物化 i1 phi 再测一次，后端可直接融合比较
     与分支。`sort` 的 `j >= 0 && a[j] > key` 热循环 `.text` 437→404 B、
     314→264 ms；总 `.text` 2673→2640 B（比 clang `-Os` 2720 B 小约 3%）
+  - 嵌套比较分支推导（`src/core/cmpthread.go`）：`runThreadImpliedCompareBranches`
+    在一条分支边进入仅含 `icmp + condbr` 的块时，利用源边已证明的 x 取值集合
+    直接推断第二个比较结果并重定向，更新目标块 phi 入边。取值集合用按
+    `Value.Type.Bits` 映射的有符号/无符号有序 key 表示区间/排除单值，支持
+    Eq/Ne 与有序比较，严格检查同一操作数、同宽度、第二比较结果仅用于该分支；
+    混合有符号/无符号或无法证明时保守放弃。新增
+    `TestThreadImpliedCompareBranch`、`TestThreadImpliedCompareNoImplication`、
+    `TestThreadImpliedCompareWideUnsigned`。toscc 12 例无新增可证明模式，
+    `.text` 不变
   - x64 直接目的 ALU 复用与 32 位操作：直接目的 ALU 在结果寄存器已经持有
     第二操作数时不再经 `rax` 捕获，交换律运算（add/imul/and/or/xor）直接
     `op dst, src`，subtraction 用 `neg dst; add dst, x`（同一值则直接清零）；
@@ -800,6 +809,9 @@ __goc_iat_thunk_GetCurrentProcessId:
     `fib` 201→158 B 且速度 341→218 ms（相对 clang 从 2.42x 降到 1.55x），
     `crc32` 292→262 B、`matmul` 512→482 B、`sort` 398→380 B；总 `.text`
     2595→2474 B（比 clang `-Os` 2720 B 小约 9%）
+  - 指令级 mild coalescing：寄存器分配的 hints 从 phi 扩展到普通指令，结果
+    优先复用可共享颜色的操作数寄存器（call/inline asm 除外，干涉图保证仅在
+    操作数死亡后共享）；`calls` 178→172 B，总 `.text` 2474→2468 B
 - 测试：`TestCoreX64RegisterAllocationPressure` 在 PE 与 COFF 对象路径运行
   12 个整数和 12 个 double 的循环轮换 phi（强制 GPR/XMM 压力与 spill）、
   跨调用浮点值保活及 helper 调用，结果 42；`TestSimplifyConditionsGVNAndDCE`、
@@ -822,13 +834,16 @@ __goc_iat_thunk_GetCurrentProcessId:
   `TestKnownBitsSignedUnknownSignRange`、`TestKnownBitsEqualityConflict`、
   `TestKnownBitsAShrToLShr`、`TestKnownBitsOptimisticLoopPhi`、
   `TestKnownBitsWide64AndNarrow`、`TestSimplifyDiamondBothArmsIfConvert`、
-  `TestThreadBoolPhiDirectSwitch`、`TestThreadBoolPhiSplitsCondEdge`
+  `TestThreadBoolPhiDirectSwitch`、`TestThreadBoolPhiSplitsCondEdge`、
+  `TestThreadImpliedCompareBranch`、`TestThreadImpliedCompareNoImplication`、
+  `TestThreadImpliedCompareWideUnsigned`
   校验条件折叠、常量代数化简、常量 cast 折叠、有符号 2 次幂 div/rem、窄扩展
   折叠、trunc 前冗余 mask、平凡 phi 折叠、仿射线性式规范化、菱形选择
   if-conversion（含双非空纯臂投机+select）、不可达函数裁剪（含全局函数指针
   保活）、线性块合并、跨块存储值转发与调用屏障、SROA 字段拆分/目标布局/保守
   拒绝、KnownBits 掩码/有符号无符号比较/乐观循环 phi/32 与 64 位泛化、
-  布尔 phi 分支穿透（直接改边与拆分已有条件边）、GEP 索引扩展折叠、
+  布尔 phi 分支穿透（直接改边与拆分已有条件边）、嵌套比较分支推导
+  （有符号/无符号/宽整数及不可证明保留）、GEP 索引扩展折叠、
   CFG 常分支/phi 修剪、简单函数内联、LSR（含窄无符号回绕跳过）、存储转发/DSE
   （含别名与调用屏障）、GVN、DCE 与循环不变量外提；x64 端到端
   `TestCoreX64LoopStrengthReductionUnsignedWrap` 验证无符号 32 位回绕循环
@@ -862,11 +877,11 @@ __goc_iat_thunk_GetCurrentProcessId:
   -Wl,-e,_start` 和最小 freestanding `_start`；core 使用 `goc.exe -core-x64`。
 - **代码大小**按原始未缩放 `.c` 的 PE `.text` 节 `VirtualSize` 比较（不用被
   512B 对齐量化的总文件大小），单位字节：
-  - 逐例 clang/core：arith 64/39、calls 160/178、crc32 240/262、
+  - 逐例 clang/core：arith 64/39、calls 160/172、crc32 240/262、
     fib 128/158、globals 192/228、ifexpr 80/55、loops 96/220、
     matmul 752/482、sieve 432/323、sort 400/380、spill 80/110、
     unsigned 96/39。
-  - 总计：clang **2720 B**、core **2474 B**；core 总大小比 clang 小约 9%，
+  - 总计：clang **2720 B**、core **2468 B**；core 总大小比 clang 小约 9%，
     clang 在 6 例更小（calls/crc32/fib/globals/loops/spill），
     core 在 arith/ifexpr/matmul/sieve/sort/unsigned 更小（unsigned 由
     if-conversion 暴露内联+常量折叠，212→39 B；sort 由布尔 phi 穿透
@@ -876,12 +891,12 @@ __goc_iat_thunk_GetCurrentProcessId:
   整个基准循环消除或外提；clang/core 使用同一份缩放源码。预热后 3 次中位数，
   单位 ms，越短越快；重复次数分别为
   48M/40M/600k/1300/10M/60M/14M/300k/660k/550k/2.5M/72M：
-  - 逐例 clang/core：arith 56/56、calls 155/183、crc32 209/242、
-    fib 141/218、globals 47/187、ifexpr 68/70、loops 118/370、
-    matmul 48/237、sieve 191/363、sort 123/268、spill 7/26、
+  - 逐例 clang/core：arith 56/56、calls 155/183、crc32 209/243、
+    fib 141/218、globals 47/187、ifexpr 68/69、loops 118/372、
+    matmul 48/237、sieve 191/369、sort 123/268、spill 7/26、
     unsigned 80/82。
   - core/clang 比值：arith 1.00x、calls 1.18x、crc32 1.16x、fib 1.55x、
-    globals 3.98x、ifexpr 1.03x、loops 3.14x、matmul 4.94x、sieve 1.90x、
+    globals 3.98x、ifexpr 1.01x、loops 3.15x、matmul 4.94x、sieve 1.93x、
     sort 2.18x、spill 3.71x、unsigned 1.03x；两者 scaled 退出码逐例一致。
     volatile 调用阻止整循环消除，但 clang 仍会优化/常量折叠 `bench_main` 函数体
     （如 `fib(24)`、`spill`），这是真实优化差距的一部分。

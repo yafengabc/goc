@@ -384,18 +384,33 @@ func allocateCoreRegisters(fn *core.Function) *coreRegAllocResult {
 	}
 	for _, b := range fn.Blocks {
 		for _, in := range b.Instrs {
-			if in == nil || in.Op != core.OpPhi || in.Result == nil {
+			if in == nil || in.Result == nil {
 				continue
 			}
 			r, ok := idx[in.Result]
 			if !ok {
 				continue
 			}
-			for _, inc := range in.Incoming {
-				if inc.Value == nil {
-					continue
+			if in.Op == core.OpPhi {
+				for _, inc := range in.Incoming {
+					if inc.Value == nil {
+						continue
+					}
+					if v, ok := idx[inc.Value]; ok && class[v] == class[r] {
+						hints[r][v] = true
+						hints[v][r] = true
+					}
 				}
-				if v, ok := idx[inc.Value]; ok && class[v] == class[r] {
+				continue
+			}
+			// Mild instruction-level coalescing: prefer the result to reuse
+			// an operand's register when the interference graph allows it, so
+			// direct-destination ALU and result stores avoid extra moves.
+			if in.Op == core.OpCall || in.Op == core.OpInlineAsm {
+				continue
+			}
+			for _, v := range operandIDs(in) {
+				if v != r && class[v] == class[r] {
 					hints[r][v] = true
 					hints[v][r] = true
 				}
