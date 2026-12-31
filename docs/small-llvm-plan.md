@@ -99,10 +99,10 @@ C AST (goc/frontend)
   当前支持：
   - 整数（KInt/KBool）与指针、局部/全局变量、局部数组、alloca/load/store/GEP
   - 算术/位运算/比较/逻辑短路/三目/复合赋值/自增自减/显式 cast
-  - if/while/for/do-while、break/continue、return、直接函数调用（含递归）
+  - if/switch/while/for/do-while、break/continue、return、直接函数调用（含递归）
   - 外部函数原型自动转为 core `declare func`
   - `GenCoreModule(prog, linux)` + `goc -emit-core-ir`（/`--emit-core-ir`）文本输出
-  - M1 明确拒绝：浮点、struct/union、字符串字面量、switch/goto/label、内联汇编、
+  - M1 明确拒绝：浮点、struct/union、字符串字面量、goto/label、内联汇编、
     间接调用、varargs、static 局部变量、数组初始化器
   - `src/goc/coregen_test.go` 覆盖简单调用/if、循环/数组/指针、globals/外部声明/
     递归、逻辑短路/三目、零初始化指针，并验证旧 goc 路径仍可工作。
@@ -134,6 +134,18 @@ C AST (goc/frontend)
   该 pass 可重复运行（幂等）。
 - 测试：`src/core/mem2reg_test.go` 覆盖支配边界、菱形分支 PHI、循环双 PHI、逃逸/数组
   保留、纯死存储删除与非法模块拒绝；`corex64_test.go` 校验后端确实消除了标量 alloca。
+
+## M2 语义切片：switch
+
+- `src/goc/coregen_stmt.go`：把 C `switch` 降为 core `OpSwitch` + 每个 case/default 一个
+  源顺序基本块；保留 C 的 fallthrough 语义，`break` 跳到 switch 退出块，`continue`
+  跳到最近的外层循环；无路径到达的 exit 块会被删除，避免不可达块。
+- switch 控制表达式按 C 整数提升（bool/char/short -> `i32`）；case 常量按操作数类型
+  规范化（有符号符号扩展、无符号零扩展），避免 32/8/16 位负数/无符号 case 比较错位。
+- `src/goc/corex64.go`：`OpSwitch` 比较前把操作数和 case 常量规范化到 64 位寄存器
+  表示，继续在 case 边拷贝 PHI。
+- 测试：`coregen_test.go` / `corex64_test.go` 覆盖 case/default、负 case、fallthrough、
+  default 在 case 前、switch 内 continue 外层循环、无 default 退出，并与旧 goc 差分。
 
 ## 9. 风险与控制
 

@@ -735,9 +735,14 @@ func (g *x64Gen) emitSwitch(fn *core.Function, b *core.Block, in *core.Instr) er
 	if err := g.loadVal(in.Args[0], "rax"); err != nil {
 		return err
 	}
+	swType := in.Args[0].Type
+	g.canon(swType)
 	// Stable case order for deterministic assembly; each case branches to a
 	// small edge-copy stub so phi moves run before entering the destination.
 	cases := append([]core.SwitchCase(nil), in.Cases...)
+	for i := range cases {
+		cases[i].Value = normalizeCaseConst(cases[i].Value, swType)
+	}
 	sort.SliceStable(cases, func(i, j int) bool { return cases[i].Value < cases[j].Value })
 	edgeLabels := make([]string, len(cases))
 	for i := range cases {
@@ -761,6 +766,21 @@ func (g *x64Gen) emitSwitch(fn *core.Function, b *core.Block, in *core.Instr) er
 	}
 	fmt.Fprintf(&g.out, "\tjmp %s\n", g.blockLabel(fn, in.Default))
 	return nil
+}
+
+// normalizeCaseConst maps a switch case constant to the canonical 64-bit
+// register representation for the switch operand type (sign-extended for
+// signed types, zero-extended for unsigned types).
+func normalizeCaseConst(v int64, t *core.Type) int64 {
+	if t == nil || !t.IsInt() || t.Bits <= 0 || t.Bits >= 64 {
+		return v
+	}
+	mask := uint64(1)<<uint(t.Bits) - 1
+	u := uint64(v) & mask
+	if t.Signed && u&(uint64(1)<<uint(t.Bits-1)) != 0 {
+		u |= ^mask
+	}
+	return int64(u)
 }
 
 func (g *x64Gen) emitRet(fn *core.Function, in *core.Instr) error {

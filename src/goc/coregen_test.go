@@ -177,6 +177,71 @@ int main(void) {
 	}
 }
 
+func TestCoreGenSwitch(t *testing.T) {
+	src := `
+int classify(int x) {
+    switch (x) {
+    case 0: return 10;
+    case 1:
+    case 2: return 20;
+    case -1: return 30;
+    default: return 40;
+    }
+}
+int main(void) {
+    return classify(0) + classify(2) + classify(-1) + classify(9);
+}`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`switch %`,
+		`case 0: switch_case`,
+		`switch_default:`,
+		`switch_case2:`,
+		`br switch_case3`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+	// classify has no default fallthrough and no break-to-exit, so the
+	// unreachable exit block must have been dropped.
+	if strings.Contains(ir, "switch_exit:") {
+		t.Errorf("unexpected unreachable switch_exit block:\n%s", ir)
+	}
+	if asm := genAsm(t, src); !strings.Contains(asm, "classify") {
+		t.Errorf("old goc codegen unexpectedly produced no classify symbol")
+	}
+}
+
+func TestCoreGenSwitchLoopContinueAndBreak(t *testing.T) {
+	src := `
+int calc(void) {
+    int s = 0;
+    int i;
+    for (i = 0; i < 5; i++) {
+        switch (i) {
+        case 1: s += 100; break;
+        case 2: continue;
+        default: s += i; break;
+        }
+        s += 10;
+    }
+    return s;
+}
+int main(void) { return calc(); }`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`switch %`,
+		`for_cond:`,
+		`switch_exit:`,
+		`br for_cond`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+}
+
 func TestCoreGenRejectsUnsupportedFloat(t *testing.T) {
 	prog, err := parseCoreModule(t, `double f(double x) { return x + 1.0; }`)
 	if err != nil {

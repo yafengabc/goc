@@ -62,18 +62,21 @@ func (fg *funcGen) emitStmt(st frontend.Stmt) error {
 		return fg.emitDoWhile(x)
 	case *frontend.BreakStmt:
 		if len(fg.loops) == 0 {
-			return fmt.Errorf("break outside loop")
+			return fmt.Errorf("break outside loop or switch")
 		}
 		fg.b.Br(fg.loops[len(fg.loops)-1].breakBlk)
 		return nil
 	case *frontend.ContinueStmt:
-		if len(fg.loops) == 0 {
+		target := fg.continueTarget()
+		if target == nil {
 			return fmt.Errorf("continue outside loop")
 		}
-		fg.b.Br(fg.loops[len(fg.loops)-1].contBlk)
+		fg.b.Br(target)
 		return nil
-	case *frontend.SwitchStmt, *frontend.CaseStmt, *frontend.DefaultStmt:
-		return fmt.Errorf("switch lowering is not implemented in M1")
+	case *frontend.SwitchStmt:
+		return fg.emitSwitch(x)
+	case *frontend.CaseStmt, *frontend.DefaultStmt:
+		return fmt.Errorf("case/default label outside switch")
 	case *frontend.GotoStmt, *frontend.LabelStmt:
 		return fmt.Errorf("goto/label lowering is not implemented in M1")
 	case *frontend.AsmStmt:
@@ -293,6 +296,173 @@ func (fg *funcGen) emitFor(x *frontend.ForStmt) error {
 	fg.b.Br(condBlk)
 	fg.useBlock(exitBlk)
 	return nil
+}
+
+func (fg *funcGen) continueTarget() *core.Block {
+	for i := len(fg.loops) - 1; i >= 0; i-- {
+		if fg.loops[i].contBlk != nil {
+			return fg.loops[i].contBlk
+		}
+	}
+	return nil
+}
+
+// switchCaseConst truncates/sign-extends a C case constant to the core switch
+// operand type, matching the canonical integer representation used by the IR
+// and x64 backend.
+func switchCaseConst(val int, t *core.Type) int64 {
+	v := int64(val)
+	if t == nil || !t.IsInt() || t.Bits <= 0 || t.Bits >= 64 {
+		return v
+	}
+	mask := uint64(1)<<uint(t.Bits) - 1
+	u := uint64(v) & mask
+	if t.Signed && u&(uint64(1)<<uint(t.Bits-1)) != 0 {
+		u |= ^mask
+	}
+	return int64(u)
+}
+
+// emitSwitch lowers a C switch to a core OpSwitch dispatch plus one block per
+// case/default label in source order. Blocks fall through to the next label
+// block (preserving C semantics), `break` targets the exit block, and
+// `continue` still targets the nearest enclosing loop.
+func (fg *funcGen) emitSwitch(x *frontend.SwitchStmt) error {
+	if x == nil || x.Body == nil {
+		return nil
+	}
+	swVal, _, err := fg.evalExpr(x.Src)
+	if err != nil {
+		return err
+	}
+	if swVal == nil || swVal.Type == nil || !swVal.Type.IsInt() {
+		if swVal != nil && swVal.Type != nil && swVal.Type.IsPtr() {
+			return fmt.Errorf("pointer switch quantity is not implemented in core IR M1")
+		}
+		return fmt.Errorf("switch quantity has unsupported type")
+	}
+	// C integer promotions: bool/char/short become int (i32).
+	if swVal.Type.Bits < 32 {
+		if swVal.Type.Signed {
+			swVal = fg.b.SExt(swVal, core.I32)
+		} else {
+			swVal = fg.b.ZExt(swVal, core.I32)
+		}
+	}
+	swType := swVal.Type
+
+	type switchGroup struct {
+		block     *core.Block
+		val       int64
+		isDefault bool
+		stmts     []frontend.Stmt
+	}
+	var groups []switchGroup
+	for _, st := range x.Body.Stmts {
+		switch cs := st.(type) {
+		case *frontend.CaseStmt:
+			groups = append(groups, switchGroup{val: switchCaseConst(cs.Val, swType)})
+		case *frontend.DefaultStmt:
+			groups = append(groups, switchGroup{isDefault: true})
+		default:
+			// Statements before the first label are unreachable in C.
+			if len(groups) == 0 {
+				continue
+			}
+			groups[len(groups)-1].stmts = append(groups[len(groups)-1].stmts, st)
+		}
+	}
+	defaultIdx := -1
+	seenVals := map[int64]bool{}
+	for i := range groups {
+		if groups[i].isDefault {
+			if defaultIdx >= 0 {
+				return fmt.Errorf("multiple default labels in switch")
+			}
+			defaultIdx = i
+			groups[i].block = fg.newBlock("switch_default")
+			continue
+		}
+		if seenVals[groups[i].val] {
+			return fmt.Errorf("duplicate case value %d after conversion to %s", groups[i].val, swType)
+		}
+		seenVals[groups[i].val] = true
+		groups[i].block = fg.newBlock("switch_case")
+	}
+	exitBlk := fg.newBlock("switch_exit")
+
+	defaultBlk := exitBlk
+	if defaultIdx >= 0 {
+		defaultBlk = groups[defaultIdx].block
+	}
+	var cases []core.SwitchCase
+	for i := range groups {
+		if groups[i].isDefault {
+			continue
+		}
+		cases = append(cases, core.SwitchCase{Value: groups[i].val, Dest: groups[i].block})
+	}
+	fg.b.SetBlock(fg.cur)
+	fg.b.Switch(swVal, defaultBlk, cases...)
+
+	// The switch body is its own block scope. `break` targets the switch
+	// exit; `continue` skips the switch frame and finds the enclosing loop.
+	fg.pushScope()
+	defer fg.popScope()
+	fg.loops = append(fg.loops, coreLoop{breakBlk: exitBlk, contBlk: fg.continueTarget()})
+	for i := range groups {
+		fg.useBlock(groups[i].block)
+		if err := fg.emitBlockStmts(groups[i].stmts, false); err != nil {
+			fg.loops = fg.loops[:len(fg.loops)-1]
+			return err
+		}
+		if !fg.terminated() {
+			next := exitBlk
+			if i+1 < len(groups) {
+				next = groups[i+1].block
+			}
+			fg.b.SetBlock(fg.cur)
+			fg.b.Br(next)
+		}
+	}
+	fg.loops = fg.loops[:len(fg.loops)-1]
+
+	// Drop the exit block when every case/default path terminates and nothing
+	// breaks to it; the verifier rejects unreachable blocks.
+	exitReachable := false
+	for _, b := range fg.fn.Blocks {
+		if len(b.Instrs) == 0 {
+			continue
+		}
+		for _, s := range b.Instrs[len(b.Instrs)-1].Successors() {
+			if s == exitBlk {
+				exitReachable = true
+				break
+			}
+		}
+		if exitReachable {
+			break
+		}
+	}
+	if exitReachable {
+		fg.useBlock(exitBlk)
+	} else {
+		fg.dropBlock(exitBlk)
+		fg.cur = nil
+	}
+	return nil
+}
+
+func (fg *funcGen) dropBlock(blk *core.Block) {
+	for i, b := range fg.fn.Blocks {
+		if b == blk {
+			fg.fn.Blocks = append(fg.fn.Blocks[:i], fg.fn.Blocks[i+1:]...)
+			break
+		}
+	}
+	for i, b := range fg.fn.Blocks {
+		b.Index = i
+	}
 }
 
 func (fg *funcGen) emitDoWhile(x *frontend.DoWhileStmt) error {

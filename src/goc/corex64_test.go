@@ -147,6 +147,86 @@ int calc(void) {
 int main(void) { return calc(); }`, 24)
 }
 
+func TestCoreX64Switch(t *testing.T) {
+	coreRunExit(t, `
+int classify(int x) {
+    switch (x) {
+    case 0: return 10;
+    case 1:
+    case 2: return 20;
+    case -1: return 30;
+    default: return 40;
+    }
+}
+int main(void) {
+    return classify(0) + classify(2) + classify(-1) + classify(9);
+}`, 100)
+}
+
+func TestCoreX64SwitchFallthroughAndBreak(t *testing.T) {
+	coreRunExit(t, `
+int f(int x) {
+    int s = 0;
+    switch (x) {
+    case 1: s += 1;
+    case 2: s += 2; break;
+    case 3: s = 10;
+    default: s += 5;
+    }
+    return s;
+}
+int main(void) {
+    return f(1) + f(2) + f(3) + f(9) + f(0);
+}`, 30)
+}
+
+func TestCoreX64SwitchDefaultBeforeCase(t *testing.T) {
+	coreRunExit(t, `
+int f(int x) {
+    int s = 0;
+    switch (x) {
+    default: s += 7;
+    case 1: s += 1; break;
+    case 2: s = 20;
+    }
+    return s;
+}
+int main(void) {
+    return f(9) + f(1) + f(2) + f(4);
+}`, 37)
+}
+
+func TestCoreX64SwitchInLoopContinue(t *testing.T) {
+	coreRunExit(t, `
+int calc(void) {
+    int s = 0;
+    int i;
+    for (i = 0; i < 5; i++) {
+        switch (i) {
+        case 1: s += 100; break;
+        case 2: continue;
+        default: s += i; break;
+        }
+        s += 10;
+    }
+    return s;
+}
+int main(void) { return calc(); }`, 147)
+}
+
+func TestCoreX64SwitchNoDefaultExit(t *testing.T) {
+	coreRunExit(t, `
+int f(int x) {
+    int s = 3;
+    switch (x) {
+    case 1: s = 5; break;
+    case 2: s = 7;
+    }
+    return s;
+}
+int main(void) { return f(1) + f(2) + f(9); }`, 15)
+}
+
 func TestCoreX64MatchesOldGoc(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Win64 PE execution is Windows-only in this slice")
@@ -156,6 +236,7 @@ func TestCoreX64MatchesOldGoc(t *testing.T) {
 		`int main(void) { int s = 0; int i; for (i = 1; i <= 6; i = i + 1) s = s + i * i; return s; }`,
 		`int g; int main(void) { int i = 0; while (i < 7) { g = g + i; i++; } return g; }`,
 		`int sub(int a, int b) { return a - b; } int main(void) { int x = sub(50, 8); return x + (x > 40) * 2; }`,
+		`int sw(int x) { int s = 0; switch (x) { case 1: s += 1; case 2: s += 2; break; case 3: s = 10; default: s += 5; } return s; } int main(void) { return sw(1) + sw(2) + sw(3) + sw(9); }`,
 	}
 	for i, src := range srcs {
 		oldAsm := genAsm(t, src)
