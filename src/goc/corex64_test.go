@@ -538,6 +538,24 @@ int main(void) {
 	}
 }
 
+func TestCoreX64LargeFrameStackProbe(t *testing.T) {
+	src := `
+int big(int x) {
+    int a[3000];
+    a[0] = x;
+    a[2999] = x + 1;
+    a[1500] = a[0] + a[2999];
+    return a[0] + a[2999] + a[1500];
+}
+int main(void) { return big(20); }`
+	coreRunExit(t, src, 82)
+	if runtime.GOOS == "windows" {
+		if got := linkCoreObjectsAndExit(t, src); got != 82 {
+			t.Fatalf("large-frame object exit = %d, want 82", got)
+		}
+	}
+}
+
 func TestCoreX64GlobalWin32FuncPtrInit(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Win32 import execution is Windows-only")

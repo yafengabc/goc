@@ -443,9 +443,7 @@ func (g *x64Gen) emitFunction(fn *core.Function) error {
 	g.fnPrefix = asmIdent(fn.Name)
 	fmt.Fprintf(&g.out, "%s:\n", g.fnLabel(fn.Name))
 	g.out.WriteString("\tpush rbp\n\tmov rbp, rsp\n")
-	if g.frame > 0 {
-		fmt.Fprintf(&g.out, "\tsub rsp, %d\n", g.frame)
-	}
+	g.emitStackAlloc(g.frame)
 	argRegs := []string{"rcx", "rdx", "r8", "r9"}
 	for i, p := range fn.Params {
 		off := g.slots[p]
@@ -464,6 +462,34 @@ func (g *x64Gen) emitFunction(fn *core.Function) error {
 	}
 	g.out.WriteString("\n")
 	return nil
+}
+
+// emitStackAlloc reserves frame bytes below rsp. Frames of at least one page
+// are probed one page at a time (reading each new page without modifying it)
+// so Windows moves the stack guard page instead of the first slot write
+// faulting past an uncommitted page.
+func (g *x64Gen) emitStackAlloc(frame int) {
+	if frame <= 0 {
+		return
+	}
+	if frame < 4096 {
+		fmt.Fprintf(&g.out, "\tsub rsp, %d\n", frame)
+		return
+	}
+	loop := g.nextLabel("probe")
+	done := g.nextLabel("probed")
+	fmt.Fprintf(&g.out, "\tmov rax, %d\n", frame)
+	fmt.Fprintf(&g.out, "%s:\n", loop)
+	g.out.WriteString("\tsub rsp, 4096\n")
+	g.out.WriteString("\tmov r11, [rsp]\n")
+	g.out.WriteString("\tsub rax, 4096\n")
+	g.out.WriteString("\tcmp rax, 4096\n")
+	fmt.Fprintf(&g.out, "\tja %s\n", loop)
+	g.out.WriteString("\ttest rax, rax\n")
+	fmt.Fprintf(&g.out, "\tjz %s\n", done)
+	g.out.WriteString("\tsub rsp, rax\n")
+	g.out.WriteString("\tmov r11, [rsp]\n")
+	fmt.Fprintf(&g.out, "%s:\n", done)
 }
 
 func (g *x64Gen) blockLabel(fn *core.Function, b *core.Block) string {
