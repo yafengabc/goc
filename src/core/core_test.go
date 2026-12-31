@@ -1148,6 +1148,47 @@ func TestSimplifyLinearize(t *testing.T) {
 	}
 }
 
+func TestPruneUnreachableFunctions(t *testing.T) {
+	m := NewModule("prune", X86_64Windows())
+	used, _ := m.NewFunction("used", FuncOf(I32, nil, false), nil)
+	bu := NewBuilder(used)
+	bu.Ret(bu.ConstInt(7, I32))
+	addrFn, _ := m.NewFunction("addr_taken", FuncOf(I32, nil, false), nil)
+	ba := NewBuilder(addrFn)
+	ba.Ret(ba.ConstInt(8, I32))
+	gp := m.NewGlobal("fp", PtrTo(addrFn.Type), 8)
+	gp.Init = &Value{Kind: VFunc, Type: PtrTo(addrFn.Type), Func: addrFn}
+	dead, _ := m.NewFunction("dead", FuncOf(I32, nil, false), nil)
+	bd := NewBuilder(dead)
+	bd.Ret(bd.ConstInt(9, I32))
+	mainFn, _ := m.NewFunction("main", FuncOf(I32, nil, false), nil)
+	bm := NewBuilder(mainFn)
+	bm.Ret(bm.Call(used))
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if removed := PruneUnreachableFunctions(m); removed != 1 {
+		t.Fatalf("removed = %d, want 1", removed)
+	}
+	for _, fn := range m.Functions {
+		if fn.Name == "dead" {
+			t.Fatalf("unreachable function survived: %s", fn.Name)
+		}
+	}
+	seen := map[string]bool{}
+	for _, fn := range m.Functions {
+		seen[fn.Name] = true
+	}
+	for _, name := range []string{"main", "used", "addr_taken"} {
+		if !seen[name] {
+			t.Fatalf("reachable function %s was removed", name)
+		}
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
 func TestSimplifyDiamondSelect(t *testing.T) {
 	m := NewModule("diamond", X86_64Windows())
 	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{I1}, false), []string{"c"})

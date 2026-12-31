@@ -38,23 +38,23 @@ because clang expands zeroing loops to `memset` calls at `-Os`.
 | case | clang `-Os` | core |
 |---|---:|---:|
 | arith | 64 | **51** |
-| calls | **160** | 407 |
+| calls | **160** | 227 |
 | crc32 | **240** | 294 |
 | fib | **128** | 219 |
-| globals | **192** | 389 |
-| ifexpr | **80** | 269 |
+| globals | **192** | 347 |
+| ifexpr | **80** | 224 |
 | loops | **96** | 232 |
 | matmul | 752 | **540** |
 | sieve | 432 | **335** |
 | sort | **400** | 437 |
-| spill | **80** | 164 |
+| spill | **80** | 122 |
 | unsigned | **96** | 234 |
-| **total** | **2720** | **3571** |
+| **total** | **2720** | **3262** |
 
-Core's total `.text` is 3571 B vs clang `-Os` 2720 B (core 31% larger), and
+Core's total `.text` is 3262 B vs clang `-Os` 2720 B (core 20% larger), and
 clang `-Os` is smaller on 9 of 12 cases. Core is smaller on arith (51 vs 64 B),
 matmul (540 vs 752 B), and sieve (335 vs 432 B); the gap is largest on
-globals, calls, and ifexpr.
+globals, ifexpr, loops, and unsigned.
 
 ## Speed
 

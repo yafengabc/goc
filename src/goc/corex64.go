@@ -105,6 +105,12 @@ func EmitCoreX64WithOptions(m *core.Module, opts CoreX64Options) (string, error)
 			return "", fmt.Errorf("core simplify after inline: %w", err)
 		}
 	}
+	if !opts.Relocatable {
+		core.PruneUnreachableFunctions(m)
+		if err := m.Verify(); err != nil {
+			return "", fmt.Errorf("core prune unreachable: %w", err)
+		}
+	}
 	g := &x64Gen{mod: m, ti: m.Target, relocatable: opts.Relocatable}
 	for _, fn := range m.Functions {
 		if fn != nil && !fn.External && fn.Name == "main" {
