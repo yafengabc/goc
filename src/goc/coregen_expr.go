@@ -82,6 +82,9 @@ func (fg *funcGen) typeOf(e frontend.Expr) (*frontend.Type, error) {
 	case *frontend.NumLit:
 		return numLitType(x), nil
 	case *frontend.StrLit:
+		if x.Wide {
+			return frontend.PtrType(frontend.WCharType()), nil
+		}
 		return frontend.PtrType(frontend.CharType()), nil
 	case *frontend.Ident:
 		if v := fg.lookupVar(x.Name); v != nil {
@@ -663,6 +666,9 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 		p := fg.b.GEP(addr, zero, zero)
 		if p == nil {
 			return nil, nil, fg.b.Err()
+		}
+		if x.Wide {
+			return p, frontend.PtrType(frontend.WCharType()), nil
 		}
 		return p, frontend.PtrType(frontend.CharType()), nil
 	case *frontend.Ident:

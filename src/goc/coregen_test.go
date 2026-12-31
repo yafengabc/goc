@@ -723,6 +723,34 @@ int main(void) {
 	}
 }
 
+func TestCoreGenWideStrings(t *testing.T) {
+	src := `
+unsigned short *wp = L"hi";
+unsigned short wa[] = L"AB";
+static unsigned short wsa[4] = L"xy";
+struct W { unsigned short s[3]; };
+struct W gw = {.s = L"Q"};
+int main(void) {
+    unsigned short a[] = L"hello";
+    static unsigned short *sp = L"z";
+    struct W w = {.s = L"R"};
+    if (wp[2] != 0 || wa[2] != 0 || a[5] != 0 || w.s[1] != 0) return 1;
+    return wp[0] + wp[1] + wa[0] + wa[1] + a[0] + sp[0] + w.s[0] + gw.s[0] + wsa[1];
+}`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`global @wp : *u16 = @__goc_str_0`,
+		`global @__goc_str_0 : [3 x u16] = bytes [104, 0, 105, 0, 0, 0]`,
+		`global @wa : [3 x u16] = bytes [65, 0, 66, 0, 0, 0]`,
+		`global @wsa : [4 x u16] = bytes [120, 0, 121, 0, 0, 0, 0, 0]`,
+		`global @gw : @W {s: [3 x u16]} = bytes [81, 0, 0, 0, 0, 0]`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+}
+
 func TestCoreGenExternalImportLibrary(t *testing.T) {
 	src := `
 extern int GetCurrentProcessId(void), kernel32;

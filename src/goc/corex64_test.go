@@ -859,6 +859,28 @@ int main(void) {
 	}
 }
 
+func TestCoreX64WideStrings(t *testing.T) {
+	src := `
+unsigned short *wp = L"hi";
+unsigned short wa[] = L"AB";
+static unsigned short wsa[4] = L"xy";
+struct W { unsigned short s[3]; };
+struct W gw = {.s = L"Q"};
+int main(void) {
+    unsigned short a[] = L"hello";
+    static unsigned short *sp = L"z";
+    struct W w = {.s = L"R"};
+    if (wp[2] != 0 || wa[2] != 0 || a[5] != 0 || w.s[1] != 0) return 1;
+    return wp[0] + wp[1] + wa[0] + wa[1] + a[0] + sp[0] + w.s[0] + gw.s[0] + wsa[1];
+}`
+	coreRunExit(t, src, 850)
+	if runtime.GOOS == "windows" {
+		if got := linkCoreObjectsAndExit(t, src); got != 850 {
+			t.Fatalf("object wide string exit = %d, want 850", got)
+		}
+	}
+}
+
 func TestCoreX64StringLiterals(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Win32 import + string execution is Windows-only")

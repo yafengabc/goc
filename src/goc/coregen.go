@@ -312,16 +312,25 @@ func (cg *coreGen) stringLiteralGlobal(sl *frontend.StrLit) (*core.Global, error
 	if sl == nil {
 		return nil, fmt.Errorf("nil string literal")
 	}
+	key := "n:" + string(sl.Bytes)
+	var raw []byte
+	var typ *core.Type
 	if sl.Wide {
-		return nil, fmt.Errorf("wide string literals are not implemented in M1")
+		if len(sl.Bytes)%2 != 0 {
+			return nil, fmt.Errorf("malformed wide string literal bytes")
+		}
+		key = "w:" + string(sl.Bytes)
+		raw = make([]byte, len(sl.Bytes)+2)
+		copy(raw, sl.Bytes)
+		typ = core.ArrayOf(core.U16, int64(len(raw)/2))
+	} else {
+		raw = make([]byte, len(sl.Bytes)+1)
+		copy(raw, sl.Bytes)
+		typ = core.ArrayOf(core.I8, int64(len(raw)))
 	}
-	key := string(sl.Bytes)
 	if g, ok := cg.stringLits[key]; ok {
 		return g, nil
 	}
-	raw := make([]byte, len(sl.Bytes)+1)
-	copy(raw, sl.Bytes)
-	typ := core.ArrayOf(core.I8, int64(len(raw)))
 	name := fmt.Sprintf("__goc_str_%d", cg.stringSeq)
 	if cg.unitPrefix != "" {
 		name = fmt.Sprintf("__goc_str_%s_%d", cg.unitPrefix, cg.stringSeq)
@@ -652,7 +661,8 @@ func (cg *coreGen) writeConstObjectBytes(ct *core.Type, ft *frontend.Type, e fro
 		}
 	}
 	if ft.Kind == frontend.KArr {
-		if sl, ok := e.(*frontend.StrLit); ok && ft.Elem != nil && ft.Elem.IsChar() {
+		if sl, ok := e.(*frontend.StrLit); ok && ft.Elem != nil &&
+			((sl.Wide && ft.Elem.Kind == frontend.KInt && ft.Elem.Width == 2) || (!sl.Wide && ft.Elem.IsChar())) {
 			return cg.writeConstStringBytes(ct, sl, raw, off)
 		}
 		return fmt.Errorf("array field in a global aggregate initializer needs braces or a string literal")
@@ -668,14 +678,18 @@ func (cg *coreGen) writeConstObjectBytes(ct *core.Type, ft *frontend.Type, e fro
 }
 
 func (cg *coreGen) writeConstStringBytes(ct *core.Type, sl *frontend.StrLit, raw []byte, off int64) error {
-	if sl.Wide {
-		return fmt.Errorf("wide string array initializer is not implemented in M1")
-	}
 	sz, err := cg.ti.SizeOf(ct)
 	if err != nil {
 		return err
 	}
-	if int64(len(sl.Bytes)+1) > sz || off+sz > int64(len(raw)) {
+	need := int64(len(sl.Bytes) + 1)
+	if sl.Wide {
+		if ct.Elem == nil || ct.Elem.Kind != core.IntKind || ct.Elem.Bits != 16 || len(sl.Bytes)%2 != 0 {
+			return fmt.Errorf("wide string literal requires a 2-byte wchar array field")
+		}
+		need = int64(len(sl.Bytes) + 2)
+	}
+	if need > sz || off+sz > int64(len(raw)) {
 		return fmt.Errorf("string literal does not fit in char array field")
 	}
 	copy(raw[off:off+sz], sl.Bytes)
@@ -733,10 +747,22 @@ func (cg *coreGen) stringArrayInitBytes(typ *frontend.Type, sl *frontend.StrLit)
 	if sl == nil {
 		return nil, fmt.Errorf("nil string initializer")
 	}
-	if sl.Wide {
-		return nil, fmt.Errorf("wide string array initializer is not implemented in M1")
+	if typ == nil || typ.Kind != frontend.KArr || typ.Elem == nil {
+		return nil, fmt.Errorf("string literal initializer requires an array")
 	}
-	if typ == nil || typ.Kind != frontend.KArr || typ.Elem == nil || !typ.Elem.IsChar() {
+	if sl.Wide {
+		if typ.Elem.Kind != frontend.KInt || typ.Elem.Width != 2 || len(sl.Bytes)%2 != 0 {
+			return nil, fmt.Errorf("wide string literal initializer requires a 2-byte wchar array")
+		}
+		units := len(sl.Bytes) / 2
+		if units+1 > typ.Len {
+			return nil, fmt.Errorf("wide string literal of %d units does not fit in array of %d elements", units, typ.Len)
+		}
+		raw := make([]byte, typ.Len*2)
+		copy(raw, sl.Bytes)
+		return raw, nil
+	}
+	if !typ.Elem.IsChar() {
 		return nil, fmt.Errorf("string literal initializer requires a char array")
 	}
 	if len(sl.Bytes)+1 > typ.Len {

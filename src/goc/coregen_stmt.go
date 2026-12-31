@@ -413,7 +413,8 @@ func (fg *funcGen) writeAggregateFieldInit(faddr *core.Value, mt *frontend.Type,
 		return fmt.Errorf("aggregate-valued member initializer requires nested braces in M1")
 	}
 	if mt.Kind == frontend.KArr {
-		if sl, ok := e.(*frontend.StrLit); ok && mt.Elem != nil && mt.Elem.IsChar() {
+		if sl, ok := e.(*frontend.StrLit); ok && mt.Elem != nil &&
+			((sl.Wide && mt.Elem.Kind == frontend.KInt && mt.Elem.Width == 2) || (!sl.Wide && mt.Elem.IsChar())) {
 			return fg.writeLocalStringArrayBytes(faddr, mt, sl)
 		}
 		return fmt.Errorf("array aggregate member initializer requires braces or a string literal in M1")
@@ -499,7 +500,8 @@ func (fg *funcGen) writeArrayBraceElems(addr *core.Value, typ *frontend.Type, bi
 			return fmt.Errorf("aggregate array element requires a nested braced initializer in M1")
 		}
 		if typ.Elem.Kind == frontend.KArr {
-			if sl, ok := el.E.(*frontend.StrLit); ok && typ.Elem.Elem != nil && typ.Elem.Elem.IsChar() {
+			if sl, ok := el.E.(*frontend.StrLit); ok && typ.Elem.Elem != nil &&
+				((sl.Wide && typ.Elem.Elem.Kind == frontend.KInt && typ.Elem.Elem.Width == 2) || (!sl.Wide && typ.Elem.Elem.IsChar())) {
 				if err := fg.writeLocalStringArrayBytes(elemAddr, typ.Elem, sl); err != nil {
 					return err
 				}
@@ -531,10 +533,33 @@ func (fg *funcGen) writeLocalStringArrayBytes(addr *core.Value, typ *frontend.Ty
 	if sl == nil {
 		return fmt.Errorf("nil string initializer")
 	}
-	if sl.Wide {
-		return fmt.Errorf("wide string array initializer is not implemented in M1")
+	if typ == nil || typ.Kind != frontend.KArr || typ.Elem == nil {
+		return fmt.Errorf("string literal initializer requires an array")
 	}
-	if typ == nil || typ.Kind != frontend.KArr || typ.Elem == nil || !typ.Elem.IsChar() {
+	if sl.Wide {
+		if typ.Elem.Kind != frontend.KInt || typ.Elem.Width != 2 || len(sl.Bytes)%2 != 0 {
+			return fmt.Errorf("wide string literal initializer requires a 2-byte wchar array")
+		}
+		units := len(sl.Bytes) / 2
+		if units+1 > typ.Len {
+			return fmt.Errorf("wide string literal of %d units does not fit in array of %d elements", units, typ.Len)
+		}
+		ect, err := fg.cg.convertType(typ.Elem)
+		if err != nil {
+			return err
+		}
+		for i := 0; i < units; i++ {
+			u := uint16(sl.Bytes[2*i]) | uint16(sl.Bytes[2*i+1])<<8
+			if u == 0 {
+				continue // already zeroed
+			}
+			elemAddr := fg.arrayElemAddr(addr, i)
+			v := fg.b.ConstInt(int64(u), ect)
+			fg.b.Store(elemAddr, v, 0, false)
+		}
+		return nil
+	}
+	if !typ.Elem.IsChar() {
 		return fmt.Errorf("string literal initializer requires a char array")
 	}
 	if len(sl.Bytes)+1 > typ.Len {

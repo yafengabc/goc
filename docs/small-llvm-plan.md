@@ -102,9 +102,9 @@ C AST (goc/frontend)
   - if/switch/while/for/do-while、break/continue、return、直接函数调用（含递归）
   - 外部函数原型自动转为 core `declare func`
   - `GenCoreModule(prog, linux)` + `goc -emit-core-ir`（/`--emit-core-ir`）文本输出
-  - 明确拒绝：Linux x86-64 的 long double（需 x87 后端）、宽字符串、goto/label、
-    内联汇编、varargs（基础 struct/union（含 bit-field）、float/double 与 Windows MSVC
-    语义的 long double 已支持）
+  - 明确拒绝：Linux x86-64 的 long double（需 x87 后端）、goto/label、内联汇编、
+    varargs、外部 DLL 聚合按值 ABI（基础 struct/union（含 bit-field）、窄/宽字符串、
+    float/double 与 Windows MSVC 语义的 long double 已支持）
   - `src/goc/coregen_test.go` 覆盖简单调用/if、循环/数组/指针、globals/外部声明/
     递归、逻辑短路/三目、零初始化指针，并验证旧 goc 路径仍可工作。
 - **M1 之后的下一步**：把 `coregen` 接入新的 x64 后端（M2），在此之前可先扩展
@@ -169,7 +169,7 @@ C AST (goc/frontend)
   表示零），`core.ArrayLeafTypes` 提供叶子类型；`constArrayBraceInit` 折叠常量
   （支持嵌套/指定初始化），零初始化数组仍进入 `.bss`。
 - x64 后端：带初值数组按目标布局以 `db` 字节序列写入 `.data`；标量全局仍用 `dq`。
-- 前端 `coregen` 明确拒绝非恒定 static/global 初始化器与宽字符串（窄字符串见后续章节）。
+- 前端 `coregen` 明确拒绝非恒定 static/global 初始化器（窄/宽字符串见后续章节）。
 - 测试：`core_test.go` 覆盖 `ArrayLeafTypes`、平坦初值打印/验证/错误；`coregen_test.go`
   覆盖局部/全局/static/嵌套/指定/零初始化与拒绝用例；`corex64_test.go` 运行生成 PE
   验证局部、全局、static 数组初始化，并与旧 goc 差分。
@@ -345,7 +345,7 @@ __goc_iat_thunk_GetCurrentProcessId:
 - 测试：core 验证/打印 InitBytes 与冲突/长度错误；coregen 校验去重字符串全局、
   指针数组与 char 数组字节 IR；x64 实际运行全局/static/局部字符串和本机循环 +
   kernel32 `lstrlenA`，PE 可执行与 COFF 对象链接路径结果一致。
-- 仍明确拒绝宽字符串（`L"..."`）字面量及其数组初始化。
+- 宽字符串字面量支持见后续“宽字符串”章节。
 
 ## M2 C 语言特性：基础 struct 与 float/double
 
@@ -454,6 +454,18 @@ __goc_iat_thunk_GetCurrentProcessId:
   （char + padding + f64）且 sizeof(long double)=8；x64 在 PE 可执行与 COFF 对象
   路径实际运行 long double 字面量、函数参数/返回、全局变量与结构体字段，结果 62；
   Linux coregen 拒绝路径有明确错误测试。
+
+## M2 C 语言特性：宽字符串字面量
+
+- `stringLiteralGlobal` 支持 `L"..."`：UTF-16LE 字节 + 2 字节 NUL，生成内部
+  `[N x u16]` 全局（按 `w:`/`n:` 分别去重），表达式衰变为 `wchar_t*`/`*u16`。
+- 支持全局/static 宽字符指针、`unsigned short a[] = L"..."`、固定长度宽 char 数组
+  （尾部补零）、struct 内宽 char 数组成员以及局部/static 数组初始化：局部初始化先
+  清零再写入每个 16-bit code unit；全局聚合初始化经 `writeConstStringBytes` 展开为
+  `InitBytes`。
+- 测试：coregen 校验 `*u16` 指针、`[N x u16]` 字节序列（如 `L"hi"` ->
+  `[104, 0, 105, 0, 0, 0]`）、struct 内宽字符串；x64 在 PE 可执行与 COFF 对象路径
+  实际运行全局/static/局部宽字符串与 NUL 终止，退出码 850。
 
 ## 9. 风险与控制
 
