@@ -2889,9 +2889,22 @@ func (g *x64Gen) emitPhiCopies(fromBlock, toBlock *core.Block) error {
 			moves = append(moves[:idx], moves[idx+1:]...)
 			continue
 		}
-		// All remaining moves form cycles. Break one with a fixed scratch
-		// register (rax/xmm0 are outside the allocator palette), avoiding a
-		// dedicated stack temp slot in every function.
+		// All remaining moves form cycles. A two-register swap can be done
+		// with a single xchg (3 B) instead of scratch + three movs (9 B).
+		if len(moves) == 2 && moves[0].hasSrc && moves[1].hasSrc &&
+			moves[0].dst.kind == coreLocGPR && moves[1].dst.kind == coreLocGPR &&
+			moves[0].srcLoc.kind == coreLocGPR && moves[1].srcLoc.kind == coreLocGPR &&
+			moves[0].dst.name == moves[1].srcLoc.name &&
+			moves[1].dst.name == moves[0].srcLoc.name &&
+			moves[0].dst.name != moves[1].dst.name &&
+			(moves[0].typ == nil || !moves[0].typ.IsFloat()) &&
+			(moves[1].typ == nil || !moves[1].typ.IsFloat()) {
+			fmt.Fprintf(&g.out, "\txchg %s, %s\n", moves[0].dst.name, moves[1].dst.name)
+			return nil
+		}
+		// Break one with a fixed scratch register (rax/xmm0 are outside the
+		// allocator palette), avoiding a dedicated stack temp slot in every
+		// function.
 		victim := moves[0]
 		// rcx is never a destination or constant-load scratch in phi copies.
 		tempLoc := coreLoc{kind: coreLocGPR, name: "rcx"}
