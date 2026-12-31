@@ -880,19 +880,47 @@ int main(void) {
 	}
 }
 
-func TestCoreGenRejectsImportedAggregateAddress(t *testing.T) {
+func TestCoreGenImportedAggregateWrapper(t *testing.T) {
+	src := `
+struct P { int x; int y; };
+struct Q { int x; int y; int z; };
+extern struct P getp(int a, int b), user32;
+extern int usep(struct Q q, struct P p), user32;
+int main(void) {
+    struct P (*gp)(int, int) = getp;
+    int (*up)(struct Q, struct P) = usep;
+    struct P p = gp(1, 2);
+    struct Q q = {1, 2, 3};
+    return up(q, p) + p.x;
+}`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`func @__goc_dllagg_1_getp(*@P {x: i32, y: i32} %p0, i32 %p1, i32 %p2) -> void {`,
+		`call u64 @getp(%p1, %p2)`,
+		`store u64`,
+		`call i32 @usep(%p0, `,
+		`declare func @getp(i32, i32) -> u64 import "user32"`,
+		`declare func @usep(*@Q {x: i32, y: i32, z: i32}, u64) -> i32 import "user32"`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+}
+
+func TestCoreGenRejectsImportedAggregateVariadicAddress(t *testing.T) {
 	prog, err := parseCoreModule(t, `
 struct P { int x; int y; };
-extern struct P getp(void), user32;
+extern struct P getp(int a, ...), user32;
 int main(void) {
-    struct P (*fp)(void) = getp;
-    return fp().x;
+    struct P (*fp)(int, ...) = getp;
+    return fp(1).x;
 }`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := GenCoreModule(prog, false); err == nil || !strings.Contains(err.Error(), "taking the address") {
-		t.Fatalf("imported aggregate address error = %v", err)
+	if _, err := GenCoreModule(prog, false); err == nil || !strings.Contains(err.Error(), "variadic") {
+		t.Fatalf("imported aggregate variadic address error = %v", err)
 	}
 }
 

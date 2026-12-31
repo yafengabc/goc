@@ -724,6 +724,9 @@ int main(void) {
     struct POINT outside = {150, 20};
     if (!PtInRect(&r, inside)) return 1;
     if (PtInRect(&r, outside)) return 2;
+    int (*fp)(struct RECT *, struct POINT) = PtInRect;
+    if (!fp(&r, inside)) return 3;
+    if (fp(&r, outside)) return 4;
     return 7;
 }`
 	coreRunExit(t, src, 7)
@@ -747,6 +750,9 @@ int main(void) {
     void *h = CreateFileA("CONOUT$", 0x40000000, 3, 0, 3, 0, 0);
     struct COORD c = GetLargestConsoleWindowSize(h);
     int ok = (int)c.X > 0 && (int)c.Y > 0;
+    struct COORD (*fp)(void *) = GetLargestConsoleWindowSize;
+    struct COORD c2 = fp(h);
+    ok = ok && (int)c2.X > 0 && (int)c2.Y > 0;
     FreeConsole();
     return ok ? 42 : 7;
 }`

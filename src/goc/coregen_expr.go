@@ -695,10 +695,15 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 			if err != nil {
 				return nil, nil, err
 			}
+			target := fn
 			if fn.ImportLibrary != "" && funcDeclHasAggregateABI(fd) {
-				return nil, nil, fmt.Errorf("taking the address of imported DLL function %q with aggregate by-value parameters or return is not implemented", x.Name)
+				w, err := fg.cg.dllAggregateWrapper(fd, fn)
+				if err != nil {
+					return nil, nil, err
+				}
+				target = w
 			}
-			v := fg.b.FuncAddr(fn)
+			v := fg.b.FuncAddr(target)
 			if v == nil {
 				return nil, nil, fg.b.Err()
 			}

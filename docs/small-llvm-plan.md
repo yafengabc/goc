@@ -103,9 +103,10 @@ C AST (goc/frontend)
   - 外部函数原型自动转为 core `declare func`
   - `GenCoreModule(prog, linux)` + `goc -emit-core-ir`（/`--emit-core-ir`）文本输出
   - 明确拒绝：Linux x86-64 的 long double（需 x87 后端）、内联汇编、
-    取外部 DLL 聚合按值函数的地址（goto/label、varargs/stdarg、基础 struct/union
-    （含 bit-field）、窄/宽字符串、float/double、外部 DLL 聚合按值 ABI 与
-    Windows MSVC 语义的 long double 已支持）
+    取导入 DLL 变参聚合函数的地址（goto/label、varargs/stdarg、基础
+    struct/union（含 bit-field）、窄/宽字符串、float/double、外部 DLL 聚合按值
+    ABI、导入 DLL 聚合函数地址 wrapper 与 Windows MSVC 语义的 long double
+    已支持）
   - `src/goc/coregen_test.go` 覆盖简单调用/if、循环/数组/指针、globals/外部声明/
     递归、逻辑短路/三目、零初始化指针，并验证旧 goc 路径仍可工作。
 - **M1 之后的下一步**：把 `coregen` 接入新的 x64 后端（M2），在此之前可先扩展
@@ -205,7 +206,8 @@ C AST (goc/frontend)
   `*func`，验证器检查函数属于本模块且地址类型匹配。printer 以 `@func` 输出。
 - x64：`VFunc` 通过 `lea reg, [rip+func]` 取地址；`OpCall.Indirect` 先把目标装入
   `r10`，再按 Win64 规则装载参数，最后 `call r10`（支持超过 4 个参数）。
-  对象模式下裸跨单元函数地址允许由链接器重定位；外部 DLL 函数取地址仍明确拒绝。
+  对象模式下裸跨单元函数地址允许由链接器重定位；外部 DLL 函数取地址走运行期
+  IAT 读取 / 全局 IAT thunk（见下文）。
 - coregen：函数标识符/`&func` 求值为函数指针；`*fp` 作为函数指示符不再错误 load；
   `fp(args)`、`(*fp)(args)`、函数指针参数/返回值、全局/局部函数指针变量、函数指针
   数组初始化都通过 `Builder.CallIndirect` 降低；变量会按 C 语义遮蔽同名函数。
@@ -436,9 +438,8 @@ __goc_iat_thunk_GetCurrentProcessId:
   返回 void），调用方分配临时对象并传入。定义、原型、函数指针类型共用同一转换。
 - 聚合表达式（局部/全局/成员/数组元素/调用结果/赋值结果）在 coregen 层以“对象地址”
   表示；成员访问、局部初始化、整体赋值、`return` 自动从该地址复制字节。
-- 外部 DLL 函数按值传/返聚合的 Win64 ABI 见后续章节；取此类导入函数地址仍明确
-  拒绝（函数指针 ABI 与内部 ABI 不同）。函数指针间接调用、递归、聚合参数内部修改
-  隔离均支持。
+- 外部 DLL 函数按值传/返聚合的 Win64 ABI 及其函数指针 wrapper 见后续章节；
+  函数指针间接调用、递归、聚合参数内部修改隔离均支持。
 - 测试：`make/add/sum` 结构体返回、按值传参、调用结果成员访问
   `make(5,6).x`、函数指针 `fp(a,c)`，在 PE 可执行和 COFF 对象路径运行并验证
   调用方对象不被被调修改，结果 43。
@@ -526,11 +527,28 @@ __goc_iat_thunk_GetCurrentProcessId:
   - 其他大小（如 12 字节 struct）按指针传递调用方副本；返回使用隐藏首参数
     `__sret` 指针并返回 void，自动计入固定参数位置。
 - 内部 goc 函数、无 DLL 提示的跨单元声明和函数指针仍使用内部“指针副本 +
-  sret”ABI；导入 DLL 的聚合函数地址/全局函数指针初值明确报错，避免混用两套 ABI。
+  sret”ABI；导入 DLL 的聚合函数地址通过内部 ABI wrapper 桥接，见下一节。
 - 测试：coregen 校验 1/2/4/8 字节返回载体、大聚合指针参数与隐藏 sret 声明及
   IR 调用形态；x64 在 PE 可执行与 COFF 对象路径实际调用 user32 `PtInRect`
   （POINT 8 字节按值参数）和 kernel32 `GetLargestConsoleWindowSize`（COORD
-  4 字节按值返回），退出码分别为 7 和 42。
+  4 字节按值返回），并同时通过函数指针调用 wrapper，退出码分别为 7 和 42。
+
+## M2 C 语言特性：导入 DLL 聚合函数地址（ABI wrapper）
+
+- `coregen.dllAggregateWrapper` 为带聚合按值签名的导入 DLL 函数按需生成内部
+  ABI wrapper core 函数（缓存并带单元前缀/序号，避免多单元 COFF 符号冲突）：
+  - wrapper 使用内部签名（聚合参数为 `*aggregate` 指针、聚合返回为隐藏
+    `__sret` + void），与普通函数指针类型完全一致。
+  - wrapper 体内调用真实 Win64 降低签名的 DLL 函数：小聚合参数从指针 load
+    `u8/u16/u32/u64` 载体，大聚合直接转发指针；大聚合返回转发隐藏 sret 指针，
+    小聚合返回从 RAX 载体 store 回调用方 sret 临时对象；标量参数/返回直接转发。
+  - 导入变参函数若带聚合按值签名，取地址仍明确报错（无法在 wrapper 内转发未知
+    数量/类型的可变实参）。
+- 函数标识符/`&func` 与全局函数指针初值在需要时解析到该 wrapper；直接调用仍走
+  原始导入声明，不额外绕行 wrapper。
+- 测试：coregen 校验 wrapper 内部签名与 DLL 调用/小聚合 store 形态，以及变参聚合
+  地址拒绝；x64 在 PE 与 COFF 对象路径通过函数指针调用 `PtInRect`（小聚合参数）
+  和 `GetLargestConsoleWindowSize`（小聚合返回）wrapper，结果 7 / 42。
 
 ## 9. 风险与控制
 

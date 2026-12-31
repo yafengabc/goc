@@ -28,18 +28,20 @@ type coreLoop struct {
 }
 
 type coreGen struct {
-	prog       *frontend.Program
-	mod        *core.Module
-	ti         *core.TargetInfo
-	funcs      map[string]*core.Function
-	protos     map[string]*frontend.FuncDecl
-	globals    map[string]*core.Global
-	globalTyp  map[string]*frontend.Type
-	staticSeq  int
-	stringSeq  int
-	stringLits map[string]*core.Global
-	unitPrefix string
-	linux      bool
+	prog          *frontend.Program
+	mod           *core.Module
+	ti            *core.TargetInfo
+	funcs         map[string]*core.Function
+	protos        map[string]*frontend.FuncDecl
+	globals       map[string]*core.Global
+	globalTyp     map[string]*frontend.Type
+	staticSeq     int
+	stringSeq     int
+	stringLits    map[string]*core.Global
+	unitPrefix    string
+	linux         bool
+	dllWrappers   map[*core.Function]*core.Function
+	dllWrapperSeq int
 }
 
 type funcGen struct {
@@ -76,16 +78,17 @@ func GenCoreModuleUnit(prog *frontend.Program, linux bool, unit string) (*core.M
 		unitPrefix = asmIdent(unit)
 	}
 	cg := &coreGen{
-		prog:       prog,
-		mod:        core.NewModule("goc", ti),
-		ti:         ti,
-		funcs:      map[string]*core.Function{},
-		protos:     map[string]*frontend.FuncDecl{},
-		globals:    map[string]*core.Global{},
-		globalTyp:  map[string]*frontend.Type{},
-		stringLits: map[string]*core.Global{},
-		unitPrefix: unitPrefix,
-		linux:      linux,
+		prog:        prog,
+		mod:         core.NewModule("goc", ti),
+		ti:          ti,
+		funcs:       map[string]*core.Function{},
+		protos:      map[string]*frontend.FuncDecl{},
+		globals:     map[string]*core.Global{},
+		globalTyp:   map[string]*frontend.Type{},
+		stringLits:  map[string]*core.Global{},
+		unitPrefix:  unitPrefix,
+		linux:       linux,
+		dllWrappers: map[*core.Function]*core.Function{},
 	}
 	for _, p := range prog.Prototypes {
 		if p != nil && p.Name != "" {
@@ -301,6 +304,121 @@ func (cg *coreGen) convertDLLFuncSignature(retFT *frontend.Type, paramFT []*fron
 		params = append(params, ct)
 	}
 	return core.FuncOf(ret, params, variadic), nil
+}
+
+// dllAggregateWrapper creates (or returns the cached) internal-ABI wrapper
+// function for an imported DLL function whose C signature passes or returns an
+// aggregate by value. The wrapper receives the internal pointer/sret form and
+// calls the lowered Win64 DLL signature, so the imported function's address
+// can be stored in an ordinary internal function pointer and called indirectly.
+func (cg *coreGen) dllAggregateWrapper(fd *frontend.FuncDecl, dllFn *core.Function) (*core.Function, error) {
+	if fd == nil || dllFn == nil || dllFn.Type == nil || dllFn.Type.Kind != core.FuncKind {
+		return nil, fmt.Errorf("internal: bad imported DLL function for aggregate wrapper")
+	}
+	if fd.DLL == "" || cg.linux {
+		return nil, fmt.Errorf("internal: %s is not a Windows DLL import", fd.Name)
+	}
+	if fd.Variadic {
+		return nil, fmt.Errorf("taking the address of imported DLL variadic function %q with aggregate by-value parameters or return is not implemented", fd.Name)
+	}
+	if w := cg.dllWrappers[dllFn]; w != nil {
+		return w, nil
+	}
+	wft, err := cg.convertFuncSignature(fd.Ret, fd.ParamTypes, false)
+	if err != nil {
+		return nil, err
+	}
+	cg.dllWrapperSeq++
+	base := asmIdent(fd.Name)
+	if cg.unitPrefix != "" {
+		base = cg.unitPrefix + "_" + base
+	}
+	wname := fmt.Sprintf("__goc_dllagg_%d_%s", cg.dllWrapperSeq, base)
+	paramNames := make([]string, len(wft.Params))
+	for i := range paramNames {
+		paramNames[i] = fmt.Sprintf("p%d", i)
+	}
+	wf, err := cg.mod.NewFunction(wname, wft, paramNames)
+	if err != nil {
+		return nil, err
+	}
+	b := core.NewBuilder(wf)
+	retAgg := isAggregateFrontendType(fd.Ret)
+	dllFT := dllFn.Type
+	dllRetHidden := retAgg && dllFT.Ret != nil && dllFT.Ret.IsVoid()
+	dllParamOffset := 0
+	if dllRetHidden {
+		dllParamOffset = 1
+	}
+	internalOffset := 0
+	if retAgg {
+		internalOffset = 1
+	}
+	var args []*core.Value
+	if dllRetHidden {
+		if len(wf.Params) == 0 {
+			return nil, fmt.Errorf("wrapper %s: missing sret parameter", wname)
+		}
+		args = append(args, wf.Params[0])
+	}
+	for i, pt := range fd.ParamTypes {
+		if internalOffset+i >= len(wf.Params) || dllParamOffset+i >= len(dllFT.Params) {
+			return nil, fmt.Errorf("wrapper %s: parameter %d missing", wname, i)
+		}
+		wp := wf.Params[internalOffset+i]
+		dct := dllFT.Params[dllParamOffset+i]
+		if isAggregateFrontendType(pt) {
+			if dct.IsInt() {
+				// Small aggregate: load the raw bytes from the internal
+				// pointer-to-aggregate parameter into the integer carrier.
+				if wp.Type == nil || !wp.Type.IsPtr() || wp.Type.Elem == nil || wp.Type.Elem.Kind != core.StructKind {
+					return nil, fmt.Errorf("wrapper %s param %d: expected aggregate pointer, got %s", wname, i, wp.Type)
+				}
+				ptr := b.BitCast(wp, core.PtrTo(dct))
+				raw := b.Load(ptr, 0, false)
+				args = append(args, raw)
+				continue
+			}
+			// Large aggregate: both ABIs pass a pointer to the caller copy.
+			if !wp.Type.Equal(dct) {
+				if wp.Type == nil || !wp.Type.IsPtr() || dct == nil || !dct.IsPtr() {
+					return nil, fmt.Errorf("wrapper %s param %d: aggregate pointer mismatch", wname, i)
+				}
+				args = append(args, b.BitCast(wp, dct))
+				continue
+			}
+			args = append(args, wp)
+			continue
+		}
+		if !wp.Type.Equal(dct) {
+			return nil, fmt.Errorf("wrapper %s param %d: scalar type %s, want %s", wname, i, wp.Type, dct)
+		}
+		args = append(args, wp)
+	}
+	res := b.Call(dllFn, args...)
+	if retAgg {
+		if !dllRetHidden {
+			if res == nil || res.Type == nil || !res.Type.IsInt() {
+				return nil, fmt.Errorf("wrapper %s: small aggregate return has no integer carrier", wname)
+			}
+			sret := wf.Params[0]
+			ptr := b.BitCast(sret, core.PtrTo(res.Type))
+			b.Store(ptr, res, 0, false)
+		}
+		b.Ret(nil)
+	} else if wft.Ret != nil && wft.Ret.IsVoid() {
+		b.Ret(nil)
+	} else {
+		if res == nil {
+			return nil, fmt.Errorf("wrapper %s: call to @%s produced no result", wname, dllFn.Name)
+		}
+		b.Ret(res)
+	}
+	if err := b.Err(); err != nil {
+		return nil, fmt.Errorf("wrapper %s: %w", wname, err)
+	}
+	cg.dllWrappers[dllFn] = wf
+	return wf, nil
 }
 
 // convertType maps the M1 C subset onto core scalar/pointer/array/function
@@ -1241,10 +1359,15 @@ func (cg *coreGen) constInit(e frontend.Expr, ct *core.Type) (*core.Value, error
 				if err != nil {
 					return nil, err
 				}
+				target := fn
 				if fn.ImportLibrary != "" && funcDeclHasAggregateABI(fd) {
-					return nil, fmt.Errorf("taking the address of imported DLL function %q with aggregate by-value parameters or return is not implemented", x.Name)
+					w, err := cg.dllAggregateWrapper(fd, fn)
+					if err != nil {
+						return nil, err
+					}
+					target = w
 				}
-				return &core.Value{Kind: core.VFunc, Type: core.PtrTo(fn.Type), Func: fn}, nil
+				return &core.Value{Kind: core.VFunc, Type: core.PtrTo(target.Type), Func: target}, nil
 			}
 		}
 		if g, ok := cg.globals[x.Name]; ok {
