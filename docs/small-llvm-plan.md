@@ -510,12 +510,12 @@ __goc_iat_thunk_GetCurrentProcessId:
     整型提升为 `int`（按源类型符号/零扩展）。
   - `va_copy` 直接内建时先读源再写目标；Windows `<stdarg.h>` 下宏展开为指针赋值。
   - 聚合类型可变实参明确报错；`va_arg`/`va_start` 在非可变参数函数中明确报错。
-- x64 后端可变调用统一用 GP/栈原始 8 字节槽传递；外部 DLL 可变参数函数支持
-  整数/指针实参的 Win64 槽布局，但固定浮点参数或浮点可变实参明确报错。
+- x64 内部变参调用用 GP/栈原始 8 字节槽传递；导入 DLL 变参调用的浮点实参规则
+  见后续“导入 DLL 浮点可变参数 ABI”章节。
 - 测试：core 校验 `va_start` IR 与非可变函数拒绝；coregen 校验变参函数 IR、
   `va_copy`/聚合实参拒绝；x64 在 PE 可执行与 COFF 对象路径运行包含 7 个实参跨栈、
   有符号/无符号窄类型提升、float->double 提升、指针 va_arg、va_copy、固定 float
-  命名参数、函数指针间接变参调用，退出码 136；外部 DLL 浮点变参明确报错。
+  命名参数、函数指针间接变参调用，退出码 136。
 
 ## M2 C 语言特性：外部 DLL 聚合按值 Win64 ABI
 
@@ -549,6 +549,21 @@ __goc_iat_thunk_GetCurrentProcessId:
 - 测试：coregen 校验 wrapper 内部签名与 DLL 调用/小聚合 store 形态，以及变参聚合
   地址拒绝；x64 在 PE 与 COFF 对象路径通过函数指针调用 `PtInRect`（小聚合参数）
   和 `GetLargestConsoleWindowSize`（小聚合返回）wrapper，结果 7 / 42。
+
+## M2 C 语言特性：导入 DLL 浮点可变参数 ABI
+
+- 导入 DLL 的可变参数调用改用真实 MSVC x64 规则（与内部变参 ABI 分开）：
+  - 位置 0..3 的浮点实参放入对应 `xmm0..xmm3`，同时把相同位型复制到对应的
+    `rcx/rdx/r8/r9`，使被调 DLL 可以把 home space 溢出成连续 8 字节槽并用
+    `char*` va_list 顺序遍历；整数/指针实参仍只进对应 GP 槽。
+  - 位置 4 起第 5+ 个实参按正常 Win64 栈槽传递，浮点写 8 字节（float 已按 C
+    默认提升转为 double），整数写 8 字节。
+  - 固定命名浮点参数也按正常 XMM 位置传递并附带 GP 复制，不破坏 DLL 侧固定
+    参数读取；coregen 的尾随参数 float->double 提升仍生效。
+- coregen 继续保持 DLL 签名检查与默认实参提升；coregen 变参测试增加 `fpext` 断言。
+- 测试：x64 在 PE 可执行与 COFF 对象路径实际调用 msvcrt `sprintf`，覆盖
+  `float` 提升后的 5 个 double（含跨栈槽）、寄存器与栈混合整数/浮点格式化参数；
+  校验输出字符串及 NUL 结尾，退出码 7。
 
 ## 9. 风险与控制
 

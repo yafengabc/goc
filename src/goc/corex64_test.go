@@ -1038,17 +1038,32 @@ int main(void) {
 	}
 }
 
-func TestCoreX64RejectsExternalVariadicFloat(t *testing.T) {
-	prog, err := parseCoreModule(t, `extern int f(char *s, ...), kernel32; int main(void) { return f("x", 1.5); }`)
-	if err != nil {
-		t.Fatal(err)
+func TestCoreX64ExternalVariadicFloat(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Win32 DLL variadic call is Windows-only")
 	}
-	mod, err := GenCoreModule(prog, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := EmitCoreX64(mod); err == nil || !strings.Contains(err.Error(), "external variadic") {
-		t.Fatalf("external variadic float error = %v", err)
+	src := `
+extern int sprintf(char *buf, char *fmt, ...), msvcrt;
+int main(void) {
+    char buf[64];
+    char want[] = "1.0,2.0,-3.0,4.0,5.0";
+    int n = sprintf(buf, "%.1f,%.1f,%.1f,%.1f,%.1f", 1.0f, 2.0f, -3.0f, 4.0f, 5.0f);
+    if (n != 20) return 1;
+    for (int i = 0; i < 20; i++) {
+        if (buf[i] != want[i]) return 10 + i;
+    }
+    if (buf[20] != 0) return 2;
+    char want2[] = "42 1.0 -7 2.0 -3.0";
+    n = sprintf(buf, "%d %.1f %d %.1f %.1f", 42, 1.0, -7, 2.0, -3.0);
+    if (n != 18) return 3;
+    for (int i = 0; i < 18; i++) {
+        if (buf[i] != want2[i]) return 40 + i;
+    }
+    return 7;
+}`
+	coreRunExit(t, src, 7)
+	if got := linkCoreObjectsAndExit(t, src); got != 7 {
+		t.Fatalf("object external variadic float exit = %d, want 7", got)
 	}
 }
 

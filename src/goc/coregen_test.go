@@ -822,6 +822,7 @@ int main(void) {
 		`func @mix(i32 %n, ...) -> i32 {`,
 		`va_start`,
 		`bitcast`,
+		`fpext`,
 	} {
 		if !strings.Contains(ir, want) {
 			t.Errorf("IR missing %q:\n%s", want, ir)
