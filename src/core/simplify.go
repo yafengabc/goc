@@ -3,6 +3,7 @@ package core
 import (
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 )
 
@@ -164,6 +165,7 @@ func simplifyFunction(fn *Function) error {
 		visit(fn.Entry, map[string]*Value{})
 	}
 	applyRewrites()
+	runLICM(fn, cfg, dt)
 
 	// Count uses and transitively remove dead pure instructions.
 	uses := map[*Value]int{}
@@ -299,6 +301,142 @@ func gvnKey(in *Instr, resolve func(*Value) *Value) (string, bool) {
 		sb.WriteString(simplifyValueKey(a, resolve))
 	}
 	return sb.String(), true
+}
+
+func valueDefinedInLoop(v *Value, loop map[*Block]bool) bool {
+	if v == nil {
+		return false
+	}
+	switch v.Kind {
+	case VConstInt, VConstFloat, VConstNull, VGlobal, VFunc, VParam:
+		return false
+	}
+	if v.Def == nil || v.Block == nil {
+		return false
+	}
+	return loop[v.Block]
+}
+
+func isHoistableInstr(in *Instr, loop map[*Block]bool) bool {
+	if in == nil || in.Result == nil {
+		return false
+	}
+	switch in.Op {
+	case OpAdd, OpSub, OpMul,
+		OpShl, OpLShr, OpAShr, OpAnd, OpOr, OpXor,
+		OpFAdd, OpFSub, OpFMul, OpFDiv,
+		OpICmp, OpFCmp,
+		OpTrunc, OpZExt, OpSExt, OpPtrToInt, OpIntToPtr, OpBitCast,
+		OpSIToFP, OpUIToFP, OpFPToSI, OpFPToUI, OpFPExt, OpFPTrunc,
+		OpGEP, OpSelect:
+	default:
+		// Div/rem can trap and loads/calls/allocas have side effects or
+		// memory semantics; only pure, non-trapping values are hoisted.
+		return false
+	}
+	for _, a := range in.Args {
+		if valueDefinedInLoop(a, loop) {
+			return false
+		}
+	}
+	if valueDefinedInLoop(in.Indirect, loop) {
+		return false
+	}
+	return true
+}
+
+// runLICM performs a simple natural-loop loop-invariant code motion pass for
+// pure non-trapping SSA instructions. Loops are processed innermost first, so
+// an expression hoisted from an inner loop into an outer-loop preheader can be
+// hoisted again by the outer loop if its operands are invariant there too.
+func runLICM(fn *Function, cfg *CFG, dt *DominatorTree) {
+	if fn == nil || cfg == nil || dt == nil {
+		return
+	}
+	loopByHeader := map[*Block]map[*Block]bool{}
+	for _, b := range fn.Blocks {
+		for _, s := range cfg.Succs[b] {
+			if !dt.Dominates(s, b) {
+				continue
+			}
+			loop := loopByHeader[s]
+			if loop == nil {
+				loop = map[*Block]bool{s: true}
+				loopByHeader[s] = loop
+			}
+			stack := []*Block{b}
+			for len(stack) > 0 {
+				x := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				if loop[x] {
+					continue
+				}
+				loop[x] = true
+				if x == s {
+					continue
+				}
+				for _, p := range cfg.Preds[x] {
+					stack = append(stack, p)
+				}
+			}
+		}
+	}
+	type loopInfo struct {
+		header    *Block
+		blocks    map[*Block]bool
+		preheader *Block
+	}
+	var loops []loopInfo
+	for h, blocks := range loopByHeader {
+		var pre *Block
+		outside := 0
+		for _, p := range cfg.Preds[h] {
+			if !blocks[p] {
+				outside++
+				pre = p
+			}
+		}
+		if outside != 1 || pre == nil || len(pre.Instrs) == 0 {
+			continue
+		}
+		term := pre.Instrs[len(pre.Instrs)-1]
+		if term.Op != OpBr || term.Target != h {
+			continue
+		}
+		loops = append(loops, loopInfo{header: h, blocks: blocks, preheader: pre})
+	}
+	sort.Slice(loops, func(i, j int) bool {
+		if len(loops[i].blocks) != len(loops[j].blocks) {
+			return len(loops[i].blocks) < len(loops[j].blocks)
+		}
+		return loops[i].header.Name < loops[j].header.Name
+	})
+	for _, li := range loops {
+		for {
+			moved := false
+			for _, b := range fn.Blocks {
+				if !li.blocks[b] {
+					continue
+				}
+				kept := make([]*Instr, 0, len(b.Instrs))
+				for _, in := range b.Instrs {
+					if !isHoistableInstr(in, li.blocks) {
+						kept = append(kept, in)
+						continue
+					}
+					ph := li.preheader
+					term := ph.Instrs[len(ph.Instrs)-1]
+					ph.Instrs = append(ph.Instrs[:len(ph.Instrs)-1], in, term)
+					in.Result.Block = ph
+					moved = true
+				}
+				b.Instrs = kept
+			}
+			if !moved {
+				break
+			}
+		}
+	}
 }
 
 func isPureInstr(in *Instr) bool {

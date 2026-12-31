@@ -736,6 +736,60 @@ func TestSimplifyConditionsGVNAndDCE(t *testing.T) {
 	}
 }
 
+func TestSimplifyLICM(t *testing.T) {
+	m := NewModule("licm", X86_64Windows())
+	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{I32, I32, I32}, false), []string{"x", "y", "n"})
+	header := fn.NewBlock("header")
+	body := fn.NewBlock("body")
+	exit := fn.NewBlock("exit")
+	b := NewBuilder(fn)
+	x, y, n := fn.Params[0], fn.Params[1], fn.Params[2]
+	b.Br(header)
+
+	b.SetBlock(header)
+	iv := b.Phi(I32)
+	sum := b.Phi(I32)
+	b.AddIncoming(iv, fn.Entry, b.ConstInt(0, I32))
+	b.AddIncoming(sum, fn.Entry, b.ConstInt(0, I32))
+	cond := b.ICmp(CmpSlt, iv.Result, n)
+	b.CondBr(cond, body, exit)
+
+	b.SetBlock(body)
+	inv := b.Add(x, y)
+	next := b.Add(iv.Result, b.ConstInt(1, I32))
+	sum2 := b.Add(sum.Result, inv)
+	b.AddIncoming(iv, body, next)
+	b.AddIncoming(sum, body, sum2)
+	b.Br(header)
+
+	b.SetBlock(exit)
+	b.Ret(sum.Result)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	foundEntry := false
+	for _, in := range fn.Entry.Instrs {
+		if in.Result == inv {
+			foundEntry = true
+		}
+	}
+	foundBody := false
+	for _, in := range body.Instrs {
+		if in.Result == inv {
+			foundBody = true
+		}
+	}
+	if !foundEntry || foundBody {
+		t.Fatalf("loop-invariant add not hoisted to preheader (entry=%v body=%v)\n%s", foundEntry, foundBody, fn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
 func TestPassManager(t *testing.T) {
 	m := buildSumModule(t)
 	pm := Pipeline(VerifyPass{})

@@ -28,6 +28,7 @@ type x64Gen struct {
 	curFn       *core.Function
 	slots       map[*core.Value]int
 	objOff      map[*core.Instr]int
+	useCount    map[*core.Value]int
 	regAlloc    *coreRegAllocResult
 	saveSlots   map[string]int
 	frame       int
@@ -391,6 +392,24 @@ func (g *x64Gen) prepareFrame(fn *core.Function) error {
 	g.slots = map[*core.Value]int{}
 	g.objOff = map[*core.Instr]int{}
 	g.saveSlots = map[string]int{}
+	g.useCount = map[*core.Value]int{}
+	for _, b := range fn.Blocks {
+		for _, in := range b.Instrs {
+			for _, a := range in.Args {
+				if a != nil {
+					g.useCount[a]++
+				}
+			}
+			if in.Indirect != nil {
+				g.useCount[in.Indirect]++
+			}
+			for _, inc := range in.Incoming {
+				if inc.Value != nil {
+					g.useCount[inc.Value]++
+				}
+			}
+		}
+	}
 	g.regAlloc = allocateCoreRegisters(fn)
 	used := 0
 	// One 8-byte scratch slot used to break parallel phi-copy cycles.
@@ -864,17 +883,151 @@ func (g *x64Gen) blockLabel(fn *core.Function, b *core.Block) string {
 	return fmt.Sprintf(".L%s_b%d", g.fnPrefix, b.Index)
 }
 
+func (g *x64Gen) fusedICmpForTerm(b *core.Block, in *core.Instr) *core.Instr {
+	if b == nil || in == nil || in.Op != core.OpCondBr || len(in.Args) != 1 {
+		return nil
+	}
+	cond := in.Args[0]
+	if cond == nil || cond.Def == nil || cond.Block != b || cond.Def.Op != core.OpICmp || len(cond.Def.Args) != 2 {
+		return nil
+	}
+	if g.useCount[cond] != 1 {
+		return nil
+	}
+	// Require the compare to be adjacent to the branch so extending the
+	// operand lifetime to the branch cannot overlap a later def.
+	n := len(b.Instrs)
+	if n < 2 || b.Instrs[n-2] != cond.Def {
+		return nil
+	}
+	return cond.Def
+}
+
 func (g *x64Gen) emitBlock(fn *core.Function, b *core.Block) error {
 	fmt.Fprintf(&g.out, "%s:\n", g.blockLabel(fn, b))
+	var fused *core.Instr
+	if len(b.Instrs) > 0 {
+		fused = g.fusedICmpForTerm(b, b.Instrs[len(b.Instrs)-1])
+	}
 	for _, in := range b.Instrs {
 		if in.Op == core.OpPhi {
 			continue // phis are materialized on incoming edges
+		}
+		if in == fused {
+			continue // emitted as part of the fused conditional branch
 		}
 		if err := g.emitInstr(fn, b, in); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+func (g *x64Gen) blockStartsWithPhi(b *core.Block) bool {
+	if b == nil || len(b.Instrs) == 0 {
+		return false
+	}
+	return b.Instrs[0].Op == core.OpPhi
+}
+
+func (g *x64Gen) emitFusedICmpCondBr(fn *core.Function, b *core.Block, term, cmp *core.Instr) error {
+	if err := g.loadVal(cmp.Args[0], "rax"); err != nil {
+		return err
+	}
+	if err := g.loadVal(cmp.Args[1], "rcx"); err != nil {
+		return err
+	}
+	var jcc string
+	switch cmp.Pred {
+	case core.CmpEq:
+		jcc = "je"
+	case core.CmpNe:
+		jcc = "jne"
+	case core.CmpSlt:
+		jcc = "jl"
+	case core.CmpSle:
+		jcc = "jle"
+	case core.CmpSgt:
+		jcc = "jg"
+	case core.CmpSge:
+		jcc = "jge"
+	case core.CmpUlt:
+		jcc = "jb"
+	case core.CmpUle:
+		jcc = "jbe"
+	case core.CmpUgt:
+		jcc = "ja"
+	case core.CmpUge:
+		jcc = "jae"
+	default:
+		return fmt.Errorf("unsupported integer predicate %s", cmp.Pred)
+	}
+	g.out.WriteString("\tcmp rax, rcx\n")
+	truePhi := g.blockStartsWithPhi(term.True)
+	falsePhi := g.blockStartsWithPhi(term.False)
+	trueLbl := g.blockLabel(fn, term.True)
+	falseLbl := g.blockLabel(fn, term.False)
+	if !truePhi && !falsePhi {
+		fmt.Fprintf(&g.out, "\t%s %s\n", jcc, trueLbl)
+		fmt.Fprintf(&g.out, "\tjmp %s\n", falseLbl)
+		return nil
+	}
+	if !truePhi {
+		// True edge needs no copies: branch straight there; false edge should
+		// run its phi copies on the fall-through path.
+		fmt.Fprintf(&g.out, "\t%s %s\n", jcc, trueLbl)
+		if err := g.emitPhiCopies(b, term.False); err != nil {
+			return err
+		}
+		fmt.Fprintf(&g.out, "\tjmp %s\n", falseLbl)
+		return nil
+	}
+	if !falsePhi {
+		fmt.Fprintf(&g.out, "\t%s %s\n", invertJcc(jcc), falseLbl)
+		if err := g.emitPhiCopies(b, term.True); err != nil {
+			return err
+		}
+		fmt.Fprintf(&g.out, "\tjmp %s\n", trueLbl)
+		return nil
+	}
+	edgeLbl := g.nextLabel("ct")
+	fmt.Fprintf(&g.out, "\t%s %s\n", jcc, edgeLbl)
+	if err := g.emitPhiCopies(b, term.False); err != nil {
+		return err
+	}
+	fmt.Fprintf(&g.out, "\tjmp %s\n", falseLbl)
+	fmt.Fprintf(&g.out, "%s:\n", edgeLbl)
+	if err := g.emitPhiCopies(b, term.True); err != nil {
+		return err
+	}
+	fmt.Fprintf(&g.out, "\tjmp %s\n", trueLbl)
+	return nil
+}
+
+func invertJcc(cc string) string {
+	switch cc {
+	case "je":
+		return "jne"
+	case "jne":
+		return "je"
+	case "jl":
+		return "jge"
+	case "jle":
+		return "jg"
+	case "jg":
+		return "jle"
+	case "jge":
+		return "jl"
+	case "jb":
+		return "jae"
+	case "jbe":
+		return "ja"
+	case "ja":
+		return "jbe"
+	case "jae":
+		return "jb"
+	}
+	return cc
 }
 
 func (g *x64Gen) emitInstr(fn *core.Function, b *core.Block, in *core.Instr) error {
@@ -925,6 +1078,9 @@ func (g *x64Gen) emitInstr(fn *core.Function, b *core.Block, in *core.Instr) err
 		fmt.Fprintf(&g.out, "\tjmp %s\n", g.blockLabel(fn, in.Target))
 		return nil
 	case core.OpCondBr:
+		if cmp := g.fusedICmpForTerm(b, in); cmp != nil {
+			return g.emitFusedICmpCondBr(fn, b, in, cmp)
+		}
 		if err := g.loadVal(in.Args[0], "rax"); err != nil {
 			return err
 		}
@@ -1339,13 +1495,28 @@ func (g *x64Gen) emitGEP(in *core.Instr) error {
 }
 
 func (g *x64Gen) addIndex(baseReg string, idx *core.Value, size int64) error {
+	if idx == nil {
+		return fmt.Errorf("nil gep index")
+	}
+	if idx.Kind == core.VConstInt {
+		off := idx.Int * size
+		if off == 0 {
+			return nil
+		}
+		fmt.Fprintf(&g.out, "\tadd %s, %d\n", baseReg, off)
+		return nil
+	}
 	if err := g.loadVal(idx, "rcx"); err != nil {
 		return err
 	}
-	if size != 1 {
-		fmt.Fprintf(&g.out, "\timul rcx, %d\n", size)
+	switch size {
+	case 1:
+		fmt.Fprintf(&g.out, "\tadd %s, rcx\n", baseReg)
+	case 2, 4, 8:
+		fmt.Fprintf(&g.out, "\tlea %s, [%s+rcx*%d]\n", baseReg, baseReg, size)
+	default:
+		fmt.Fprintf(&g.out, "\timul rcx, %d\n\tadd %s, rcx\n", size, baseReg)
 	}
-	fmt.Fprintf(&g.out, "\tadd %s, rcx\n", baseReg)
 	return nil
 }
 
