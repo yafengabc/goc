@@ -1175,23 +1175,27 @@ func matchLoadUseFold(lines []string, i int, liveOut []uint32) (int, []string, b
 		return 0, nil, false
 	}
 	if mn1 == "cmp" {
-		t, ok := pureReg(ops1[0])
-		if !ok || t.fam != d.fam || (t.bits != 32 && t.bits != 64) {
+		if t, ok := pureReg(ops1[0]); ok && t.fam == d.fam && (t.bits == 32 || t.bits == 64) {
+			if d.bits == 32 && t.bits != 32 {
+				return 0, nil, false
+			}
+			if _, ok := parseIntLiteral(ops1[1]); ok {
+				cmpSize := "dword"
+				if t.bits == 64 {
+					cmpSize = "qword"
+				}
+				return 2, []string{
+					fmt.Sprintf("\tcmp %s %s, %s", cmpSize, memText, strings.TrimSpace(ops1[1])),
+				}, true
+			}
+			// mov D,[mem]; cmp D,S -> cmp [mem],S (memory destination form).
+			if s, ok := pureReg(ops1[1]); ok && s.fam != d.fam && s.bits == d.bits {
+				return 2, []string{
+					fmt.Sprintf("\tcmp %s %s, %s", size, memText, strings.TrimSpace(ops1[1])),
+				}, true
+			}
 			return 0, nil, false
 		}
-		if d.bits == 32 && t.bits != 32 {
-			return 0, nil, false
-		}
-		if _, ok := parseIntLiteral(ops1[1]); !ok {
-			return 0, nil, false
-		}
-		cmpSize := "dword"
-		if t.bits == 64 {
-			cmpSize = "qword"
-		}
-		return 2, []string{
-			fmt.Sprintf("\tcmp %s %s, %s", cmpSize, memText, strings.TrimSpace(ops1[1])),
-		}, true
 	}
 	if mn1 == "test" {
 		a, okA := pureReg(ops1[0])
@@ -1204,7 +1208,7 @@ func matchLoadUseFold(lines []string, i int, liveOut []uint32) (int, []string, b
 		}, true
 	}
 	switch mn1 {
-	case "add", "sub", "xor", "and", "or", "cmp":
+	case "add", "sub", "xor", "and", "or", "cmp", "imul":
 	default:
 		return 0, nil, false
 	}

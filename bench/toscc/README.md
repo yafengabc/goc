@@ -44,14 +44,14 @@ because clang expands zeroing loops to `memset` calls at `-Os`.
 | globals | 192 | **159** |
 | ifexpr | 80 | **41** |
 | loops | 96 | **31** |
-| matmul | 752 | **360** |
+| matmul | 752 | **357** |
 | sieve | 432 | **277** |
 | sort | 400 | **244** |
 | spill | 80 | **31** |
 | unsigned | 96 | **31** |
-| **total** | **2720** | **1618** |
+| **total** | **2720** | **1615** |
 
-Core's total `.text` is 1618 B vs clang `-Os` 2720 B (40.5% smaller), and core
+Core's total `.text` is 1615 B vs clang `-Os` 2720 B (40.6% smaller), and core
 wins on all 12 cases. Sieve's 200-iteration zeroing loop is vectorized with
 SSE2; short constant-bound loops (<128) stay scalar.
 

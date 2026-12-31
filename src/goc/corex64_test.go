@@ -1997,6 +1997,21 @@ int main(void) {
 	}
 }
 
+func TestCoreX64PeepholeLoadMemForms(t *testing.T) {
+	m := &core.Module{Functions: []*core.Function{{Name: "f"}}}
+	asm := "section .text\nf:\n\tmov r9d, dword [r8]\n\tcmp r9d, edi\n\tret\n" +
+		"\tmov r10d, dword [rsi]\n\timul r11d, r10d\n\tret\n"
+	got := peepholeCoreX64(asm, m)
+	for _, want := range []string{
+		"\tcmp dword [r8], edi",
+		"\timul r11d, dword [rsi]",
+	} {
+		if !strings.Contains(got, want) {
+			t.Fatalf("peephole did not emit %q:\n%s", want, got)
+		}
+	}
+}
+
 // Keep os imported for platforms where build tags prune the execution helper
 // in future slices.
 var _ = os.DevNull

@@ -57,6 +57,34 @@ func TestTestImmUsesTestOpcode(t *testing.T) {
 	}
 }
 
+// TestArithMemRegAndImulMem pins the r/m,reg arithmetic direction and the
+// two-operand imul with a memory source, which goc's core x64 peephole now
+// emits when folding load-use pairs.
+func TestArithMemRegAndImulMem(t *testing.T) {
+	cases := []struct {
+		line string
+		want []byte
+	}{
+		// cmp dword [r8], edi -> REX.B 39 /r (mod=00 reg=edi rm=r8).
+		{"cmp dword [r8], edi", []byte{0x41, 0x39, 0x38}},
+		// cmp qword [rbp-8], r9 -> REX.W+REX.R 39 /r (mod=01 reg=r9 rm=rbp), disp8.
+		{"cmp qword [rbp-8], r9", []byte{0x4C, 0x39, 0x4D, 0xF8}},
+		// byte form uses opcode 38 /r without REX for al..bl registers.
+		{"cmp byte [rax], cl", []byte{0x38, 0x08}},
+		// imul rax, [rbx] -> REX.W 0F AF /r.
+		{"imul rax, [rbx]", []byte{0x48, 0x0F, 0xAF, 0x03}},
+		// imul r15d, dword [rsi] -> REX.R 0F AF /r.
+		{"imul r15d, dword [rsi]", []byte{0x44, 0x0F, 0xAF, 0x3E}},
+		// imul r11, qword [r12+8] -> REX.W+REX.R+REX.B, SIB, disp8.
+		{"imul r11, qword [r12+8]", []byte{0x4D, 0x0F, 0xAF, 0x5C, 0x24, 0x08}},
+	}
+	for _, c := range cases {
+		if got := encAsm(t, c.line); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s = %v, want %v", c.line, got, c.want)
+		}
+	}
+}
+
 // TestBTRipImmFixupHasRipAdj pins the emitOpRM RIP fixup: for a RIP-relative
 // rm with an instruction trailer ("bt [rip+sym], imm8"), the trailer lands
 // AFTER the disp32, so the fixup must record ripAdj=1 -- otherwise the rel32

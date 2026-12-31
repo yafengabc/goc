@@ -2462,6 +2462,20 @@ func (a *Assembler) encodeMov(ops []Operand, ln string) error {
 			a.emitInt32(int32(src.imm))
 			return nil
 		}
+		// 64-bit destination: an immediate that fits in a signed int32 can
+		// use C7 /0 id, which the CPU sign-extends to 64 bits (7 bytes).
+		// Only wider values need movabs REX.W B8+rd imm64 (10 bytes).
+		if imm32Fits(src.imm) {
+			rex := byte(0x48)
+			if dst.reg >= 8 {
+				rex |= 0x01 // REX.B
+			}
+			a.emitByte(rex)
+			a.emitByte(0xC7)
+			a.emitByte(modrmRegReg(0, dst.reg))
+			a.emitInt32(int32(src.imm))
+			return nil
+		}
 		if dst.reg >= 8 {
 			a.emitByte(0x48 | 0x01)
 		} else {
@@ -2823,6 +2837,76 @@ func (a *Assembler) encodeArith(mnem string, ops []Operand, ln string) error {
 		a.emitByte(modrmRegReg(src.reg, dst.reg)) // reg field = src, rm = dst
 		return nil
 	}
+	if src.kind == K_REG && dst.kind == K_MEM {
+		// op r/m, r with the memory operand as destination and the register as
+		// source (e.g. `cmp dword [r8], edi`). reg field = src, rm = memory.
+		width := dst.memWidth
+		if width == 0 {
+			switch {
+			case src.isByte:
+				width = 1
+			case src.is16:
+				width = 2
+			case src.is32:
+				width = 4
+			default:
+				width = 8
+			}
+		}
+		op := c.reg
+		if width == 1 {
+			op = c.reg8
+		}
+		if dst.isRip {
+			if width == 2 {
+				a.emitByte(0x66)
+			}
+			rex := byte(0x40)
+			if width == 8 {
+				rex |= 0x08
+			}
+			if src.reg >= 8 {
+				rex |= 0x04
+			}
+			must := width == 1 && src.reg >= 4 && src.reg <= 7
+			if rex != 0x40 || must {
+				a.emitByte(rex)
+			}
+			a.emitByte(op)
+			a.emitByte(modrmRip(src.reg))
+			off := a.curOff()
+			a.emitInt32(0)
+			a.fixup(off, dst.memSym)
+			return nil
+		}
+		enc, err := a.planMem(src.reg, dst)
+		if err != nil {
+			return err
+		}
+		if width == 2 {
+			a.emitByte(0x66)
+		}
+		rex := byte(0x40)
+		if width == 8 {
+			rex = 0x48
+		}
+		if enc.rexR {
+			rex |= 0x04
+		}
+		if enc.rexX {
+			rex |= 0x02
+		}
+		if enc.rexB {
+			rex |= 0x01
+		}
+		must := width == 1 && src.reg >= 4 && src.reg <= 7
+		if rex != 0x40 || must {
+			a.emitByte(rex)
+		}
+		a.emitByte(op)
+		a.emitMemEnc(enc)
+		return nil
+	}
 	if src.kind == K_IMM && mnem == "test" {
 		// test r/m, imm has its own opcodes: F6 /0 for imm8 and F7 /0 for
 		// imm32 (imm16 under 0x66). The 83/81 group the other arithmetic
@@ -3160,6 +3244,73 @@ func (a *Assembler) encodeImul(ops []Operand, ln string) error {
 		a.emitByte(0x0F)
 		a.emitByte(0xAF)
 		a.emitByte(modrmRegReg(dst.reg, ops[1].reg))
+		return nil
+	}
+	if ops[1].kind == K_MEM {
+		// imul r16/32/64, r/m16/32/64 : 0F AF /r with rm = memory.
+		src := ops[1]
+		width := src.memWidth
+		if width == 0 {
+			switch {
+			case dst.is16:
+				width = 2
+			case dst.is32:
+				width = 4
+			default:
+				width = 8
+			}
+		}
+		if width == 1 {
+			return fmt.Errorf("imul: 8-bit multiply is not defined: %q", ln)
+		}
+		if src.isRip {
+			if width == 2 {
+				a.emitByte(0x66)
+			}
+			rex := byte(0x40)
+			if width == 8 {
+				rex |= 0x08
+			}
+			if dst.reg >= 8 {
+				rex |= 0x04
+			}
+			if rex != 0x40 {
+				a.emitByte(rex)
+			}
+			a.emitByte(0x0F)
+			a.emitByte(0xAF)
+			a.emitByte(modrmRip(dst.reg))
+			off := a.curOff()
+			a.emitInt32(0)
+			a.fixup(off, src.memSym)
+			return nil
+		}
+		enc, err := a.planMem(dst.reg, src)
+		if err != nil {
+			return err
+		}
+		if width == 2 {
+			a.emitByte(0x66)
+		}
+		rex := byte(0x40)
+		if width == 8 {
+			rex = 0x48
+		}
+		if enc.rexR {
+			rex |= 0x04
+		}
+		if enc.rexX {
+			rex |= 0x02
+		}
+		if enc.rexB {
+			rex |= 0x01
+		}
+		if rex != 0x40 {
+			a.emitByte(rex)
+		}
+		a.emitByte(0x0F)
+		a.emitByte(0xAF)
+		a.emitMemEnc(enc)
 		return nil
 	}
 	if ops[1].kind == K_IMM {
