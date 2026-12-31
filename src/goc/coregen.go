@@ -34,6 +34,7 @@ type coreGen struct {
 	protos    map[string]*frontend.FuncDecl
 	globals   map[string]*core.Global
 	globalTyp map[string]*frontend.Type
+	staticSeq int
 }
 
 type funcGen struct {
@@ -222,6 +223,26 @@ func (cg *coreGen) convertType(t *frontend.Type) (*core.Type, error) {
 		return nil, fmt.Errorf("_BitInt lowering is not implemented in M1")
 	}
 	return nil, fmt.Errorf("unsupported C type kind %d", t.Kind)
+}
+
+// newStaticGlobal creates a module-level object backing a function-local
+// static variable. Generated names are not entered into cg.globals, so they
+// cannot be referenced from C source and never shadow user identifiers.
+func (cg *coreGen) newStaticGlobal(base string, typ *core.Type) *core.Global {
+	for {
+		name := fmt.Sprintf("__goc_static_%d_%s", cg.staticSeq, base)
+		cg.staticSeq++
+		used := false
+		for _, g := range cg.mod.Globals {
+			if g.Name == name {
+				used = true
+				break
+			}
+		}
+		if !used {
+			return cg.mod.NewGlobal(name, typ, 0)
+		}
+	}
 }
 
 func (cg *coreGen) addGlobal(g *frontend.DeclStmt) error {

@@ -227,6 +227,29 @@ int f(int x) {
 int main(void) { return f(1) + f(2) + f(9); }`, 15)
 }
 
+func TestCoreX64StaticLocals(t *testing.T) {
+	coreRunExit(t, `
+int next(void) {
+    static int n = 0;
+    n = n + 1;
+    return n;
+}
+int other(void) {
+    static int n = 10;
+    n++;
+    return n;
+}
+int bump(int i) {
+    static int a[3];
+    a[i] = a[i] + i + 1;
+    return a[i];
+}
+int main(void) {
+    return next() + next() * 10 + next() * 100 + other() +
+           bump(0) + bump(1) * 1000 + bump(0) * 10000;
+}`, 22333)
+}
+
 func TestCoreX64MatchesOldGoc(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Win64 PE execution is Windows-only in this slice")
@@ -237,6 +260,7 @@ func TestCoreX64MatchesOldGoc(t *testing.T) {
 		`int g; int main(void) { int i = 0; while (i < 7) { g = g + i; i++; } return g; }`,
 		`int sub(int a, int b) { return a - b; } int main(void) { int x = sub(50, 8); return x + (x > 40) * 2; }`,
 		`int sw(int x) { int s = 0; switch (x) { case 1: s += 1; case 2: s += 2; break; case 3: s = 10; default: s += 5; } return s; } int main(void) { return sw(1) + sw(2) + sw(3) + sw(9); }`,
+		`int n(void) { static int k = 3; k += 2; return k; } int main(void) { return n() + n() * 10; }`,
 	}
 	for i, src := range srcs {
 		oldAsm := genAsm(t, src)

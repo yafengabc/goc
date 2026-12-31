@@ -103,7 +103,7 @@ C AST (goc/frontend)
   - 外部函数原型自动转为 core `declare func`
   - `GenCoreModule(prog, linux)` + `goc -emit-core-ir`（/`--emit-core-ir`）文本输出
   - M1 明确拒绝：浮点、struct/union、字符串字面量、goto/label、内联汇编、
-    间接调用、varargs、static 局部变量、数组初始化器
+    间接调用、varargs、数组初始化器
   - `src/goc/coregen_test.go` 覆盖简单调用/if、循环/数组/指针、globals/外部声明/
     递归、逻辑短路/三目、零初始化指针，并验证旧 goc 路径仍可工作。
 - **M1 之后的下一步**：把 `coregen` 接入新的 x64 后端（M2），在此之前可先扩展
@@ -146,6 +146,17 @@ C AST (goc/frontend)
   表示，继续在 case 边拷贝 PHI。
 - 测试：`coregen_test.go` / `corex64_test.go` 覆盖 case/default、负 case、fallthrough、
   default 在 case 前、switch 内 continue 外层循环、无 default 退出，并与旧 goc 差分。
+
+## M2 存储期切片：static 局部变量
+
+- `src/goc/coregen_stmt.go` / `coregen.go`：函数内 `static` 变量提升为模块级 core
+  Global（唯一生成名 `__goc_static_<seq>_<name>`，不会进入源码全局命名空间）。
+  - 支持标量/指针常量初始化（复用 `constInit`，含单元素标量花括号）
+  - 支持零初始化数组合成对象（无初始化器或 `{}`），持久化跨调用状态
+  - 非空 static 数组初始化器仍明确报不支持；不静默误编译
+- 测试：`coregen_test.go` 校验生成 Global 名称/初值/零初始化数组及非空数组拒绝；
+  `corex64_test.go` 验证标量计数、同名 static 在不同函数中互不干扰、静态数组跨调用
+  持久化，并与旧 goc 差分。
 
 ## 9. 风险与控制
 

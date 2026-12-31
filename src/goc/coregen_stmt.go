@@ -99,9 +99,6 @@ func (fg *funcGen) emitLocalDecl(d *frontend.DeclStmt) error {
 	if d.Name == "__func__" && d.Storage == "static" {
 		return nil
 	}
-	if d.Storage == "static" {
-		return fmt.Errorf("static local %q is not implemented in M1", d.Name)
-	}
 	if old := fg.lookupVar(d.Name); old != nil {
 		return fmt.Errorf("duplicate local declaration %q", d.Name)
 	}
@@ -111,6 +108,9 @@ func (fg *funcGen) emitLocalDecl(d *frontend.DeclStmt) error {
 	}
 	if ct.IsVoid() || ct.Kind == core.FuncKind {
 		return fmt.Errorf("local %s has invalid type %s", d.Name, ct)
+	}
+	if d.Storage == "static" {
+		return fg.emitStaticLocal(d, ct)
 	}
 	addr := fg.b.Alloca(ct, 0)
 	v := &coreVar{typ: d.Typ, ct: ct, addr: addr, isArray: d.Typ.Kind == frontend.KArr}
@@ -133,6 +133,39 @@ func (fg *funcGen) emitLocalDecl(d *frontend.DeclStmt) error {
 		return fmt.Errorf("local %s initializer: %w", d.Name, err)
 	}
 	fg.b.Store(addr, iv, 0, false)
+	return nil
+}
+
+// emitStaticLocal lowers a function-local static variable to a module-level
+// core Global. Static storage has static lifetime, so the initializer is folded
+// at compile time; zero-initialized objects (including arrays) need no Init.
+func (fg *funcGen) emitStaticLocal(d *frontend.DeclStmt, ct *core.Type) error {
+	isArray := d.Typ.Kind == frontend.KArr
+	g := fg.cg.newStaticGlobal(d.Name, ct)
+	if d.Init != nil {
+		if isArray {
+			// An empty brace initializer is still a zero initializer. Non-empty
+			// aggregate initializers remain unsupported in M1.
+			if bi, ok := d.Init.(*frontend.BraceInit); !ok || len(bi.Elems) != 0 {
+				return fmt.Errorf("static local array %q initializer is not implemented in M1", d.Name)
+			}
+		} else {
+			initExpr := d.Init
+			if bi, ok := initExpr.(*frontend.BraceInit); ok {
+				if len(bi.Elems) != 1 || bi.Elems[0].Desig != "" || bi.Elems[0].DesigIdx >= 0 {
+					return fmt.Errorf("invalid braced initializer for static local %q", d.Name)
+				}
+				initExpr = bi.Elems[0].E
+			}
+			v, err := fg.cg.constInit(initExpr, ct)
+			if err != nil {
+				return fmt.Errorf("static local %q initializer: %w", d.Name, err)
+			}
+			g.Init = v
+		}
+	}
+	addr := fg.b.GlobalAddr(g)
+	fg.bindVar(d.Name, &coreVar{typ: d.Typ, ct: ct, addr: addr, isArray: isArray})
 	return nil
 }
 

@@ -242,6 +242,54 @@ int main(void) { return calc(); }`
 	}
 }
 
+func TestCoreGenStaticLocals(t *testing.T) {
+	src := `
+int next(void) {
+    static int n = 0;
+    n = n + 1;
+    return n;
+}
+int other(void) {
+    static int n = 10;
+    n++;
+    return n;
+}
+int bump(int i) {
+    static int a[3];
+    a[i] = a[i] + i + 1;
+    return a[i];
+}
+int main(void) {
+    return next() + other() + bump(0);
+}`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`global @__goc_static_0_n : i32 = 0`,
+		`global @__goc_static_1_n : i32 = 10`,
+		`global @__goc_static_2_a : [3 x i32] = zeroinitializer`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+	// The static array is a global object, not a per-call alloca.
+	if strings.Contains(ir, `alloca [3 x i32]`) {
+		t.Errorf("static array unexpectedly produced a local alloca:\n%s", ir)
+	}
+}
+
+func TestCoreGenRejectsStaticLocalComplexInit(t *testing.T) {
+	prog, err := parseCoreModule(t, `int main(void) { static int a[2] = {1, 2}; return a[0]; }`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mod, err := GenCoreModule(prog, false); err == nil || mod != nil {
+		t.Fatalf("expected static array initializer rejection, got module=%v err=%v", mod, err)
+	} else if !strings.Contains(err.Error(), "static local array") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
 func TestCoreGenRejectsUnsupportedFloat(t *testing.T) {
 	prog, err := parseCoreModule(t, `double f(double x) { return x + 1.0; }`)
 	if err != nil {
