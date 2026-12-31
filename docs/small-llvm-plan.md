@@ -674,8 +674,8 @@ __goc_iat_thunk_GetCurrentProcessId:
     sieve 731/443/487、sort 944/558/650、spill 1882/1369/1177、
     unsigned 606/434/405。
   - 总计：old **10061 B**、old `-O2` **7233 B**、core **7497 B**；core 比
-    老默认小 25.5%，比老 `-O2` 大 3.7%。core 在 arith/calls/crc32/fib/
-    globals/loops/sieve/spill/unsigned 上小于 oldO2，在 ifexpr/matmul/sort
+    老默认小 25.5%，比老 `-O2` 大 3.7%。core 在 arith/calls/globals/spill/
+    unsigned 上小于 oldO2，在 crc32/fib/ifexpr/loops/matmul/sieve/sort
     上仍大于 oldO2。
 - **速度**用 `bench_main` 包装并按每例选定的重复次数扩展到每配置约
   300–650ms（预热后 3 次中位数，消除进程启动噪声；单位 ms，越短越快）：
