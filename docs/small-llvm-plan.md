@@ -653,9 +653,14 @@ __goc_iat_thunk_GetCurrentProcessId:
     克隆常量/全局与指令、返回值替换调用结果），有内联发生时再跑一次 Simplify
   - GEP 寻址折叠：常量索引直接编码为 `add base, imm`；比例 2/4/8 的变址使用
     `lea base, [base+idx*scale]`，避免 `imul+add`
-  - 立即数操作与直接寻址：add/sub/and/or/xor/icmp/condbr 的 32 位立即数直接用
-    `op reg, imm`/`cmp reg, imm`；load/store 地址若已是全局符号或已分配 GPR，
-    直接使用 `[rip+label]`/`[reg]`，省去复制到 rcx 的 `mov`
+  - 立即数操作与直接寻址：add/sub/mul/and/or/xor/shl/shr/sar/icmp/condbr 的
+    32 位立即数直接用 `op reg, imm`/`cmp reg, imm`；load/store 地址若已是全局
+    符号或已分配 GPR，直接使用 `[rip+label]`/`[reg]`，省去复制到 rcx 的 `mov`
+  - 直接寄存器比较：`icmp` 与融合比较分支在操作数已分配 GPR 时直接发
+    `cmp rN, rM`/`cmp rN, imm`，不再先搬入 rax/rcx
+  - 直接目的寄存器整数 ALU：结果已分配 GPR 时，add/sub/mul/and/or/xor 直接在
+    结果寄存器计算并调用 `canonReg` 做 i1/i8/i16/i32 规范化（如循环自增由
+    4 条指令缩为 `add rN, rd; movsxd rN, rNd`）
 - 测试：`TestCoreX64RegisterAllocationPressure` 在 PE 与 COFF 对象路径运行
   12 个整数和 12 个 double 的循环轮换 phi（强制 GPR/XMM 压力与 spill）、
   跨调用浮点值保活及 helper 调用，结果 42；`TestSimplifyConditionsGVNAndDCE`、
@@ -691,11 +696,11 @@ __goc_iat_thunk_GetCurrentProcessId:
     上仍大于 oldO2。
 - **速度**用 `bench_main` 包装并按每例选定的重复次数扩展到每配置约
   300–650ms（预热后 3 次中位数，消除进程启动噪声；单位 ms，越短越快）：
-  - 逐例 old / oldO2 / core：arith 337/312/145、calls 519/313/253、
-    crc32 454/312/425、fib 377/345/352、globals 392/324/283、
-    ifexpr 434/300/416、loops 645/322/468、matmul 439/364/330、
-    sieve 609/317/504、sort 513/304/474、spill 508/317/248、
-    unsigned 431/301/357。
+  - 逐例 old / oldO2 / core：arith 337/312/145、calls 519/313/222、
+    crc32 454/312/448、fib 377/345/356、globals 392/324/261、
+    ifexpr 434/300/420、loops 645/322/410、matmul 439/364/261、
+    sieve 609/317/461、sort 513/304/435、spill 508/317/212、
+    unsigned 431/301/313。
   - 重复次数分别为 48M/40M/600k/1300/10M/60M/14M/300k/660k/550k/2.5M/72M；
     三配置的 scaled 退出码逐例一致，结果也与 toscc 参考一致。
   - 新增常量代数化简后 `arith` 的常量表达式被折叠，core 236ms；`matmul`/

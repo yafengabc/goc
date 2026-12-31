@@ -979,14 +979,33 @@ func (g *x64Gen) blockStartsWithPhi(b *core.Block) bool {
 }
 
 func (g *x64Gen) emitFusedICmpCondBr(fn *core.Function, b *core.Block, term, cmp *core.Instr) error {
-	if err := g.loadVal(cmp.Args[0], "rax"); err != nil {
-		return err
-	}
+	r0 := g.gprOf(cmp.Args[0])
+	r1 := g.gprOf(cmp.Args[1])
 	imm, hasImm := g.immOperand(cmp.Args[1])
-	if !hasImm {
+	var cmpLine string
+	switch {
+	case r0 != "" && hasImm:
+		cmpLine = fmt.Sprintf("\tcmp %s, %d\n", r0, imm)
+	case r0 != "" && r1 != "":
+		cmpLine = fmt.Sprintf("\tcmp %s, %s\n", r0, r1)
+	case r0 != "":
 		if err := g.loadVal(cmp.Args[1], "rcx"); err != nil {
 			return err
 		}
+		cmpLine = fmt.Sprintf("\tcmp %s, rcx\n", r0)
+	case hasImm:
+		if err := g.loadVal(cmp.Args[0], "rax"); err != nil {
+			return err
+		}
+		cmpLine = fmt.Sprintf("\tcmp rax, %d\n", imm)
+	default:
+		if err := g.loadVal(cmp.Args[0], "rax"); err != nil {
+			return err
+		}
+		if err := g.loadVal(cmp.Args[1], "rcx"); err != nil {
+			return err
+		}
+		cmpLine = "\tcmp rax, rcx\n"
 	}
 	var jcc string
 	switch cmp.Pred {
@@ -1013,11 +1032,7 @@ func (g *x64Gen) emitFusedICmpCondBr(fn *core.Function, b *core.Block, term, cmp
 	default:
 		return fmt.Errorf("unsupported integer predicate %s", cmp.Pred)
 	}
-	if hasImm {
-		fmt.Fprintf(&g.out, "\tcmp rax, %d\n", imm)
-	} else {
-		g.out.WriteString("\tcmp rax, rcx\n")
-	}
+	g.out.WriteString(cmpLine)
 	truePhi := g.blockStartsWithPhi(term.True)
 	falsePhi := g.blockStartsWithPhi(term.False)
 	trueLbl := g.blockLabel(fn, term.True)
@@ -1163,9 +1178,116 @@ func (g *x64Gen) emitInstr(fn *core.Function, b *core.Block, in *core.Instr) err
 	return fmt.Errorf("unsupported opcode %s", in.Op)
 }
 
+var gpr32Names = map[string]string{
+	"rbx": "ebx", "rsi": "esi", "rdi": "edi",
+	"r8": "r8d", "r9": "r9d", "r10": "r10d", "r11": "r11d",
+	"r12": "r12d", "r13": "r13d", "r14": "r14d", "r15": "r15d",
+}
+var gpr16Names = map[string]string{
+	"rbx": "bx", "rsi": "si", "rdi": "di",
+	"r8": "r8w", "r9": "r9w", "r10": "r10w", "r11": "r11w",
+	"r12": "r12w", "r13": "r13w", "r14": "r14w", "r15": "r15w",
+}
+var gpr8Names = map[string]string{
+	"rbx": "bl", "rsi": "sil", "rdi": "dil",
+	"r8": "r8b", "r9": "r9b", "r10": "r10b", "r11": "r11b",
+	"r12": "r12b", "r13": "r13b", "r14": "r14b", "r15": "r15b",
+}
+
+// canonReg canonicalizes the low bits of an allocated GPR in place to the
+// canonical 64-bit representation of integer type t.
+func (g *x64Gen) canonReg(t *core.Type, r64 string) {
+	if t == nil || !t.IsInt() {
+		return
+	}
+	if r64 == "rax" {
+		g.canon(t)
+		return
+	}
+	r32, ok32 := gpr32Names[r64]
+	r16, ok16 := gpr16Names[r64]
+	r8, ok8 := gpr8Names[r64]
+	if !ok32 || !ok16 || !ok8 {
+		return
+	}
+	switch t.Bits {
+	case 1:
+		fmt.Fprintf(&g.out, "\tand %s, 1\n", r32)
+	case 8:
+		if t.Signed {
+			fmt.Fprintf(&g.out, "\tmovsx %s, %s\n", r64, r8)
+		} else {
+			fmt.Fprintf(&g.out, "\tmovzx %s, %s\n", r32, r8)
+		}
+	case 16:
+		if t.Signed {
+			fmt.Fprintf(&g.out, "\tmovsx %s, %s\n", r64, r16)
+		} else {
+			fmt.Fprintf(&g.out, "\tmovzx %s, %s\n", r32, r16)
+		}
+	case 32:
+		if t.Signed {
+			fmt.Fprintf(&g.out, "\tmovsxd %s, %s\n", r64, r32)
+		} else {
+			fmt.Fprintf(&g.out, "\tmov %s, %s\n", r32, r32)
+		}
+	}
+}
+
 func (g *x64Gen) emitBinary(in *core.Instr) error {
 	if len(in.Args) != 2 || in.Result == nil {
 		return fmt.Errorf("binary %s malformed", in.Op)
+	}
+	// Direct-destination integer ALU: compute in the result's allocated GPR
+	// instead of materializing in rax and copying the result out. Common loop
+	// increments become `add rN, 1; movsxd rN, rNd`.
+	if in.Result.Type != nil && in.Result.Type.IsInt() {
+		if dst := g.regAlloc.colorOf(in.Result); dst != "" && gpr32Names[dst] != "" {
+			var alu string
+			switch in.Op {
+			case core.OpAdd:
+				alu = "add"
+			case core.OpSub:
+				alu = "sub"
+			case core.OpMul:
+				alu = "imul"
+			case core.OpAnd:
+				alu = "and"
+			case core.OpOr:
+				alu = "or"
+			case core.OpXor:
+				alu = "xor"
+			}
+			if alu != "" {
+				imm, hasImm := g.immOperand(in.Args[1])
+				r1 := g.gprOf(in.Args[1])
+				captured := ""
+				if r1 == dst {
+					if err := g.loadVal(in.Args[1], "rax"); err != nil {
+						return err
+					}
+					captured = "rax"
+				}
+				if err := g.loadVal(in.Args[0], dst); err != nil {
+					return err
+				}
+				switch {
+				case hasImm:
+					fmt.Fprintf(&g.out, "\t%s %s, %d\n", alu, dst, imm)
+				case captured != "":
+					fmt.Fprintf(&g.out, "\t%s %s, %s\n", alu, dst, captured)
+				case r1 != "" && r1 != dst:
+					fmt.Fprintf(&g.out, "\t%s %s, %s\n", alu, dst, r1)
+				default:
+					if err := g.loadVal(in.Args[1], "rax"); err != nil {
+						return err
+					}
+					fmt.Fprintf(&g.out, "\t%s %s, rax\n", alu, dst)
+				}
+				g.canonReg(in.Result.Type, dst)
+				return nil
+			}
+		}
 	}
 	imm, hasImm := g.immOperand(in.Args[1])
 	var immOp string
@@ -1316,16 +1438,39 @@ func (g *x64Gen) emitFCmp(in *core.Instr) error {
 	return g.storeResult(in, "rax")
 }
 
+func (g *x64Gen) gprOf(v *core.Value) string {
+	if loc, ok, err := g.valueLoc(v); err == nil && ok && loc.kind == coreLocGPR {
+		return loc.name
+	}
+	return ""
+}
+
 func (g *x64Gen) emitICmp(in *core.Instr) error {
 	if len(in.Args) != 2 || in.Result == nil {
 		return fmt.Errorf("icmp malformed")
 	}
-	if err := g.loadVal(in.Args[0], "rax"); err != nil {
-		return err
-	}
-	if imm, ok := g.immOperand(in.Args[1]); ok {
+	r0 := g.gprOf(in.Args[0])
+	r1 := g.gprOf(in.Args[1])
+	imm, hasImm := g.immOperand(in.Args[1])
+	switch {
+	case r0 != "" && hasImm:
+		fmt.Fprintf(&g.out, "\tcmp %s, %d\n", r0, imm)
+	case r0 != "" && r1 != "":
+		fmt.Fprintf(&g.out, "\tcmp %s, %s\n", r0, r1)
+	case r0 != "":
+		if err := g.loadVal(in.Args[1], "rcx"); err != nil {
+			return err
+		}
+		fmt.Fprintf(&g.out, "\tcmp %s, rcx\n", r0)
+	case hasImm:
+		if err := g.loadVal(in.Args[0], "rax"); err != nil {
+			return err
+		}
 		fmt.Fprintf(&g.out, "\tcmp rax, %d\n", imm)
-	} else {
+	default:
+		if err := g.loadVal(in.Args[0], "rax"); err != nil {
+			return err
+		}
 		if err := g.loadVal(in.Args[1], "rcx"); err != nil {
 			return err
 		}
