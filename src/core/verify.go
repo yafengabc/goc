@@ -216,7 +216,7 @@ func isPow2(n int) bool { return n > 0 && n&(n-1) == 0 }
 
 func opHasResult(op Opcode) bool {
 	switch op {
-	case OpBr, OpCondBr, OpSwitch, OpRet, OpUnreachable, OpStore:
+	case OpBr, OpCondBr, OpSwitch, OpRet, OpUnreachable, OpStore, OpInlineAsm:
 		return false
 	case OpCall:
 		return true // checked per-call (void calls have no result)
@@ -845,6 +845,22 @@ func verifyInstr(m *Module, fn *Function, b *Block, in *Instr, blocks map[*Block
 			return fmt.Errorf("va_start is only valid in a variadic function")
 		}
 		return checkResult(PtrTo(I8))
+	case OpInlineAsm:
+		if in.Result != nil {
+			return fmt.Errorf("inline_asm must not have a result")
+		}
+		if len(in.AsmNames) != len(args) {
+			return fmt.Errorf("inline_asm has %d binding names for %d pointers", len(in.AsmNames), len(args))
+		}
+		for i, a := range args {
+			if a == nil || a.Type == nil || !a.Type.IsPtr() {
+				return fmt.Errorf("inline_asm binding %d is not a pointer", i)
+			}
+			if in.AsmNames[i] == "" {
+				return fmt.Errorf("inline_asm binding %d has an empty name", i)
+			}
+		}
+		return nil
 	case OpPhi:
 		// Dominance and incoming edges checked in verifyPhi.
 		if in.Result == nil || in.Result.Type.IsVoid() {

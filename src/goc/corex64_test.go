@@ -1068,6 +1068,85 @@ int main(void) {
 	}
 }
 
+func TestCoreX64VariadicAggregateFixedAndReturn(t *testing.T) {
+	src := `
+struct P { int x; int y; };
+struct Q { int x; int y; int z; };
+int sump(struct P base, int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    int s = base.x * 10 + base.y;
+    for (int i = 0; i < n; i++) s += va_arg(ap, int);
+    va_end(ap);
+    return s;
+}
+struct P makep(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    struct P p;
+    p.x = va_arg(ap, int) + n;
+    p.y = va_arg(ap, int);
+    va_end(ap);
+    return p;
+}
+struct Q makeq(struct Q base, int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    struct Q q;
+    q.x = base.x + va_arg(ap, int);
+    q.y = base.y + va_arg(ap, int);
+    q.z = base.z + n;
+    base.x = 99;
+    va_end(ap);
+    return q;
+}
+int main(void) {
+    struct P b = {1, 2};
+    int s = sump(b, 3, 4, 5, 6);
+    int (*sfp)(struct P, int, ...) = sump;
+    int s2 = sfp(b, 3, 4, 5, 6);
+    struct P p = makep(10, 7, 8);
+    struct P (*pfp)(int, ...) = makep;
+    struct P p2 = pfp(10, 7, 8);
+    struct Q bq = {1, 2, 3};
+    struct Q q = makeq(bq, 10, 4, 5);
+    struct Q (*qfp)(struct Q, int, ...) = makeq;
+    struct Q q2 = qfp(bq, 10, 4, 5);
+    int ok = s == 27 && s2 == 27 &&
+             p.x == 17 && p.y == 8 && p2.x == 17 && p2.y == 8 &&
+             q.x == 5 && q.y == 7 && q.z == 13 &&
+             q2.x == 5 && q2.y == 7 && q2.z == 13 &&
+             b.x == 1 && b.y == 2 && bq.x == 1 && bq.z == 3;
+    return ok ? 42 : 7;
+}`
+	coreRunExit(t, src, 42)
+	if runtime.GOOS == "windows" {
+		if got := linkCoreObjectsAndExit(t, src); got != 42 {
+			t.Fatalf("object variadic aggregate ABI exit = %d, want 42", got)
+		}
+	}
+}
+
+func TestCoreX64ImportedAggregateVariadicAddress(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Win32 DLL address test is Windows-only")
+	}
+	// wsprintfA is only used as an addressable imported symbol here; the
+	// prototype exercises the variadic aggregate signature lowering and the
+	// IAT thunk path without calling the mismatched target.
+	src := `
+struct P { int x; int y; };
+extern struct P wsprintfA(int n, ...), user32;
+int main(void) {
+    struct P (*fp)(int, ...) = wsprintfA;
+    return fp != 0 ? 42 : 1;
+}`
+	coreRunExit(t, src, 42)
+	if got := linkCoreObjectsAndExit(t, src); got != 42 {
+		t.Fatalf("object imported variadic aggregate address exit = %d, want 42", got)
+	}
+}
+
 func TestCoreX64ExternalVariadicFloat(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Win32 DLL variadic call is Windows-only")
@@ -1094,6 +1173,42 @@ int main(void) {
 	coreRunExit(t, src, 7)
 	if got := linkCoreObjectsAndExit(t, src); got != 7 {
 		t.Fatalf("object external variadic float exit = %d, want 7", got)
+	}
+}
+
+func TestCoreX64InlineAsm(t *testing.T) {
+	src := `
+int g;
+int addasm(int a, int b) {
+    int x = a;
+    __asm {
+        mov eax, x
+        add eax, b
+        mov x, eax
+    }
+    return x;
+}
+int main(void) {
+    int x;
+    __asm {
+        mov eax, 40
+        mov x, eax
+    }
+    x += 2;
+    __asm {
+        mov eax, x
+        mov g, eax
+    }
+    __asm {
+        mov eax, g
+        add eax, 1
+        mov g, eax
+    }
+    return addasm(g, 0);
+}`
+	coreRunExit(t, src, 43)
+	if got := linkCoreObjectsAndExit(t, src); got != 43 {
+		t.Fatalf("object inline asm exit = %d, want 43", got)
 	}
 }
 

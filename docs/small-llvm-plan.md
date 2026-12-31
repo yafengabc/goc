@@ -102,11 +102,10 @@ C AST (goc/frontend)
   - if/switch/while/for/do-while、break/continue、return、直接函数调用（含递归）
   - 外部函数原型自动转为 core `declare func`
   - `GenCoreModule(prog, linux)` + `goc -emit-core-ir`（/`--emit-core-ir`）文本输出
-  - 明确拒绝：Linux x86-64 的 long double（需 x87 后端）、内联汇编、
-    取导入 DLL 变参聚合函数的地址（goto/label、varargs/stdarg、基础
-    struct/union（含 bit-field）、窄/宽字符串、float/double、外部 DLL 聚合按值
-    ABI、导入 DLL 聚合函数地址 wrapper 与 Windows MSVC 语义的 long double
-    已支持）
+  - 明确拒绝：Linux x86-64 的 long double（需 x87 后端）等未列出的特性
+    （goto/label、varargs/stdarg、聚合可变实参、内联汇编、基础 struct/union
+    （含 bit-field）、窄/宽字符串、float/double、外部 DLL 聚合按值 ABI、
+    导入 DLL 聚合/变参聚合函数地址与 Windows MSVC 语义的 long double 已支持）
   - `src/goc/coregen_test.go` 覆盖简单调用/if、循环/数组/指针、globals/外部声明/
     递归、逻辑短路/三目、零初始化指针，并验证旧 goc 路径仍可工作。
 - **M1 之后的下一步**：把 `coregen` 接入新的 x64 后端（M2），在此之前可先扩展
@@ -498,9 +497,11 @@ __goc_iat_thunk_GetCurrentProcessId:
 
 ## M2 C 语言特性：可变参数与 stdarg
 
-- 内部可变参数 ABI：可变参数函数的所有实参（含命名参数与尾部可变参数）都占一个
-  原始 8 字节 GP/栈槽；Win64 的 home space 与栈实参在 `[rbp+16+8*i]` 天然连续，
-  函数序言把 rcx/rdx/r8/r9 全部溢出到 home space，再按槽位装入命名参数。
+- 可变参数函数统一采用 Win64 变参 ABI（内部与导入 DLL 一致）：位置 0..3 的参数
+  按 GP/XMM 位置传递，浮点实参同时在 XMM 与对应 GP 中复制位型；第 5+ 个参数在
+  home space 之后的栈槽；函数序言把 rcx/rdx/r8/r9 溢出到 home space，连续 8 字节槽
+  组成 va_list 游标数组。聚合固定参数/返回按 Win64 聚合规则（1/2/4/8 字节原始
+  整数载体，更大用指针 / 隐藏 sret）。
 - core IR 新增 `OpVaStart`（结果 `*i8`，仅允许在 variadic 函数中）：返回首个可变
   参数槽地址 `rbp+16+8*len(fn.Params)`，自动计入隐藏 sret 参数。
 - coregen 实现 `va_start`/`va_end`/`va_copy` 编译器内建与 `va_arg(ap, T)`：
@@ -510,12 +511,13 @@ __goc_iat_thunk_GetCurrentProcessId:
     整型提升为 `int`（按源类型符号/零扩展）。
   - `va_copy` 直接内建时先读源再写目标；Windows `<stdarg.h>` 下宏展开为指针赋值。
   - `va_arg`/`va_start` 在非可变参数函数中明确报错；聚合类型可变实参见后续章节。
-- x64 内部变参调用用 GP/栈原始 8 字节槽传递；导入 DLL 变参调用的浮点实参规则
-  见后续“导入 DLL 浮点可变参数 ABI”章节。
+- x64 内部与导入 DLL 变参调用共用同一 Win64 变参路径；浮点实参规则见后续
+  “导入 DLL 浮点可变参数 ABI”章节。
 - 测试：core 校验 `va_start` IR 与非可变函数拒绝；coregen 校验变参函数 IR、
   `va_copy` 拒绝；x64 在 PE 可执行与 COFF 对象路径运行包含 7 个实参跨栈、
   有符号/无符号窄类型提升、float->double 提升、指针 va_arg、va_copy、固定 float
-  命名参数、函数指针间接变参调用，退出码 136。
+  命名参数、函数指针间接变参调用，退出码 136；并覆盖变参聚合固定参数/返回和
+  导入 DLL 变参聚合函数地址，退出码 42。
 
 ## M2 C 语言特性：外部 DLL 聚合按值 Win64 ABI
 
@@ -526,8 +528,10 @@ __goc_iat_thunk_GetCurrentProcessId:
     `u8/u16/u32/u64` 从 RAX 接收，再写回调用方聚合临时对象。
   - 其他大小（如 12 字节 struct）按指针传递调用方副本；返回使用隐藏首参数
     `__sret` 指针并返回 void，自动计入固定参数位置。
-- 内部 goc 函数、无 DLL 提示的跨单元声明和函数指针仍使用内部“指针副本 +
-  sret”ABI；导入 DLL 的聚合函数地址通过内部 ABI wrapper 桥接，见下一节。
+- 非可变参数内部 goc 函数、无 DLL 提示的跨单元声明和函数指针仍使用内部“指针副本
+  + sret”ABI；可变参数函数与导入 DLL 共用 Win64 聚合/变参 ABI。非变参导入 DLL
+  聚合函数地址通过内部 ABI wrapper 桥接，变参导入 DLL 聚合函数地址直接使用
+  IAT thunk，见下一节。
 - 测试：coregen 校验 1/2/4/8 字节返回载体、大聚合指针参数与隐藏 sret 声明及
   IR 调用形态；x64 在 PE 可执行与 COFF 对象路径实际调用 user32 `PtInRect`
   （POINT 8 字节按值参数）和 kernel32 `GetLargestConsoleWindowSize`（COORD
@@ -542,17 +546,18 @@ __goc_iat_thunk_GetCurrentProcessId:
   - wrapper 体内调用真实 Win64 降低签名的 DLL 函数：小聚合参数从指针 load
     `u8/u16/u32/u64` 载体，大聚合直接转发指针；大聚合返回转发隐藏 sret 指针，
     小聚合返回从 RAX 载体 store 回调用方 sret 临时对象；标量参数/返回直接转发。
-  - 导入变参函数若带聚合按值签名，取地址仍明确报错（无法在 wrapper 内转发未知
-    数量/类型的可变实参）。
-- 函数标识符/`&func` 与全局函数指针初值在需要时解析到该 wrapper；直接调用仍走
-  原始导入声明，不额外绕行 wrapper。
+  - 变参导入 DLL 函数带聚合按值签名时不再需要 wrapper：内部变参函数已统一为
+    Win64 聚合/变参 ABI，函数指针类型与导入声明直接一致，取地址走普通 IAT thunk。
+- 函数标识符/`&func` 与全局函数指针初值在需要时解析到该 wrapper（非变参）或直接
+  解析到导入函数（变参）；直接调用仍走原始导入声明。
 - 测试：coregen 校验 wrapper 内部签名与 DLL 调用/小聚合 store 形态，以及变参聚合
-  地址拒绝；x64 在 PE 与 COFF 对象路径通过函数指针调用 `PtInRect`（小聚合参数）
-  和 `GetLargestConsoleWindowSize`（小聚合返回）wrapper，结果 7 / 42。
+  导入函数地址不使用 wrapper；x64 在 PE 与 COFF 对象路径通过函数指针调用
+  `PtInRect`（小聚合参数）和 `GetLargestConsoleWindowSize`（小聚合返回）wrapper
+  （结果 7 / 42），并验证变参聚合导入函数地址加载（结果 42）。
 
 ## M2 C 语言特性：导入 DLL 浮点可变参数 ABI
 
-- 导入 DLL 的可变参数调用改用真实 MSVC x64 规则（与内部变参 ABI 分开）：
+- 可变参数调用（内部与导入 DLL 统一）使用真实 MSVC x64 规则：
   - 位置 0..3 的浮点实参放入对应 `xmm0..xmm3`，同时把相同位型复制到对应的
     `rcx/rdx/r8/r9`，使被调 DLL 可以把 home space 溢出成连续 8 字节槽并用
     `char*` va_list 顺序遍历；整数/指针实参仍只进对应 GP 槽。
@@ -567,16 +572,33 @@ __goc_iat_thunk_GetCurrentProcessId:
 
 ## M2 C 语言特性：聚合类型可变实参
 
-- 内部可变参数调用：聚合实参先复制到调用方临时对象，8 字节槽内传递该临时对象
-  指针；`va_arg(ap, struct/union)` 从槽读取指针（`inttoptr` 到 `*aggregate`），
-  把字节复制到被调方新临时对象并作为聚合表达式地址返回，调用方原对象不受被调修改
-  影响。
-- 导入 DLL 可变参数调用按 Win64 聚合规则传递：大小 1/2/4/8 字节的聚合在槽内传
-  原始整数载体（`load u8/u16/u32/u64`），更大的聚合传调用方副本指针；被调 DLL
-  按 MSVC 约定用 `va_arg` 读取。
+- 可变参数聚合统一按 Win64 规则传递：大小 1/2/4/8 字节的聚合在 8 字节槽内传原始
+  整数载体（`load u8/u16/u32/u64`），更大的聚合传调用方临时对象副本指针。
+- `va_arg(ap, struct/union)`：小聚合把槽内原始整数位 `trunc`/`bitcast` 存入新
+  临时对象；大聚合从槽读取指针（`inttoptr` 到 `*aggregate`）并拷贝字节到新临时
+  对象，调用方原对象不受被调修改影响。
 - 测试：coregen 校验内部/DLL 聚合可变调用 IR（`inttoptr`、`load u64`、DLL 声明
   与调用）；x64 在 PE 可执行和 COFF 对象路径运行 8 字节 P 与 12 字节 Q 的
   直接及函数指针间接变参调用，校验值、调用方对象隔离及修改后结果，退出码 42。
+
+## M2 C 语言特性：内联汇编
+
+- core IR 新增 `OpInlineAsm`：`Instr.Asm` 保存原始 `__asm { ... }` 文本，
+  `Instr.AsmNames` 与 `Instr.Args` 平行记录被引用 C 变量的名字与存储指针；
+  printer 输出 `inline_asm "..." (name=%ptr, ...)`；verifier 要求无结果、绑定名与
+  指针数量一致且每个绑定是指针。
+- coregen 扫描 asm 文本中的候选 C 标识符（跳过字符串、注释、`label:`、`x[...]`、
+  `.L`/`$`/`@` 前后缀和保留汇编字），只把当前作用域可见局部/参数/全局/static
+  局部名字绑定到其存储地址；无法栈寻址的变量（如非变参聚合参数直接绑定的指针
+  形参）明确报错；未绑定单词原样留给汇编器（寄存器、助记符、符号）。
+- mem2reg 自动把出现在 `OpInlineAsm` 绑定 args 中的 alloca 视为逃逸，保留为栈对象，
+  避免被提升后 asm 读写失效。
+- x64 后端把绑定渲染为 `[rbpN]`（alloca 帧对象）或 `[rip+G_x]`/`G_x`（全局/static），
+  在行内重写变量名并保留 `[x]` 形式、字符串/注释/标签；原始汇编按指令顺序输出，
+  其余 SSA 值仍存栈槽，不被 asm 寄存器 clobber 影响。
+- 测试：core 验证 IR 打印/非指针绑定拒绝；coregen 校验绑定名与 IR；x64 在 PE 与
+  COFF 对象路径运行局部变量、参数、全局变量读写与跨函数调用的 `__asm` 块，
+  退出码 43。
 
 ## 9. 风险与控制
 

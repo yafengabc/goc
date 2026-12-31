@@ -777,6 +777,8 @@ func (g *x64Gen) emitInstr(fn *core.Function, b *core.Block, in *core.Instr) err
 		// hidden sret pointer if present) in the contiguous home/stack area.
 		fmt.Fprintf(&g.out, "\tlea rax, [rbp+%d]\n", 16+8*len(g.curFn.Params))
 		return g.storeResult(in, "rax")
+	case core.OpInlineAsm:
+		return g.emitInlineAsm(in)
 	case core.OpLoad:
 		return g.emitLoad(in)
 	case core.OpStore:
@@ -1286,7 +1288,6 @@ func (g *x64Gen) emitCall(in *core.Instr) error {
 		calleeType = in.Indirect.Type.Elem
 	}
 	variadic := calleeType != nil && calleeType.Variadic
-	dllVariadic := variadic && in.Callee != nil && in.Callee.External && in.Callee.ImportLibrary != ""
 	// Win64 ABI: argument positions 0..3 use rcx/rdx/r8/r9 for integer or
 	// pointer arguments, or xmm0..xmm3 for float/double arguments; arguments
 	// from position 4 onward live above the 32-byte home space at
@@ -1299,12 +1300,13 @@ func (g *x64Gen) emitCall(in *core.Instr) error {
 	argRegs := []string{"rcx", "rdx", "r8", "r9"}
 	xmmArgRegs := []string{"xmm0", "xmm1", "xmm2", "xmm3"}
 	fmt.Fprintf(&g.out, "\tsub rsp, %d\n", callAlloc)
-	if dllVariadic {
-		// Real MSVC x64 variadic call for imported DLL functions: stack args
-		// use the normal 8-byte slots (float varargs are promoted to double),
-		// register float args go in XMMn and are duplicated bit-for-bit into
-		// the matching GP register so the callee can walk the contiguous
-		// home-space slot array with its char* va_list cursor.
+	if variadic {
+		// Win64 variadic call (shared by internal variadic functions and
+		// imported DLLs): stack args use the normal 8-byte slots (float
+		// varargs are promoted to double), register float args go in XMMn and
+		// are duplicated bit-for-bit into the matching GP register so the
+		// callee can walk the contiguous home-space slot array with its char*
+		// va_list cursor.
 		for i := 4; i < len(in.Args); i++ {
 			a := in.Args[i]
 			slot := 32 + 8*(i-4)
@@ -1339,23 +1341,6 @@ func (g *x64Gen) emitCall(in *core.Instr) error {
 					return err
 				}
 				continue
-			}
-			if err := g.loadVal(a, argRegs[i]); err != nil {
-				return err
-			}
-		}
-	} else if variadic {
-		// Internal variadic ABI: every argument occupies one raw 8-byte GP or
-		// stack slot matching our callee's contiguous save area.
-		for i := 4; i < len(in.Args); i++ {
-			if err := g.loadVal(in.Args[i], "rax"); err != nil {
-				return err
-			}
-			fmt.Fprintf(&g.out, "\tmov [rsp+%d], rax\n", 32+8*(i-4))
-		}
-		for i, a := range in.Args {
-			if i >= len(argRegs) {
-				break
 			}
 			if err := g.loadVal(a, argRegs[i]); err != nil {
 				return err
@@ -1416,6 +1401,151 @@ func (g *x64Gen) emitCall(in *core.Instr) error {
 
 // emitPhiCopies materializes the incoming values of every phi in toBlock on
 // the edge fromBlock. Parallel-copy cycles are broken with tempSlot.
+// coreAsmBinding renders the full memory operand and inside-bracket base for
+// one inline-asm variable binding: locals/parameters are frame objects from
+// OpAlloca, while globals/static locals are rip-relative data symbols.
+func (g *x64Gen) coreAsmBinding(v *core.Value) (full, bare string, err error) {
+	if v == nil {
+		return "", "", fmt.Errorf("nil inline asm binding")
+	}
+	if v.Kind == core.VGlobal {
+		if v.Global == nil {
+			return "", "", fmt.Errorf("inline asm global binding without global")
+		}
+		label := g.glbLabel(v.Global.Name)
+		if v.Offset != 0 {
+			if v.Offset > 0 {
+				label = fmt.Sprintf("%s+%d", label, v.Offset)
+			} else {
+				label = fmt.Sprintf("%s%d", label, v.Offset)
+			}
+		}
+		return "[rip+" + label + "]", label, nil
+	}
+	if v.Def != nil && v.Def.Op == core.OpAlloca {
+		off, ok := g.objOff[v.Def]
+		if !ok {
+			return "", "", fmt.Errorf("inline asm binding alloca has no frame object")
+		}
+		bare = fmt.Sprintf("rbp%+d", off)
+		return "[" + bare + "]", bare, nil
+	}
+	return "", "", fmt.Errorf("inline asm binding %s is not a stack object or global", v)
+}
+
+func (g *x64Gen) emitInlineAsm(in *core.Instr) error {
+	type binding struct{ full, bare string }
+	binds := map[string]binding{}
+	for i, name := range in.AsmNames {
+		if i >= len(in.Args) {
+			return fmt.Errorf("inline asm binding %q has no pointer", name)
+		}
+		full, bare, err := g.coreAsmBinding(in.Args[i])
+		if err != nil {
+			return err
+		}
+		binds[name] = binding{full: full, bare: bare}
+	}
+	resolve := func(word string, inBracket bool) (string, bool) {
+		if asmReserved[word] {
+			return "", false
+		}
+		b, ok := binds[word]
+		if !ok {
+			return "", false
+		}
+		if inBracket {
+			return b.bare, true
+		}
+		return b.full, true
+	}
+	for _, ln := range strings.Split(in.Asm, "\n") {
+		g.out.WriteString(bindCoreAsmLine(ln, resolve))
+		g.out.WriteByte('\n')
+	}
+	return nil
+}
+
+// bindCoreAsmLine rewrites C variable identifiers in one raw inline-assembly
+// line using resolve, skipping strings, comments, label definitions and
+// array-style references.
+func bindCoreAsmLine(ln string, resolve func(string, bool) (string, bool)) string {
+	t := strings.TrimLeft(ln, " \t")
+	if strings.HasPrefix(t, "#") {
+		return ln
+	}
+	var out strings.Builder
+	inBracket := false
+	for i := 0; i < len(ln); {
+		ch := ln[i]
+		if ch == '"' || ch == '\'' {
+			j := i + 1
+			for j < len(ln) {
+				if ln[j] == '\\' && j+1 < len(ln) {
+					j += 2
+					continue
+				}
+				if ln[j] == ch {
+					j++
+					break
+				}
+				j++
+			}
+			out.WriteString(ln[i:j])
+			i = j
+			continue
+		}
+		if ch == ';' || (ch == '/' && i+1 < len(ln) && ln[i+1] == '/') {
+			out.WriteString(ln[i:])
+			break
+		}
+		if ch == '[' {
+			inBracket = true
+			out.WriteByte(ch)
+			i++
+			continue
+		}
+		if ch == ']' {
+			inBracket = false
+			out.WriteByte(ch)
+			i++
+			continue
+		}
+		if isAsmIdentStart(ch) || (ch >= '0' && ch <= '9') {
+			j := i + 1
+			for j < len(ln) && isAsmIdentByte(ln[j]) {
+				j++
+			}
+			word := ln[i:j]
+			if ch >= '0' && ch <= '9' {
+				out.WriteString(word)
+				i = j
+				continue
+			}
+			if j < len(ln) && (ln[j] == ':' || ln[j] == '[') {
+				out.WriteString(word)
+				i = j
+				continue
+			}
+			if i > 0 && (ln[i-1] == '.' || ln[i-1] == '$' || ln[i-1] == '@') {
+				out.WriteString(word)
+				i = j
+				continue
+			}
+			if rep, ok := resolve(word, inBracket); ok {
+				out.WriteString(rep)
+			} else {
+				out.WriteString(word)
+			}
+			i = j
+			continue
+		}
+		out.WriteByte(ch)
+		i++
+	}
+	return out.String()
+}
+
 func (g *x64Gen) emitPhiCopies(fromBlock, toBlock *core.Block) error {
 	if toBlock == nil {
 		return fmt.Errorf("nil branch target")

@@ -216,6 +216,20 @@ func formatInstr(in *Instr) string {
 		return s
 	case OpVaStart:
 		return pre + "va_start"
+	case OpInlineAsm:
+		s := fmt.Sprintf("%sinline_asm %q", pre, in.Asm)
+		if len(in.Args) > 0 {
+			parts := make([]string, len(in.Args))
+			for i := range in.Args {
+				name := ""
+				if i < len(in.AsmNames) {
+					name = in.AsmNames[i]
+				}
+				parts[i] = fmt.Sprintf("%s=%s", name, formatOperand(in.Args[i]))
+			}
+			s += " (" + strings.Join(parts, ", ") + ")"
+		}
+		return s
 	case OpLoad:
 		s := fmt.Sprintf("%sload %s, %s", pre, in.Result.Type, formatOperand(in.Args[0]))
 		if in.Volatile {

@@ -209,6 +209,11 @@ const (
 	// argument slot in the current variadic function's frame argument area.
 	OpVaStart
 
+	// Opaque inline assembly block. Asm holds the raw source lines; Args are
+	// pointers to the storage of C variables named in AsmNames (locals,
+	// parameters, globals/static locals) that the back end must bind.
+	OpInlineAsm
+
 	// SSA/control flow.
 	OpPhi
 	OpSelect
@@ -231,8 +236,9 @@ var opNames = map[Opcode]string{
 	OpSIToFP: "sitofp", OpUIToFP: "uitofp", OpFPToSI: "fptosi", OpFPToUI: "fptoui",
 	OpFPExt: "fpext", OpFPTrunc: "fptrunc",
 	OpAlloca: "alloca", OpLoad: "load", OpStore: "store", OpGEP: "gep",
-	OpVaStart: "va_start",
-	OpPhi:     "phi", OpSelect: "select", OpCall: "call",
+	OpVaStart:   "va_start",
+	OpInlineAsm: "inline_asm",
+	OpPhi:       "phi", OpSelect: "select", OpCall: "call",
 	OpBr: "br", OpCondBr: "condbr", OpSwitch: "switch", OpRet: "ret",
 	OpUnreachable: "unreachable",
 }
@@ -282,6 +288,11 @@ type Instr struct {
 	// call
 	Callee   *Function
 	Indirect *Value // indirect callee when Callee == nil
+
+	// inline assembly: AsmNames[i] names the C variable whose storage pointer
+	// is Args[i] for the raw assembly text in Asm.
+	Asm      string
+	AsmNames []string
 
 	// optional source line / debug hint
 	Line int

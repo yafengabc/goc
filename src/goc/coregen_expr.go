@@ -696,7 +696,7 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 				return nil, nil, err
 			}
 			target := fn
-			if fn.ImportLibrary != "" && funcDeclHasAggregateABI(fd) {
+			if fn.ImportLibrary != "" && funcDeclHasAggregateABI(fd) && !fd.Variadic {
 				w, err := fg.cg.dllAggregateWrapper(fd, fn)
 				if err != nil {
 					return nil, nil, err
@@ -1597,13 +1597,17 @@ func (fg *funcGen) evalCall(x *frontend.Call) (*core.Value, *frontend.Type, erro
 	retType := fd.Ret
 	ft := fn.Type
 	dllABI := fn.External && fn.ImportLibrary != ""
+	// All variadic functions (internal or imported DLL) use the Win64
+	// aggregate lowering; non-variadic internal calls keep the pointer-copy
+	// internal ABI.
+	win64Agg := dllABI || ft.Variadic
 	retAgg := isAggregateFrontendType(retType)
-	// Internal and DLL large-aggregate returns both use a hidden first sret
-	// pointer and a void core return; a DLL small aggregate returns a raw
-	// integer in RAX and is copied back into a caller temporary.
+	// Large-aggregate returns use a hidden first sret pointer and a void core
+	// return; a small Win64 aggregate returns a raw integer in RAX and is
+	// copied back into a caller temporary.
 	hiddenSret := retAgg && ft.Ret != nil && ft.Ret.IsVoid()
 	smallAggRet := retAgg && !hiddenSret
-	if smallAggRet && (!dllABI || ft.Ret == nil || !ft.Ret.IsInt()) {
+	if smallAggRet && (ft.Ret == nil || !ft.Ret.IsInt()) {
 		return nil, nil, fmt.Errorf("call to %s: aggregate return has no raw integer carrier", x.Name)
 	}
 	paramCts := ft.Params
@@ -1629,7 +1633,7 @@ func (fg *funcGen) evalCall(x *frontend.Call) (*core.Value, *frontend.Type, erro
 	for i, ae := range x.Args {
 		if i < len(fd.ParamTypes) && isAggregateFrontendType(fd.ParamTypes[i]) {
 			pc := paramCts[i]
-			if dllABI && pc.IsInt() {
+			if win64Agg && pc.IsInt() {
 				raw, err := fg.dllSmallAggregateArg(ae, fd.ParamTypes[i], pc)
 				if err != nil {
 					return nil, nil, fmt.Errorf("call to %s arg %d: %w", x.Name, i, err)
@@ -1655,7 +1659,7 @@ func (fg *funcGen) evalCall(x *frontend.Call) (*core.Value, *frontend.Type, erro
 			}
 		} else if ft.Variadic {
 			if isAggregateFrontendType(decayType(at)) {
-				v, err = fg.aggregateVarArg(v, at, dllABI)
+				v, err = fg.aggregateVarArg(v, at, win64Agg)
 				if err != nil {
 					return nil, nil, fmt.Errorf("call to %s variadic arg %d: %w", x.Name, i, err)
 				}
@@ -1769,7 +1773,13 @@ func (fg *funcGen) evalIndirectCall(callee frontend.Expr, argExprs []frontend.Ex
 		return nil, nil, fmt.Errorf("cannot resolve indirect call signature")
 	}
 	retType := ftFront.Ret
-	hiddenSret := isAggregateFrontendType(retType)
+	retAgg := isAggregateFrontendType(retType)
+	win64Agg := ftCore.Variadic
+	hiddenSret := retAgg && ftCore.Ret != nil && ftCore.Ret.IsVoid()
+	smallAggRet := retAgg && !hiddenSret
+	if smallAggRet && (!win64Agg || ftCore.Ret == nil || !ftCore.Ret.IsInt()) {
+		return nil, nil, fmt.Errorf("indirect call: aggregate return has no raw integer carrier")
+	}
 	paramCts := ftCore.Params
 	if hiddenSret {
 		if len(paramCts) == 0 {
@@ -1792,7 +1802,16 @@ func (fg *funcGen) evalIndirectCall(callee frontend.Expr, argExprs []frontend.Ex
 	}
 	for i, ae := range argExprs {
 		if i < len(ftFront.Params) && isAggregateFrontendType(ftFront.Params[i]) {
-			tmp, err := fg.aggregateArgTemp(ae, paramCts[i])
+			pc := paramCts[i]
+			if win64Agg && pc.IsInt() {
+				raw, err := fg.dllSmallAggregateArg(ae, ftFront.Params[i], pc)
+				if err != nil {
+					return nil, nil, fmt.Errorf("indirect call arg %d: %w", i, err)
+				}
+				args = append(args, raw)
+				continue
+			}
+			tmp, err := fg.aggregateArgTemp(ae, pc)
 			if err != nil {
 				return nil, nil, fmt.Errorf("indirect call arg %d: %w", i, err)
 			}
@@ -1810,7 +1829,7 @@ func (fg *funcGen) evalIndirectCall(callee frontend.Expr, argExprs []frontend.Ex
 			}
 		} else if ftCore.Variadic {
 			if isAggregateFrontendType(decayType(at)) {
-				v, err = fg.aggregateVarArg(v, at, false)
+				v, err = fg.aggregateVarArg(v, at, win64Agg)
 				if err != nil {
 					return nil, nil, fmt.Errorf("indirect call variadic arg %d: %w", i, err)
 				}
@@ -1827,15 +1846,20 @@ func (fg *funcGen) evalIndirectCall(callee frontend.Expr, argExprs []frontend.Ex
 	if hiddenSret {
 		return sretTmp, retType, nil
 	}
+	if smallAggRet {
+		tmp, err := fg.aggregateFromRawInt(res, retType, ftCore.Ret)
+		if err != nil {
+			return nil, nil, fmt.Errorf("indirect call return: %w", err)
+		}
+		return tmp, retType, nil
+	}
 	return res, retType, nil
 }
 
-// aggregateVarArg lowers an aggregate argument in a variadic position. Our
-// internal variadic ABI passes a pointer to a caller-made copy in the 8-byte
-// slot (va_arg copies from that pointer). Imported DLL variadic calls follow
-// Win64 aggregate rules: 1/2/4/8-byte aggregates travel as raw integer bits in
-// the slot, while larger aggregates pass a pointer to a caller copy.
-func (fg *funcGen) aggregateVarArg(v *core.Value, at *frontend.Type, dllABI bool) (*core.Value, error) {
+// aggregateVarArg lowers an aggregate argument in a variadic position under
+// the Win64 variadic ABI: 1/2/4/8-byte aggregates travel as raw integer bits
+// in the 8-byte slot, while larger aggregates pass a pointer to a caller copy.
+func (fg *funcGen) aggregateVarArg(v *core.Value, at *frontend.Type, win64Agg bool) (*core.Value, error) {
 	at = decayType(at)
 	if !isAggregateFrontendType(at) {
 		return nil, fmt.Errorf("variadic aggregate argument has non-aggregate type")
@@ -1847,7 +1871,7 @@ func (fg *funcGen) aggregateVarArg(v *core.Value, at *frontend.Type, dllABI bool
 	if v == nil || v.Type == nil || !v.Type.IsPtr() || v.Type.Elem == nil || !v.Type.Elem.Equal(ct) {
 		return nil, fmt.Errorf("aggregate variadic argument has unexpected address type")
 	}
-	if dllABI {
+	if win64Agg {
 		raw, small, err := fg.cg.dllRawAggType(ct)
 		if err != nil {
 			return nil, err
@@ -2041,11 +2065,30 @@ func (fg *funcGen) evalVaArg(x *frontend.VaArgExpr) (*core.Value, *frontend.Type
 	fg.b.Store(apAddr, next, 0, false)
 
 	if isAggregateFrontendType(x.Typ) {
-		// Internal variadic aggregates travel as a pointer to a caller copy
-		// in the 8-byte slot; copy the bytes into a fresh callee temporary and
-		// expose that temporary's address as the aggregate expression value.
-		src := fg.b.IntToPtr(raw, core.PtrTo(ct))
+		// Win64 variadic aggregate representation: 1/2/4/8-byte aggregates
+		// live as raw integer bits in the slot; larger aggregates occupy the
+		// slot with a pointer to a caller copy (copy bytes into a fresh
+		// callee temporary and return its address).
+		rawT, small, err := fg.cg.dllRawAggType(ct)
+		if err != nil {
+			return nil, nil, err
+		}
 		tmp := fg.b.Alloca(ct, 0)
+		if small {
+			var bits *core.Value
+			switch {
+			case raw.Type.Equal(rawT):
+				bits = raw
+			case rawT.Bits == 64:
+				bits = fg.b.BitCast(raw, rawT)
+			default:
+				bits = fg.b.Trunc(raw, rawT)
+			}
+			ptr := fg.b.BitCast(tmp, core.PtrTo(rawT))
+			fg.b.Store(ptr, bits, 0, false)
+			return tmp, x.Typ, nil
+		}
+		src := fg.b.IntToPtr(raw, core.PtrTo(ct))
 		if err := fg.emitAggregateCopy(tmp, src, ct); err != nil {
 			return nil, nil, err
 		}

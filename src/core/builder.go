@@ -241,6 +241,30 @@ func (b *Builder) VaStart() *Value {
 	return in.Result
 }
 
+// InlineAsm appends an opaque inline assembly block. names and ptrs are
+// parallel slices: for each name the back end binds references to that C
+// variable to the storage addressed by the corresponding pointer value.
+func (b *Builder) InlineAsm(text string, names []string, ptrs []*Value) *Instr {
+	if len(names) != len(ptrs) {
+		b.fail("inline asm needs one pointer per binding name")
+		return &Instr{Op: OpInlineAsm}
+	}
+	for i, p := range ptrs {
+		if p == nil || p.Type == nil || !p.Type.IsPtr() {
+			b.fail("inline asm binding %q is not a pointer", names[i])
+			return &Instr{Op: OpInlineAsm}
+		}
+	}
+	in := &Instr{
+		Op:       OpInlineAsm,
+		Asm:      text,
+		AsmNames: append([]string(nil), names...),
+		Args:     append([]*Value(nil), ptrs...),
+	}
+	b.append(in)
+	return in
+}
+
 // AllocaAt inserts an alloca at the beginning of block (before any existing
 // terminator, so it dominates the whole function when block is the entry).
 // Coregen uses this to hoist local objects to entry so goto/label control flow

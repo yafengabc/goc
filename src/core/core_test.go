@@ -690,6 +690,31 @@ func TestPassManager(t *testing.T) {
 	}
 }
 
+func TestInlineAsmIR(t *testing.T) {
+	m := NewModule("asm", X86_64Windows())
+	fn, _ := m.NewFunction("f", FuncOf(I32, nil, false), nil)
+	b := NewBuilder(fn)
+	x := b.Alloca(I32, 0)
+	b.Store(x, b.ConstInt(7, I32), 0, false)
+	b.InlineAsm("mov eax, x\nmov x, eax", []string{"x"}, []*Value{x})
+	v := b.Load(x, 0, false)
+	b.Ret(v)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("inline asm verify: %v", err)
+	}
+	text := fn.Dump()
+	if !strings.Contains(text, "inline_asm") || !strings.Contains(text, `"mov eax, x\nmov x, eax"`) || !strings.Contains(text, "x=%") {
+		t.Errorf("inline asm IR dump missing expected content:\n%s", text)
+	}
+	// A binding must point to storage, not a value.
+	f2, _ := m.NewFunction("bad", FuncOf(I32, nil, false), nil)
+	b2 := NewBuilder(f2)
+	b2.InlineAsm("nop", []string{"v"}, []*Value{b2.ConstInt(1, I32)})
+	if b2.Err() == nil || !strings.Contains(b2.Err().Error(), "not a pointer") {
+		t.Errorf("non-pointer inline asm binding error = %v", b2.Err())
+	}
+}
+
 func TestVaStartIR(t *testing.T) {
 	m := NewModule("va", X86_64Windows())
 	fn, _ := m.NewFunction("sum", FuncOf(I32, []*Type{I32}, true), []string{"n"})

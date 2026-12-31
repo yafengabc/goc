@@ -149,10 +149,15 @@ func GenCoreModuleUnit(prog *frontend.Program, linux bool, unit string) (*core.M
 			cur: cg.funcs[fd.Name].Entry,
 		}
 		fg.pushScope()
-		// Hidden sret pointer for aggregate-returning functions.
+		// Hidden sret pointer for aggregate-returning functions whose core
+		// signature returns void (all internal non-variadic aggregates and
+		// large Win64 variadic aggregates). A small Win64 variadic aggregate
+		// return uses the raw integer return register instead.
 		paramOffset := 0
 		cf := cg.funcs[fd.Name]
-		if fd.Ret != nil && (fd.Ret.Kind == frontend.KStruct || fd.Ret.Kind == frontend.KUnion) {
+		retAgg := fd.Ret != nil && (fd.Ret.Kind == frontend.KStruct || fd.Ret.Kind == frontend.KUnion)
+		hasSret := retAgg && cf.Type != nil && cf.Type.Ret != nil && cf.Type.Ret.IsVoid()
+		if hasSret {
 			if len(cf.Params) == 0 {
 				return nil, fmt.Errorf("function @%s: missing sret parameter", fd.Name)
 			}
@@ -160,9 +165,10 @@ func GenCoreModuleUnit(prog *frontend.Program, linux bool, unit string) (*core.M
 			paramOffset = 1
 		}
 		// Materialize scalar parameters into stack slots (the simple,
-		// address-safe lowering; mem2reg can optimize them later). Aggregate
-		// parameters arrive as pointers to caller-made copies and are bound
-		// directly; the callee mutates that private copy.
+		// address-safe lowering; mem2reg can optimize them later). Large
+		// aggregate parameters arrive as pointers to caller-made copies and
+		// are bound directly; small Win64 variadic aggregate parameters arrive
+		// as raw integer bits and are stored into a local aggregate object.
 		for i, pname := range fd.Params {
 			coreIdx := i + paramOffset
 			if coreIdx >= len(cf.Params) {
@@ -174,7 +180,22 @@ func GenCoreModuleUnit(prog *frontend.Program, linux bool, unit string) (*core.M
 				return nil, fmt.Errorf("function @%s param %s: %w", fd.Name, pname, err)
 			}
 			if pt.Kind == frontend.KStruct || pt.Kind == frontend.KUnion {
-				fg.bindVar(pname, &coreVar{typ: pt, ct: ct, addr: cf.Params[coreIdx]})
+				cp := cf.Params[coreIdx]
+				if cp.Type != nil && cp.Type.IsPtr() && cp.Type.Elem != nil && cp.Type.Elem.Kind == core.StructKind {
+					fg.bindVar(pname, &coreVar{typ: pt, ct: ct, addr: cp})
+					continue
+				}
+				raw, small, err := cg.dllRawAggType(ct)
+				if err != nil {
+					return nil, fmt.Errorf("function @%s param %s: %w", fd.Name, pname, err)
+				}
+				if !small || cp.Type == nil || !cp.Type.Equal(raw) {
+					return nil, fmt.Errorf("function @%s param %s: unsupported aggregate parameter carrier %s", fd.Name, pname, cp.Type)
+				}
+				addr := fg.b.Alloca(ct, 0)
+				rawPtr := fg.b.BitCast(addr, core.PtrTo(raw))
+				fg.b.Store(rawPtr, cp, 0, false)
+				fg.bindVar(pname, &coreVar{typ: pt, ct: ct, addr: addr})
 				continue
 			}
 			addr := fg.b.Alloca(ct, 0)
@@ -209,6 +230,12 @@ func GenCoreModuleUnit(prog *frontend.Program, linux bool, unit string) (*core.M
 // a void core return. This is applied uniformly to definitions, prototypes,
 // and function-pointer types so calls remain type-consistent.
 func (cg *coreGen) convertFuncSignature(retFT *frontend.Type, paramFT []*frontend.Type, variadic bool) (*core.Type, error) {
+	if variadic {
+		// Variadic functions use the Win64 aggregate/variadic lowering so
+		// internal variadic function pointers and imported DLL variadic
+		// functions share one ABI (no wrapper translation needed).
+		return cg.convertDLLFuncSignature(retFT, paramFT, true)
+	}
 	ret, err := cg.convertType(retFT)
 	if err != nil {
 		return nil, err
@@ -1360,7 +1387,7 @@ func (cg *coreGen) constInit(e frontend.Expr, ct *core.Type) (*core.Value, error
 					return nil, err
 				}
 				target := fn
-				if fn.ImportLibrary != "" && funcDeclHasAggregateABI(fd) {
+				if fn.ImportLibrary != "" && funcDeclHasAggregateABI(fd) && !fd.Variadic {
 					w, err := cg.dllAggregateWrapper(fd, fn)
 					if err != nil {
 						return nil, err

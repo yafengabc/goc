@@ -2,6 +2,8 @@ package compiler
 
 import (
 	"fmt"
+	"sort"
+	"strings"
 
 	"goc/core"
 	"goc/frontend"
@@ -108,9 +110,110 @@ func (fg *funcGen) emitStmt(st frontend.Stmt) error {
 		fg.b.Br(blk)
 		return nil
 	case *frontend.AsmStmt:
-		return fmt.Errorf("inline assembly is not implemented in the core IR")
+		return fg.emitInlineAsm(x)
 	}
 	return fmt.Errorf("unsupported statement %T", st)
+}
+
+// asmReferencedIdents scans an inline assembly block and returns the candidate
+// C identifiers it mentions, skipping strings, comments, label definitions,
+// array-style references and reserved assembler words. The result is sorted
+// for deterministic core IR bindings.
+func asmReferencedIdents(text string) []string {
+	seen := map[string]bool{}
+	for _, ln := range strings.Split(text, "\n") {
+		t := strings.TrimLeft(ln, " \t")
+		if strings.HasPrefix(t, "#") {
+			continue
+		}
+		for i := 0; i < len(ln); {
+			ch := ln[i]
+			if ch == '"' || ch == '\'' {
+				j := i + 1
+				for j < len(ln) {
+					if ln[j] == '\\' && j+1 < len(ln) {
+						j += 2
+						continue
+					}
+					if ln[j] == ch {
+						j++
+						break
+					}
+					j++
+				}
+				i = j
+				continue
+			}
+			if ch == ';' || (ch == '/' && i+1 < len(ln) && ln[i+1] == '/') {
+				break
+			}
+			if isAsmIdentStart(ch) || (ch >= '0' && ch <= '9') {
+				j := i + 1
+				for j < len(ln) && isAsmIdentByte(ln[j]) {
+					j++
+				}
+				word := ln[i:j]
+				if ch >= '0' && ch <= '9' {
+					i = j
+					continue
+				}
+				if j < len(ln) && (ln[j] == ':' || ln[j] == '[') {
+					i = j
+					continue
+				}
+				if i > 0 && (ln[i-1] == '.' || ln[i-1] == '$' || ln[i-1] == '@') {
+					i = j
+					continue
+				}
+				if !asmReserved[word] {
+					seen[word] = true
+				}
+				i = j
+				continue
+			}
+			i++
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for w := range seen {
+		out = append(out, w)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// emitInlineAsm lowers __asm { ... } to OpInlineAsm, binding visible C
+// variables mentioned in the block to their storage pointers. Unbound words
+// are left for the assembler (registers, mnemonics, labels, symbols).
+func (fg *funcGen) emitInlineAsm(x *frontend.AsmStmt) error {
+	if x == nil {
+		return nil
+	}
+	var names []string
+	var vals []*core.Value
+	for _, w := range asmReferencedIdents(x.Text) {
+		if v := fg.lookupVar(w); v != nil {
+			if v.addr == nil {
+				return fmt.Errorf("inline asm variable %q has no storage", w)
+			}
+			ok := v.addr.Kind == core.VGlobal || (v.addr.Def != nil && v.addr.Def.Op == core.OpAlloca)
+			if !ok {
+				return fmt.Errorf("inline asm variable %q is not a stack-addressable object", w)
+			}
+			names = append(names, w)
+			vals = append(vals, v.addr)
+			continue
+		}
+		if g, ok := fg.cg.globals[w]; ok {
+			names = append(names, w)
+			vals = append(vals, fg.b.GlobalAddr(g))
+		}
+	}
+	fg.b.InlineAsm(x.Text, names, vals)
+	if err := fg.b.Err(); err != nil {
+		return err
+	}
+	return nil
 }
 
 func (fg *funcGen) emitLabel(x *frontend.LabelStmt) error {
@@ -863,13 +966,31 @@ func (fg *funcGen) emitReturn(x *frontend.ReturnStmt) error {
 		if !rt.Equal(sct) {
 			return fmt.Errorf("returning incompatible aggregate type")
 		}
-		if fg.sret == nil {
-			return fmt.Errorf("internal: missing sret pointer for aggregate return")
+		if fg.sret != nil {
+			if err := fg.emitAggregateCopy(fg.sret, src, rt); err != nil {
+				return err
+			}
+			fg.b.Ret(nil)
+			return nil
 		}
-		if err := fg.emitAggregateCopy(fg.sret, src, rt); err != nil {
+		// Small Win64 variadic aggregate return: load the raw object bytes
+		// into the integer return register.
+		raw, small, err := fg.cg.dllRawAggType(rt)
+		if err != nil {
 			return err
 		}
-		fg.b.Ret(nil)
+		if !small {
+			return fmt.Errorf("internal: missing sret pointer for aggregate return")
+		}
+		if src == nil || src.Type == nil || !src.Type.IsPtr() || src.Type.Elem == nil || !src.Type.Elem.Equal(rt) {
+			return fmt.Errorf("aggregate return expression has unexpected type")
+		}
+		ptr := fg.b.BitCast(src, core.PtrTo(raw))
+		rawVal := fg.b.Load(ptr, 0, false)
+		if rawVal == nil {
+			return fg.b.Err()
+		}
+		fg.b.Ret(rawVal)
 		return nil
 	}
 	v, vt, err := fg.evalExpr(x.E)

@@ -930,19 +930,63 @@ int main(void) {
 	}
 }
 
-func TestCoreGenRejectsImportedAggregateVariadicAddress(t *testing.T) {
-	prog, err := parseCoreModule(t, `
+func TestCoreGenImportedAggregateVariadicAddress(t *testing.T) {
+	src := `
 struct P { int x; int y; };
 extern struct P getp(int a, ...), user32;
 int main(void) {
     struct P (*fp)(int, ...) = getp;
-    return fp(1).x;
-}`)
-	if err != nil {
-		t.Fatal(err)
+    return fp != 0 ? 42 : 1;
+}`
+	ir := coreIRFor(t, src)
+	if strings.Contains(ir, "__goc_dllagg_") {
+		t.Errorf("variadic imported aggregate function should use Win64 ABI directly, got wrapper:\n%s", ir)
 	}
-	if _, err := GenCoreModule(prog, false); err == nil || !strings.Contains(err.Error(), "variadic") {
-		t.Fatalf("imported aggregate variadic address error = %v", err)
+	for _, want := range []string{
+		`declare func @getp(i32, ...) -> u64 import "user32"`,
+		`@getp`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+}
+
+func TestCoreGenInlineAsm(t *testing.T) {
+	src := `
+int g;
+int addasm(int a, int b) {
+    int x = a;
+    __asm {
+        mov eax, x
+        add eax, b
+        mov x, eax
+    }
+    return x;
+}
+int main(void) {
+    int x;
+    __asm {
+        mov eax, 40
+        mov x, eax
+    }
+    __asm {
+        mov eax, x
+        mov g, eax
+    }
+    return addasm(g, 2);
+}`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`inline_asm`,
+		`b=%`,
+		`x=%`,
+		`g=@g`,
+		`mov eax, 40`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
 	}
 }
 
