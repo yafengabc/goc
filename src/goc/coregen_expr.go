@@ -430,14 +430,22 @@ func (fg *funcGen) evalMemberBase(x *frontend.MemberExpr) (*core.Value, *fronten
 		}
 		return p, pt.Elem, nil
 	}
-	a, bt, err := fg.evalLValue(x.Base)
+	if a, bt, err := fg.evalLValue(x.Base); err == nil {
+		if bt.Kind != frontend.KStruct && bt.Kind != frontend.KUnion {
+			return nil, nil, fmt.Errorf("member access on non-struct/union type")
+		}
+		return a, bt, nil
+	}
+	// Aggregate rvalues (function call results, assignment results) are
+	// represented by the address of a temporary object.
+	v, bt, err := fg.evalExpr(x.Base)
 	if err != nil {
 		return nil, nil, err
 	}
 	if bt.Kind != frontend.KStruct && bt.Kind != frontend.KUnion {
 		return nil, nil, fmt.Errorf("member access on non-struct/union type")
 	}
-	return a, bt, nil
+	return v, bt, nil
 }
 
 func bitfieldMask(w int) uint64 {
@@ -657,12 +665,19 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 		return p, frontend.PtrType(frontend.CharType()), nil
 	case *frontend.Ident:
 		if v := fg.lookupVar(x.Name); v != nil {
+			if v.typ != nil && (v.typ.Kind == frontend.KStruct || v.typ.Kind == frontend.KUnion) {
+				return v.addr, v.typ, nil
+			}
 			val, typ, err := fg.loadLValue(v.addr, v.typ)
 			return val, typ, err
 		}
 		if g, ok := fg.cg.globals[x.Name]; ok {
 			addr := fg.b.GlobalAddr(g)
-			val, typ, err := fg.loadLValue(addr, fg.cg.globalTyp[x.Name])
+			gt := fg.cg.globalTyp[x.Name]
+			if gt != nil && (gt.Kind == frontend.KStruct || gt.Kind == frontend.KUnion) {
+				return addr, gt, nil
+			}
+			val, typ, err := fg.loadLValue(addr, gt)
 			return val, typ, err
 		}
 		if fd := fg.cg.funcDeclFor(x.Name); fd != nil {
@@ -711,6 +726,9 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 			addr, typ, err := fg.evalLValue(x)
 			if err != nil {
 				return nil, nil, err
+			}
+			if typ != nil && (typ.Kind == frontend.KStruct || typ.Kind == frontend.KUnion) {
+				return addr, typ, nil
 			}
 			return fg.loadLValue(addr, typ)
 		case "+":
@@ -910,6 +928,9 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 		if err != nil {
 			return nil, nil, err
 		}
+		if lt != nil && (lt.Kind == frontend.KStruct || lt.Kind == frontend.KUnion) {
+			return addr, lt, nil
+		}
 		return fg.loadLValue(addr, lt)
 	case *frontend.MemberExpr:
 		baseAddr, st, err := fg.evalMemberBase(x)
@@ -924,6 +945,9 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 		faddr := fg.structFieldAddr(baseAddr, idx)
 		if m.BitWidth > 0 {
 			return fg.readBitField(faddr, m)
+		}
+		if m.Type.Kind == frontend.KStruct || m.Type.Kind == frontend.KUnion {
+			return faddr, m.Type, nil
 		}
 		return fg.loadLValue(faddr, m.Type)
 	case *frontend.CondExpr:
@@ -1470,6 +1494,33 @@ func (fg *funcGen) evalCondExpr(x *frontend.CondExpr) (*core.Value, *frontend.Ty
 	return phi.Result, ft, nil
 }
 
+func isAggregateFrontendType(t *frontend.Type) bool {
+	return t != nil && (t.Kind == frontend.KStruct || t.Kind == frontend.KUnion)
+}
+
+// aggregateArgTemp evaluates an aggregate call argument and copies it into a
+// fresh caller-side temporary for the internal by-value ABI.
+func (fg *funcGen) aggregateArgTemp(ae frontend.Expr, paramCore *core.Type) (*core.Value, error) {
+	if paramCore == nil || !paramCore.IsPtr() || paramCore.Elem == nil || paramCore.Elem.Kind != core.StructKind {
+		return nil, fmt.Errorf("internal: aggregate parameter is not a struct pointer")
+	}
+	v, at, err := fg.evalExpr(ae)
+	if err != nil {
+		return nil, err
+	}
+	if !isAggregateFrontendType(at) {
+		return nil, fmt.Errorf("aggregate argument has non-aggregate type")
+	}
+	if v == nil || v.Type == nil || !v.Type.IsPtr() || v.Type.Elem == nil || !v.Type.Elem.Equal(paramCore.Elem) {
+		return nil, fmt.Errorf("aggregate argument type mismatch")
+	}
+	tmp := fg.b.Alloca(paramCore.Elem, 0)
+	if err := fg.emitAggregateCopy(tmp, v, paramCore.Elem); err != nil {
+		return nil, err
+	}
+	return tmp, nil
+}
+
 func (fg *funcGen) evalCall(x *frontend.Call) (*core.Value, *frontend.Type, error) {
 	// A local/global function-pointer variable shadows a same-named function,
 	// exactly as in C; "fp(args)" through such a variable is an indirect call.
@@ -1489,18 +1540,58 @@ func (fg *funcGen) evalCall(x *frontend.Call) (*core.Value, *frontend.Type, erro
 	if err != nil {
 		return nil, nil, err
 	}
-	ft := fn.Type
-	if len(x.Args) < len(ft.Params) || (!ft.Variadic && len(x.Args) != len(ft.Params)) {
-		return nil, nil, fmt.Errorf("call to %s: got %d args, want %d", x.Name, len(x.Args), len(ft.Params))
+	fd := fg.cg.funcDeclFor(x.Name)
+	if fd == nil {
+		return nil, nil, fmt.Errorf("call to undefined function %q", x.Name)
 	}
-	args := make([]*core.Value, 0, len(x.Args))
+	retType := fd.Ret
+	hiddenSret := isAggregateFrontendType(retType)
+	ft := fn.Type
+	if fn.External {
+		if hiddenSret {
+			return nil, nil, fmt.Errorf("external function @%s returning aggregate by value is not implemented", x.Name)
+		}
+		for _, pt := range fd.ParamTypes {
+			if isAggregateFrontendType(pt) {
+				return nil, nil, fmt.Errorf("external function @%s taking aggregate by value is not implemented", x.Name)
+			}
+		}
+	}
+	paramCts := ft.Params
+	if hiddenSret {
+		if len(paramCts) == 0 {
+			return nil, nil, fmt.Errorf("call to %s: missing sret core parameter", x.Name)
+		}
+		paramCts = paramCts[1:]
+	}
+	if len(x.Args) < len(paramCts) || (!ft.Variadic && len(x.Args) != len(paramCts)) {
+		return nil, nil, fmt.Errorf("call to %s: got %d args, want %d", x.Name, len(x.Args), len(paramCts))
+	}
+	args := make([]*core.Value, 0, len(x.Args)+1)
+	var sretTmp *core.Value
+	if hiddenSret {
+		rct, err := fg.cg.convertType(retType)
+		if err != nil {
+			return nil, nil, err
+		}
+		sretTmp = fg.b.Alloca(rct, 0)
+		args = append(args, sretTmp)
+	}
 	for i, ae := range x.Args {
+		if i < len(fd.ParamTypes) && isAggregateFrontendType(fd.ParamTypes[i]) {
+			tmp, err := fg.aggregateArgTemp(ae, paramCts[i])
+			if err != nil {
+				return nil, nil, fmt.Errorf("call to %s arg %d: %w", x.Name, i, err)
+			}
+			args = append(args, tmp)
+			continue
+		}
 		v, at, err := fg.evalExpr(ae)
 		if err != nil {
 			return nil, nil, err
 		}
-		if i < len(ft.Params) {
-			v, err = fg.convertForType(v, at, ft.Params[i])
+		if i < len(paramCts) {
+			v, err = fg.convertForType(v, at, paramCts[i])
 			if err != nil {
 				return nil, nil, fmt.Errorf("call to %s arg %d: %w", x.Name, i, err)
 			}
@@ -1508,18 +1599,8 @@ func (fg *funcGen) evalCall(x *frontend.Call) (*core.Value, *frontend.Type, erro
 		args = append(args, v)
 	}
 	res := fg.b.Call(fn, args...)
-	retType := frontend.VoidType()
-	// Resolve the C return type from the declaration.
-	for _, fd := range fg.cg.prog.Funcs {
-		if fd != nil && fd.Name == x.Name && fd.Body != nil {
-			retType = fd.Ret
-			break
-		}
-	}
-	if retType.Kind == frontend.KVoid {
-		if p, ok := fg.cg.protos[x.Name]; ok && p.Ret != nil {
-			retType = p.Ret
-		}
+	if hiddenSret {
+		return sretTmp, retType, nil
 	}
 	return res, retType, nil
 }
@@ -1539,17 +1620,52 @@ func (fg *funcGen) evalIndirectCall(callee frontend.Expr, argExprs []frontend.Ex
 		return nil, nil, fmt.Errorf("indirect call target has type %s, want function pointer", t)
 	}
 	ftCore := fv.Type.Elem
-	if len(argExprs) < len(ftCore.Params) || (!ftCore.Variadic && len(argExprs) != len(ftCore.Params)) {
-		return nil, nil, fmt.Errorf("indirect call: got %d args, want %d", len(argExprs), len(ftCore.Params))
+	// Resolve the C-level signature from the callee expression's type.
+	ct, err := fg.typeOf(callee)
+	if err != nil {
+		return nil, nil, err
 	}
-	args := make([]*core.Value, 0, len(argExprs))
+	ftFront := frontend.FuncTypeOf(decayType(ct))
+	if ftFront == nil || ftFront.Ret == nil {
+		return nil, nil, fmt.Errorf("cannot resolve indirect call signature")
+	}
+	retType := ftFront.Ret
+	hiddenSret := isAggregateFrontendType(retType)
+	paramCts := ftCore.Params
+	if hiddenSret {
+		if len(paramCts) == 0 {
+			return nil, nil, fmt.Errorf("indirect call: missing sret core parameter")
+		}
+		paramCts = paramCts[1:]
+	}
+	if len(argExprs) < len(paramCts) || (!ftCore.Variadic && len(argExprs) != len(paramCts)) {
+		return nil, nil, fmt.Errorf("indirect call: got %d args, want %d", len(argExprs), len(paramCts))
+	}
+	args := make([]*core.Value, 0, len(argExprs)+1)
+	var sretTmp *core.Value
+	if hiddenSret {
+		rct, err := fg.cg.convertType(retType)
+		if err != nil {
+			return nil, nil, err
+		}
+		sretTmp = fg.b.Alloca(rct, 0)
+		args = append(args, sretTmp)
+	}
 	for i, ae := range argExprs {
+		if i < len(ftFront.Params) && isAggregateFrontendType(ftFront.Params[i]) {
+			tmp, err := fg.aggregateArgTemp(ae, paramCts[i])
+			if err != nil {
+				return nil, nil, fmt.Errorf("indirect call arg %d: %w", i, err)
+			}
+			args = append(args, tmp)
+			continue
+		}
 		v, at, err := fg.evalExpr(ae)
 		if err != nil {
 			return nil, nil, err
 		}
-		if i < len(ftCore.Params) {
-			v, err = fg.convertForType(v, at, ftCore.Params[i])
+		if i < len(paramCts) {
+			v, err = fg.convertForType(v, at, paramCts[i])
 			if err != nil {
 				return nil, nil, fmt.Errorf("indirect call arg %d: %w", i, err)
 			}
@@ -1557,14 +1673,8 @@ func (fg *funcGen) evalIndirectCall(callee frontend.Expr, argExprs []frontend.Ex
 		args = append(args, v)
 	}
 	res := fg.b.CallIndirect(fv, args...)
-	// Resolve the C-level return type for the expression result.
-	ct, err := fg.typeOf(callee)
-	if err != nil {
-		return nil, nil, err
+	if hiddenSret {
+		return sretTmp, retType, nil
 	}
-	ft := frontend.FuncTypeOf(decayType(ct))
-	if ft == nil || ft.Ret == nil {
-		return nil, nil, fmt.Errorf("cannot resolve indirect call signature")
-	}
-	return res, ft.Ret, nil
+	return res, retType, nil
 }

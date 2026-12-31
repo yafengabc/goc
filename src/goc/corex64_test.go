@@ -710,14 +710,37 @@ int main(void) {
 	}
 }
 
-func TestCoreX64RejectsStructByValue(t *testing.T) {
-	prog, err := parseCoreModule(t, `struct P { int x; }; int f(struct P p) { return p.x; } int main(void) { struct P p = {1}; return f(p); }`)
+func TestCoreX64RejectsExternalAggregateByValue(t *testing.T) {
+	prog, err := parseCoreModule(t, `struct P { int x; }; extern int f(struct P p), kernel32; int main(void) { struct P p = {1}; return f(p); }`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mod, err := GenCoreModule(prog, false); err == nil {
-		if _, err := EmitCoreX64(mod); err == nil {
-			t.Fatalf("expected struct-by-value rejection")
+	if mod, err := GenCoreModule(prog, false); err == nil || !strings.Contains(err.Error(), "external function") {
+		t.Fatalf("expected external aggregate ABI rejection, got module=%v err=%v", mod, err)
+	}
+}
+
+func TestCoreX64AggregateByValue(t *testing.T) {
+	src := `
+struct P { int x; int y; };
+struct P make(int a, int b) { struct P p = {a, b}; return p; }
+int sum(struct P p) { p.x += 10; return p.x + p.y; }
+struct P add(struct P a, struct P b) { struct P r = {a.x + b.x, a.y + b.y}; return r; }
+int main(void) {
+    struct P a = {1, 2};
+    struct P b = make(3, 4);
+    struct P c = add(a, b);
+    int s = sum(c);
+    if (c.x != 4 || c.y != 6) return 99;
+    int z = make(5, 6).x;
+    struct P (*fp)(struct P, struct P) = add;
+    struct P d = fp(a, c);
+    return s + c.x + c.y + z + d.y;
+}`
+	coreRunExit(t, src, 43)
+	if runtime.GOOS == "windows" {
+		if got := linkCoreObjectsAndExit(t, src); got != 43 {
+			t.Fatalf("object aggregate by-value exit = %d, want 43", got)
 		}
 	}
 }

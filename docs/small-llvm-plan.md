@@ -356,7 +356,7 @@ __goc_iat_thunk_GetCurrentProcessId:
 - 局部 struct 支持位置/指定 `.field =` 花括号初始化：先递归清零所有标量叶子（含
   嵌套 struct、数组、浮点/指针），再按源顺序写入字段；支持 struct 数组嵌套括号初始化。
 - 零初始化全局/static struct 进入 `.bss`；全局/static struct 花括号常量初始化和
-  struct 整体拷贝赋值见后续章节；struct 按值参数/返回仍明确报错。
+  struct 整体拷贝赋值和按值参数/返回见后续章节。
 - 测试：PE 可执行与 COFF 对象路径运行 `struct Point p = {3,4};`、`->`、全局 struct、
   嵌套 struct/浮点字段和 struct 数组初始化。
 
@@ -386,8 +386,8 @@ __goc_iat_thunk_GetCurrentProcessId:
   （支持第一个成员默认、`.member =` 指定成员）、union 内嵌 struct/数组/浮点字段；
   零初始化全局/static union 进入 `.bss`；union 字节位型在不同成员间按原始字节读写
   （`a.f = 1.0f; a.u == 0x3f800000` 验证通过）。
-- 仍明确限制：union 按值参数/返回和匿名成员提升仍不支持；全局 union 花括号常量
-  初始化和 union 整体拷贝赋值见后续章节。
+- 仍明确限制：匿名成员提升仍不支持；全局 union 花括号常量初始化、union 整体拷贝
+  赋值和按值参数/返回见后续章节。
 - 测试：core union 布局/打印/类型区分；coregen IR 全局 union 和 struct 内嵌 union；
   x64 在 PE 可执行与 COFF 对象路径运行 union 成员重解释、局部/全局/指针访问及
   struct 内嵌 union 初始化。
@@ -424,6 +424,20 @@ __goc_iat_thunk_GetCurrentProcessId:
   位域以及普通字段与位域混排。
 - 测试：core 位域布局/类型区分；coregen IR 校验 lshr/ashr/shl；x64 在 PE 可执行与
   COFF 对象路径运行 3/5/6/10/4/4 位混合结构体读写、复合赋值和自增，结果 341。
+
+## M2 C 语言特性：聚合按值传参 / 返回（core 内部 ABI）
+
+- `coregen` 把 C 函数签名统一转换为内部 core ABI：struct/union 参数变成
+  `*aggregate` 指针，调用方先把实参复制到新的栈临时对象再传地址（保证被调修改参数
+  不影响调用方原对象）；struct/union 返回值变成隐藏首参数 `__sret` 指针（core 函数
+  返回 void），调用方分配临时对象并传入。定义、原型、函数指针类型共用同一转换。
+- 聚合表达式（局部/全局/成员/数组元素/调用结果/赋值结果）在 coregen 层以“对象地址”
+  表示；成员访问、局部初始化、整体赋值、`return` 自动从该地址复制字节。
+- 外部 DLL 函数按值传/返聚合仍明确拒绝（Win64 真实聚合 ABI 与内部 ABI 不同）；
+  函数指针间接调用、递归、聚合参数内部修改隔离均支持。
+- 测试：`make/add/sum` 结构体返回、按值传参、调用结果成员访问
+  `make(5,6).x`、函数指针 `fp(a,c)`，在 PE 可执行和 COFF 对象路径运行并验证
+  调用方对象不被被调修改，结果 43。
 
 ## 9. 风险与控制
 

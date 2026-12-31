@@ -691,6 +691,38 @@ int main(void) {
 	}
 }
 
+func TestCoreGenAggregateByValue(t *testing.T) {
+	src := `
+struct P { int x; int y; };
+struct P make(int a, int b) { struct P p = {a, b}; return p; }
+int sum(struct P p) { p.x += 10; return p.x + p.y; }
+struct P add(struct P a, struct P b) { struct P r = {a.x + b.x, a.y + b.y}; return r; }
+int main(void) {
+    struct P a = {1, 2};
+    struct P b = make(3, 4);
+    struct P c = add(a, b);
+    int s = sum(c);
+    if (c.x != 4 || c.y != 6) return 99;
+    int z = make(5, 6).x;
+    struct P (*fp)(struct P, struct P) = add;
+    struct P d = fp(a, c);
+    return s + c.x + c.y + z + d.y;
+}`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`func @make(*@P {x: i32, y: i32} %__sret, i32 %a, i32 %b) -> void {`,
+		`func @sum(*@P {x: i32, y: i32} %p) -> i32 {`,
+		`func @add(*@P {x: i32, y: i32} %__sret, *@P {x: i32, y: i32} %a, *@P {x: i32, y: i32} %b) -> void {`,
+		`call void @make(`,
+		`call i32 @sum(`,
+		`call void %`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+}
+
 func TestCoreGenExternalImportLibrary(t *testing.T) {
 	src := `
 extern int GetCurrentProcessId(void), kernel32;

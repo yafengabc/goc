@@ -50,6 +50,7 @@ type funcGen struct {
 	scopes      []map[string]*coreVar
 	loops       []coreLoop
 	blockCounts map[string]int
+	sret        *core.Value
 }
 
 // GenCoreModule lowers a checked frontend.Program to a core module.
@@ -104,7 +105,11 @@ func GenCoreModuleUnit(prog *frontend.Program, linux bool, unit string) (*core.M
 		if fd.Storage == "static" && unitPrefix != "" {
 			linkName = "__goc_static_fn_" + unitPrefix + "_" + fd.Name
 		}
-		cf, err := cg.mod.NewFunction(linkName, ft, fd.Params)
+		paramNames := append([]string(nil), fd.Params...)
+		if fd.Ret != nil && (fd.Ret.Kind == frontend.KStruct || fd.Ret.Kind == frontend.KUnion) {
+			paramNames = append([]string{"__sret"}, paramNames...)
+		}
+		cf, err := cg.mod.NewFunction(linkName, ft, paramNames)
 		if err != nil {
 			return nil, err
 		}
@@ -138,10 +143,23 @@ func GenCoreModuleUnit(prog *frontend.Program, linux bool, unit string) (*core.M
 			cur: cg.funcs[fd.Name].Entry,
 		}
 		fg.pushScope()
-		// Materialize parameters into stack slots (the simple, address-safe M1
-		// lowering; mem2reg can optimize them later).
+		// Hidden sret pointer for aggregate-returning functions.
+		paramOffset := 0
+		cf := cg.funcs[fd.Name]
+		if fd.Ret != nil && (fd.Ret.Kind == frontend.KStruct || fd.Ret.Kind == frontend.KUnion) {
+			if len(cf.Params) == 0 {
+				return nil, fmt.Errorf("function @%s: missing sret parameter", fd.Name)
+			}
+			fg.sret = cf.Params[0]
+			paramOffset = 1
+		}
+		// Materialize scalar parameters into stack slots (the simple,
+		// address-safe lowering; mem2reg can optimize them later). Aggregate
+		// parameters arrive as pointers to caller-made copies and are bound
+		// directly; the callee mutates that private copy.
 		for i, pname := range fd.Params {
-			if i >= len(cg.funcs[fd.Name].Params) {
+			coreIdx := i + paramOffset
+			if coreIdx >= len(cf.Params) {
 				break
 			}
 			pt := fd.ParamTypes[i]
@@ -149,8 +167,12 @@ func GenCoreModuleUnit(prog *frontend.Program, linux bool, unit string) (*core.M
 			if err != nil {
 				return nil, fmt.Errorf("function @%s param %s: %w", fd.Name, pname, err)
 			}
+			if pt.Kind == frontend.KStruct || pt.Kind == frontend.KUnion {
+				fg.bindVar(pname, &coreVar{typ: pt, ct: ct, addr: cf.Params[coreIdx]})
+				continue
+			}
 			addr := fg.b.Alloca(ct, 0)
-			fg.b.Store(addr, cg.funcs[fd.Name].Params[i], 0, false)
+			fg.b.Store(addr, cf.Params[coreIdx], 0, false)
 			fg.bindVar(pname, &coreVar{typ: pt, ct: ct, addr: addr})
 		}
 		if err := fg.emitBlockStmts(fd.Body.Stmts, false); err != nil {
@@ -169,20 +191,36 @@ func GenCoreModuleUnit(prog *frontend.Program, linux bool, unit string) (*core.M
 	return cg.mod, nil
 }
 
-func (cg *coreGen) convertFuncType(fd *frontend.FuncDecl) (*core.Type, error) {
-	ret, err := cg.convertType(fd.Ret)
+// convertFuncSignature lowers a C function signature to the core internal ABI:
+// aggregate (struct/union) parameters become pointers to caller-made copies,
+// and an aggregate return becomes a hidden first pointer parameter (sret) with
+// a void core return. This is applied uniformly to definitions, prototypes,
+// and function-pointer types so calls remain type-consistent.
+func (cg *coreGen) convertFuncSignature(retFT *frontend.Type, paramFT []*frontend.Type, variadic bool) (*core.Type, error) {
+	ret, err := cg.convertType(retFT)
 	if err != nil {
 		return nil, err
 	}
-	params := make([]*core.Type, len(fd.ParamTypes))
-	for i, pt := range fd.ParamTypes {
+	var params []*core.Type
+	if ret.Kind == core.StructKind {
+		params = append(params, core.PtrTo(ret))
+		ret = core.VoidType
+	}
+	for _, pt := range paramFT {
 		ct, err := cg.convertType(pt)
 		if err != nil {
-			return nil, fmt.Errorf("parameter %d: %w", i, err)
+			return nil, err
 		}
-		params[i] = ct
+		if ct.Kind == core.StructKind {
+			ct = core.PtrTo(ct)
+		}
+		params = append(params, ct)
 	}
-	return core.FuncOf(ret, params, fd.Variadic), nil
+	return core.FuncOf(ret, params, variadic), nil
+}
+
+func (cg *coreGen) convertFuncType(fd *frontend.FuncDecl) (*core.Type, error) {
+	return cg.convertFuncSignature(fd.Ret, fd.ParamTypes, fd.Variadic)
 }
 
 // convertType maps the M1 C subset onto core scalar/pointer/array/function
@@ -224,21 +262,7 @@ func (cg *coreGen) convertType(t *frontend.Type) (*core.Type, error) {
 		}
 		return core.ArrayOf(elem, int64(t.Len)), nil
 	case frontend.KFunc:
-		// Function types are normally handled via convertFuncType; support a
-		// nested function pointer type when it has no variadic marker.
-		ret, err := cg.convertType(t.Ret)
-		if err != nil {
-			return nil, err
-		}
-		params := make([]*core.Type, len(t.Params))
-		for i, p := range t.Params {
-			pt, err := cg.convertType(p)
-			if err != nil {
-				return nil, err
-			}
-			params[i] = pt
-		}
-		return core.FuncOf(ret, params, t.Variadic), nil
+		return cg.convertFuncSignature(t.Ret, t.Params, t.Variadic)
 	case frontend.KStruct, frontend.KUnion:
 		fields := make([]core.Field, 0, len(t.Members))
 		for _, m := range t.Members {

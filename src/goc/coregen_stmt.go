@@ -282,9 +282,16 @@ func (fg *funcGen) emitAggregateAssign(dstAddr *core.Value, dstType *frontend.Ty
 	if !dct.Equal(rct) {
 		return fmt.Errorf("aggregate assignment between incompatible types")
 	}
-	srcAddr, _, err := fg.evalLValue(rhs)
-	if err != nil {
-		return fmt.Errorf("aggregate copy source must be an lvalue in M1: %w", err)
+	srcAddr, _, lerr := fg.evalLValue(rhs)
+	if lerr != nil {
+		v, rt, err := fg.evalExpr(rhs)
+		if err != nil {
+			return fmt.Errorf("aggregate copy source: %w", err)
+		}
+		if rt == nil || (rt.Kind != frontend.KStruct && rt.Kind != frontend.KUnion) {
+			return fmt.Errorf("aggregate copy source is not an aggregate value")
+		}
+		srcAddr = v
 	}
 	return fg.emitAggregateCopy(dstAddr, srcAddr, dct)
 }
@@ -624,6 +631,34 @@ func (fg *funcGen) emitReturn(x *frontend.ReturnStmt) error {
 	}
 	if x.E == nil {
 		return fmt.Errorf("non-void function returns no value")
+	}
+	if ret.Kind == frontend.KStruct || ret.Kind == frontend.KUnion {
+		rt, err := fg.cg.convertType(ret)
+		if err != nil {
+			return err
+		}
+		src, st, err := fg.evalExpr(x.E)
+		if err != nil {
+			return err
+		}
+		if st == nil || (st.Kind != frontend.KStruct && st.Kind != frontend.KUnion) {
+			return fmt.Errorf("aggregate return expression has non-aggregate type")
+		}
+		sct, err := fg.cg.convertType(st)
+		if err != nil {
+			return err
+		}
+		if !rt.Equal(sct) {
+			return fmt.Errorf("returning incompatible aggregate type")
+		}
+		if fg.sret == nil {
+			return fmt.Errorf("internal: missing sret pointer for aggregate return")
+		}
+		if err := fg.emitAggregateCopy(fg.sret, src, rt); err != nil {
+			return err
+		}
+		fg.b.Ret(nil)
+		return nil
 	}
 	v, vt, err := fg.evalExpr(x.E)
 	if err != nil {
