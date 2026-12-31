@@ -102,8 +102,9 @@ C AST (goc/frontend)
   - if/switch/while/for/do-while、break/continue、return、直接函数调用（含递归）
   - 外部函数原型自动转为 core `declare func`
   - `GenCoreModule(prog, linux)` + `goc -emit-core-ir`（/`--emit-core-ir`）文本输出
-  - 明确拒绝：long double、宽字符串、goto/label、内联汇编、
-    varargs（基础 struct/union（含 bit-field）与 float/double 已支持）
+  - 明确拒绝：Linux x86-64 的 long double（需 x87 后端）、宽字符串、goto/label、
+    内联汇编、varargs（基础 struct/union（含 bit-field）、float/double 与 Windows MSVC
+    语义的 long double 已支持）
   - `src/goc/coregen_test.go` 覆盖简单调用/if、循环/数组/指针、globals/外部声明/
     递归、逻辑短路/三目、零初始化指针，并验证旧 goc 路径仍可工作。
 - **M1 之后的下一步**：把 `coregen` 接入新的 x64 后端（M2），在此之前可先扩展
@@ -364,7 +365,8 @@ __goc_iat_thunk_GetCurrentProcessId:
 - core 新增 `fadd/fsub/fmul/fdiv` 与 `fpext/fptrunc` 指令（验证/打印/builder）。
 - `coregen`：`float -> f32`、`double -> f64`；浮点字面量/负号/全局/static/数组常量；
   算术、比较（IEEE 有序谓词，处理 NaN 的 `==/!=` 基本语义）、条件真假、自增自减、
-  复合赋值；整数↔浮点转换、float↔double 扩展截断；长整型 `long double` 仍明确拒绝。
+  复合赋值；整数↔浮点转换、float↔double 扩展截断；`long double` 在 Windows 按
+  MSVC ABI 降为 `f64`（见后续章节），Linux x86-64 的 x87 80-bit 暂未实现。
 - x64 后端：使用 SSE2 标量指令（`movss/movsd/addss..`、`ucomiss/ucomisd`、`cvtsi2ss/sd`、
   `cvttss2si/sd2si`、`cvtss2sd/cvtsd2ss`）和 XMM 临时寄存器；值槽保存原始浮点位型；
   浮点全局/数组按位写入 `.data`。
@@ -438,6 +440,20 @@ __goc_iat_thunk_GetCurrentProcessId:
 - 测试：`make/add/sum` 结构体返回、按值传参、调用结果成员访问
   `make(5,6).x`、函数指针 `fp(a,c)`，在 PE 可执行和 COFF 对象路径运行并验证
   调用方对象不被被调修改，结果 43。
+
+## M2 C 语言特性：目标相关 long double（Windows MSVC 语义）
+
+- 前端新增 `SetLongDoubleABI(size, align)`；默认仍保持历史 16/16。核心 Windows
+  模式在解析/检查前设置为 8/8，使 `LongDoubleType`、`sizeof`、`_Alignof`、数组
+  步长和结构体布局与 MSVC Windows x64 ABI 一致（`long double == double`）。
+- `coregen` Windows 将 `KLongDouble` 映射为 core `f64`：字面量、算术/比较、转换、
+  全局/数组/结构体字段与函数参数/返回统一使用已有 SSE/XMM 路径；`sizeof` 改为通过
+  core `TargetInfo` 计算，不依赖前端硬编码大小。Linux x86-64 的 long double 明确
+  报“需要 x87 支持”，等待未来 Linux 后端的 x87 80-bit lowering。
+- 测试：coregen 校验 Windows long double IR 全部为 f64、结构体布局为 16 字节
+  （char + padding + f64）且 sizeof(long double)=8；x64 在 PE 可执行与 COFF 对象
+  路径实际运行 long double 字面量、函数参数/返回、全局变量与结构体字段，结果 62；
+  Linux coregen 拒绝路径有明确错误测试。
 
 ## 9. 风险与控制
 

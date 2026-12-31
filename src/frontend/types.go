@@ -95,13 +95,27 @@ type Type struct {
 
 // --- constructors -----------------------------------------------------------
 
-func IntType() *Type                  { return &Type{Kind: KInt, Width: 4, Signed: true} }
-func CharType() *Type                 { return &Type{Kind: KInt, Width: 1, Signed: true, PlainChar: true} }
-func UnsignedType() *Type             { return &Type{Kind: KInt, Width: 4, Signed: false} }
-func UnsignedCharType() *Type         { return &Type{Kind: KInt, Width: 1, Signed: false} }
-func DoubleType() *Type               { return &Type{Kind: KDouble} }
-func FloatType() *Type                { return &Type{Kind: KFloat} }
-func LongDoubleType() *Type           { return &Type{Kind: KLongDouble, Size: 16, Align: 16} }
+func IntType() *Type          { return &Type{Kind: KInt, Width: 4, Signed: true} }
+func CharType() *Type         { return &Type{Kind: KInt, Width: 1, Signed: true, PlainChar: true} }
+func UnsignedType() *Type     { return &Type{Kind: KInt, Width: 4, Signed: false} }
+func UnsignedCharType() *Type { return &Type{Kind: KInt, Width: 1, Signed: false} }
+func DoubleType() *Type       { return &Type{Kind: KDouble} }
+func FloatType() *Type        { return &Type{Kind: KFloat} }
+
+// longDoubleSize/Align are the target ABI layout for long double. The default
+// is the historical goc x87-style 16-byte object; core MSVC-compatible builds
+// set 8/8 (long double == double) before parsing/checking.
+var longDoubleSize, longDoubleAlign = 16, 16
+
+func SetLongDoubleABI(size, align int) {
+	if size > 0 && align > 0 {
+		longDoubleSize, longDoubleAlign = size, align
+	}
+}
+
+func LongDoubleType() *Type {
+	return &Type{Kind: KLongDouble, Size: longDoubleSize, Align: longDoubleAlign}
+}
 func VoidType() *Type                 { return &Type{Kind: KVoid} }
 func PtrType(elem *Type) *Type        { return &Type{Kind: KPtr, Elem: elem} }
 func ArrType(elem *Type, n int) *Type { return &Type{Kind: KArr, Elem: elem, Len: n} }
@@ -148,7 +162,7 @@ func alignOf(t *Type) int {
 	case KFloat:
 		return 4
 	case KLongDouble:
-		return 16
+		return longDoubleAlign
 	case KDouble, KPtr, KFunc:
 		return 8
 	case KArr:
@@ -176,7 +190,7 @@ func sizeOf(t *Type) int {
 	case KFloat:
 		return 4
 	case KLongDouble:
-		return 16
+		return longDoubleSize
 	case KDouble, KPtr, KFunc:
 		return 8
 	case KArr:

@@ -720,6 +720,30 @@ func TestCoreX64RejectsExternalAggregateByValue(t *testing.T) {
 	}
 }
 
+func TestCoreX64LongDoubleMSVC(t *testing.T) {
+	src := `
+struct S { char c; long double d; };
+long double g = 1.5L;
+long double mix(long double a, double b) { return a + b * 2.0; }
+int main(void) {
+    long double x = 1.25L;
+    long double y = 2.5L;
+    if (x + y != 3.75L) return 1;
+    if (sizeof(long double) != 8) return 2;
+    if (sizeof(struct S) != 16) return 3;
+    struct S s;
+    s.c = 'A';
+    s.d = mix(x, y) + g - 1.5L;
+    return (int)(s.d * 10.0);
+}`
+	coreRunExit(t, src, 62)
+	if runtime.GOOS == "windows" {
+		if got := linkCoreObjectsAndExit(t, src); got != 62 {
+			t.Fatalf("object long double MSVC exit = %d, want 62", got)
+		}
+	}
+}
+
 func TestCoreX64AggregateByValue(t *testing.T) {
 	src := `
 struct P { int x; int y; };

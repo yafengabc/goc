@@ -44,7 +44,9 @@ func commonFrontendArith(a, b *frontend.Type) (*frontend.Type, error) {
 	}
 	if isFrontendFloat(a) || isFrontendFloat(b) {
 		if a.Kind == frontend.KLongDouble || b.Kind == frontend.KLongDouble {
-			return nil, fmt.Errorf("long double arithmetic is not implemented in M1")
+			// On Windows/MSVC this lowers to F64; on Linux convertType reports
+			// that x87 long double is not implemented yet.
+			return frontend.LongDoubleType(), nil
 		}
 		if a.Kind == frontend.KDouble || b.Kind == frontend.KDouble {
 			return frontend.DoubleType(), nil
@@ -953,18 +955,20 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 	case *frontend.CondExpr:
 		return fg.evalCondExpr(x)
 	case *frontend.SizeofExpr:
-		var n int
-		if x.Typ != nil {
-			n = frontend.Sizeof(x.Typ)
-		} else {
-			t, err := fg.typeOf(x.E)
+		t := x.Typ
+		if t == nil {
+			var err error
+			t, err = fg.typeOf(x.E)
 			if err != nil {
 				return nil, nil, err
 			}
-			n = frontend.Sizeof(t)
+		}
+		n, err := fg.cg.sizeOfFrontendType(t)
+		if err != nil {
+			return nil, nil, err
 		}
 		ft := &frontend.Type{Kind: frontend.KInt, Width: 8, Signed: false}
-		return fg.b.ConstInt(int64(n), core.U64), ft, nil
+		return fg.b.ConstInt(n, core.U64), ft, nil
 	case *frontend.GenericExpr:
 		return fg.evalExpr(x.Chosen)
 	case *frontend.TmpLoad, *frontend.CompoundLit, *frontend.VaArgExpr:

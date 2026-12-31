@@ -39,6 +39,7 @@ type coreGen struct {
 	stringSeq  int
 	stringLits map[string]*core.Global
 	unitPrefix string
+	linux      bool
 }
 
 type funcGen struct {
@@ -83,6 +84,7 @@ func GenCoreModuleUnit(prog *frontend.Program, linux bool, unit string) (*core.M
 		globalTyp:  map[string]*frontend.Type{},
 		stringLits: map[string]*core.Global{},
 		unitPrefix: unitPrefix,
+		linux:      linux,
 	}
 	for _, p := range prog.Prototypes {
 		if p != nil && p.Name != "" {
@@ -287,7 +289,13 @@ func (cg *coreGen) convertType(t *frontend.Type) (*core.Type, error) {
 	case frontend.KDouble:
 		return core.F64, nil
 	case frontend.KLongDouble:
-		return nil, fmt.Errorf("long double lowering is not implemented in M1")
+		// Windows x64 follows the MSVC ABI where long double is binary64.
+		// Linux x86-64 GCC/Clang use x87 80-bit extended precision, which
+		// needs x87 lowering in the future Linux backend.
+		if cg.linux {
+			return nil, fmt.Errorf("long double on Linux x86-64 requires x87 support (not implemented yet)")
+		}
+		return core.F64, nil
 	case frontend.KBitInt:
 		return nil, fmt.Errorf("_BitInt lowering is not implemented in M1")
 	}
@@ -425,6 +433,17 @@ func (cg *coreGen) addGlobal(g *frontend.DeclStmt) error {
 		}
 	}
 	return nil
+}
+
+// sizeOfFrontendType computes sizeof in the core target layout (this is what
+// makes long double follow the target ABI rather than frontend's historical
+// 16-byte default).
+func (cg *coreGen) sizeOfFrontendType(t *frontend.Type) (int64, error) {
+	ct, err := cg.convertType(t)
+	if err != nil {
+		return 0, err
+	}
+	return cg.ti.SizeOf(ct)
 }
 
 // arrayLeafCount returns the number of scalar leaves in a frontend array type
@@ -1055,13 +1074,14 @@ func (cg *coreGen) constInit(e frontend.Expr, ct *core.Type) (*core.Value, error
 		inner, err := cg.constInit(x.E, ct)
 		return inner, err
 	case *frontend.SizeofExpr:
-		n := 0
-		if x.Typ != nil {
-			n = frontend.Sizeof(x.Typ)
-		} else {
+		if x.Typ == nil {
 			return nil, fmt.Errorf("sizeof(expr) initializer not supported")
 		}
-		return &core.Value{Kind: core.VConstInt, Type: ct, Int: int64(n)}, nil
+		n, err := cg.sizeOfFrontendType(x.Typ)
+		if err != nil {
+			return nil, err
+		}
+		return &core.Value{Kind: core.VConstInt, Type: ct, Int: n}, nil
 	case *frontend.Ident:
 		if ct.IsPtr() && ct.Elem != nil && ct.Elem.Kind == core.FuncKind {
 			if fd := cg.funcDeclFor(x.Name); fd != nil {

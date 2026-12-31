@@ -344,6 +344,14 @@ func buildProgram(cfg buildCfg, isCC bool) (string, error) {
 		cfg.defines = append(cfg.defines, "GOC_RTDIAG=1")
 		SetRtdiag(true)
 	}
+	// Target-specific long double layout: the new core x64 backend matches
+	// MSVC on Windows (long double == double, 8/8). The old backend and Linux
+	// keep the historical 16/16 target layout.
+	if (cfg.coreIR || cfg.coreX64) && !cfg.linux {
+		frontend.SetLongDoubleABI(8, 8)
+	} else {
+		frontend.SetLongDoubleABI(16, 16)
+	}
 	// Several .c files: each is its own translation unit (its own macros and
 	// type names), and the merged program is compiled as one executable.
 	//

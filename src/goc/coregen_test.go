@@ -766,14 +766,45 @@ int main(void) {
 	}
 }
 
-func TestCoreGenRejectsLongDouble(t *testing.T) {
+func TestCoreGenLongDoubleMSVC(t *testing.T) {
+	src := `
+struct S { char c; long double d; };
+long double g = 1.5L;
+long double mix(long double a, double b) { return a + b * 2.0; }
+int main(void) {
+    long double x = 1.25L;
+    long double y = 2.5L;
+    if (x + y != 3.75L) return 1;
+    if (sizeof(long double) != 8) return 2;
+    if (sizeof(struct S) != 16) return 3;
+    struct S s;
+    s.c = 'A';
+    s.d = mix(x, y) + g - 1.5L;
+    return (int)(s.d * 10.0);
+}`
+	ir := coreIRFor(t, src)
+	if strings.Contains(ir, "f80") || strings.Contains(ir, "f128") {
+		t.Errorf("Windows MSVC long double should lower to f64:\n%s", ir)
+	}
+	for _, want := range []string{
+		`func @mix(f64 %a, f64 %b) -> f64 {`,
+		`global @g : f64 = 1.5`,
+		`alloca @S {c: i8, d: f64}`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+}
+
+func TestCoreGenRejectsLinuxLongDouble(t *testing.T) {
 	prog, err := parseCoreModule(t, `int main(void) { long double x = 1.0L; return (int)x; }`)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if mod, err := GenCoreModule(prog, false); err == nil || mod != nil {
-		t.Fatalf("expected long double rejection, got module=%v err=%v", mod, err)
-	} else if !strings.Contains(err.Error(), "long double") {
+	if mod, err := GenCoreModule(prog, true); err == nil || mod != nil {
+		t.Fatalf("expected Linux long double rejection, got module=%v err=%v", mod, err)
+	} else if !strings.Contains(err.Error(), "long double") || !strings.Contains(err.Error(), "x87") {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
