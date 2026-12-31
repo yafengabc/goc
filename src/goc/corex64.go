@@ -28,6 +28,8 @@ type x64Gen struct {
 	curFn       *core.Function
 	slots       map[*core.Value]int
 	objOff      map[*core.Instr]int
+	regAlloc    *coreRegAllocResult
+	saveSlots   map[string]int
 	frame       int
 	tempSlot    int
 	fnPrefix    string
@@ -383,15 +385,32 @@ func roundUpInt(n, align int) int {
 func (g *x64Gen) prepareFrame(fn *core.Function) error {
 	g.slots = map[*core.Value]int{}
 	g.objOff = map[*core.Instr]int{}
+	g.saveSlots = map[string]int{}
+	g.regAlloc = allocateCoreRegisters(fn)
 	used := 0
 	// One 8-byte scratch slot used to break parallel phi-copy cycles.
 	used += 8
 	g.tempSlot = -used
+	// Only values that were not assigned a physical register need frame slots.
 	for _, v := range fn.Values {
 		if v.Kind == core.VReg || v.Kind == core.VParam {
+			if g.regAlloc.colorOf(v) != "" {
+				continue
+			}
 			used += 8
 			g.slots[v] = -used
 		}
+	}
+	// Spill slots for nonvolatile physical registers this function uses.
+	for _, r := range g.regAlloc.usedGPR {
+		used = roundUpInt(used, 8)
+		used += 8
+		g.saveSlots[r] = -used
+	}
+	for _, x := range g.regAlloc.usedXMM {
+		used = roundUpInt(used, 16)
+		used += 16
+		g.saveSlots[x] = -used
 	}
 	// Alloca objects. Allocate them after value slots so every slot is stable.
 	for _, b := range fn.Blocks {
@@ -442,6 +461,20 @@ func (g *x64Gen) loadVal(v *core.Value, reg string) error {
 	}
 	switch v.Kind {
 	case core.VReg, core.VParam:
+		if c := g.regAlloc.colorOf(v); c != "" {
+			if v.Type != nil && v.Type.IsFloat() {
+				// Raw-bit transfer from the allocated XMM register (used by
+				// variadic ABI duplication and int/float bitcasts).
+				if c != reg {
+					fmt.Fprintf(&g.out, "\tmovq %s, %s\n", reg, c)
+				}
+				return nil
+			}
+			if c != reg {
+				fmt.Fprintf(&g.out, "\tmov %s, %s\n", reg, c)
+			}
+			return nil
+		}
 		off, err := g.slotOf(v)
 		if err != nil {
 			return err
@@ -546,6 +579,17 @@ func (g *x64Gen) storeResult(in *core.Instr, reg string) error {
 	if in.Result == nil {
 		return nil
 	}
+	if c := g.regAlloc.colorOf(in.Result); c != "" {
+		if in.Result.Type != nil && in.Result.Type.IsFloat() {
+			// Raw bits from GPR (bitcast int->float path) into allocated XMM.
+			fmt.Fprintf(&g.out, "\tmovq %s, %s\n", c, reg)
+			return nil
+		}
+		if c != reg {
+			fmt.Fprintf(&g.out, "\tmov %s, %s\n", c, reg)
+		}
+		return nil
+	}
 	off, err := g.slotOf(in.Result)
 	if err != nil {
 		return err
@@ -560,6 +604,16 @@ func (g *x64Gen) loadFloat(v *core.Value, xmm string) error {
 	}
 	switch v.Kind {
 	case core.VReg, core.VParam:
+		if c := g.regAlloc.colorOf(v); c != "" {
+			if c != xmm {
+				if v.Type.Bits == 32 {
+					fmt.Fprintf(&g.out, "\tmovss %s, %s\n", xmm, c)
+				} else {
+					fmt.Fprintf(&g.out, "\tmovsd %s, %s\n", xmm, c)
+				}
+			}
+			return nil
+		}
 		off, err := g.slotOf(v)
 		if err != nil {
 			return err
@@ -585,6 +639,16 @@ func (g *x64Gen) loadFloat(v *core.Value, xmm string) error {
 
 func (g *x64Gen) storeResultFloat(in *core.Instr, xmm string) error {
 	if in.Result == nil {
+		return nil
+	}
+	if c := g.regAlloc.colorOf(in.Result); c != "" {
+		if c != xmm {
+			if in.Result.Type.Bits == 32 {
+				fmt.Fprintf(&g.out, "\tmovss %s, %s\n", c, xmm)
+			} else {
+				fmt.Fprintf(&g.out, "\tmovsd %s, %s\n", c, xmm)
+			}
+		}
 		return nil
 	}
 	off, err := g.slotOf(in.Result)
@@ -660,37 +724,87 @@ func (g *x64Gen) emitFunction(fn *core.Function) error {
 	fmt.Fprintf(&g.out, "%s:\n", g.fnLabel(fn.Name))
 	g.out.WriteString("\tpush rbp\n\tmov rbp, rsp\n")
 	g.emitStackAlloc(g.frame)
+	// Save every nonvolatile physical register used by the register allocator
+	// before loading parameters into them.
+	for _, r := range g.regAlloc.usedGPR {
+		fmt.Fprintf(&g.out, "\tmov [rbp%d], %s\n", g.saveSlots[r], r)
+	}
+	for _, x := range g.regAlloc.usedXMM {
+		fmt.Fprintf(&g.out, "\tmovdqa [rbp%d], %s\n", g.saveSlots[x], x)
+	}
 	argRegs := []string{"rcx", "rdx", "r8", "r9"}
 	xmmArgRegs := []string{"xmm0", "xmm1", "xmm2", "xmm3"}
 	if fn.Type != nil && fn.Type.Variadic {
-		// Internal variadic ABI: every argument travels as one raw 8-byte
-		// GP/stack slot. Win64's 32-byte home area followed by the caller's
-		// stack arguments is already a contiguous array of 8-byte slots at
-		// [rbp+16+8*i], so va_start points into it and va_arg can walk it.
+		// Variadic ABI: all incoming register args are spilled into the
+		// contiguous home space [rbp+16+8*i], followed by stack arguments.
 		for i, reg := range argRegs {
 			fmt.Fprintf(&g.out, "\tmov [rbp+%d], %s\n", 16+8*i, reg)
 		}
 		for i, p := range fn.Params {
+			src := 16 + 8*i
+			if c := g.regAlloc.colorOf(p); c != "" {
+				if p.Type != nil && p.Type.IsFloat() {
+					if p.Type.Bits == 32 {
+						fmt.Fprintf(&g.out, "\tmovss %s, [rbp+%d]\n", c, src)
+					} else {
+						fmt.Fprintf(&g.out, "\tmovsd %s, [rbp+%d]\n", c, src)
+					}
+				} else {
+					fmt.Fprintf(&g.out, "\tmov %s, [rbp+%d]\n", c, src)
+				}
+				continue
+			}
 			off := g.slots[p]
-			fmt.Fprintf(&g.out, "\tmov rax, [rbp+%d]\n\tmov [rbp%d], rax\n", 16+8*i, off)
+			fmt.Fprintf(&g.out, "\tmov rax, [rbp+%d]\n\tmov [rbp%d], rax\n", src, off)
 		}
 	} else {
 		for i, p := range fn.Params {
-			off := g.slots[p]
+			c := g.regAlloc.colorOf(p)
 			if i < len(argRegs) {
 				if p.Type != nil && p.Type.IsFloat() {
-					if p.Type.Bits == 32 {
-						fmt.Fprintf(&g.out, "\tmovss [rbp%d], %s\n", off, xmmArgRegs[i])
+					if c != "" {
+						if p.Type.Bits == 32 {
+							fmt.Fprintf(&g.out, "\tmovss %s, %s\n", c, xmmArgRegs[i])
+						} else {
+							fmt.Fprintf(&g.out, "\tmovsd %s, %s\n", c, xmmArgRegs[i])
+						}
 					} else {
-						fmt.Fprintf(&g.out, "\tmovsd [rbp%d], %s\n", off, xmmArgRegs[i])
+						off := g.slots[p]
+						if p.Type.Bits == 32 {
+							fmt.Fprintf(&g.out, "\tmovss [rbp%d], %s\n", off, xmmArgRegs[i])
+						} else {
+							fmt.Fprintf(&g.out, "\tmovsd [rbp%d], %s\n", off, xmmArgRegs[i])
+						}
 					}
 				} else {
-					fmt.Fprintf(&g.out, "\tmov [rbp%d], %s\n", off, argRegs[i])
+					if c != "" {
+						fmt.Fprintf(&g.out, "\tmov %s, %s\n", c, argRegs[i])
+					} else {
+						off := g.slots[p]
+						fmt.Fprintf(&g.out, "\tmov [rbp%d], %s\n", off, argRegs[i])
+					}
 				}
 			} else {
 				// Win64 home space occupies [rbp+16..+47]; stack arguments start
 				// at [rbp+48] (5th parameter) and continue upward.
-				fmt.Fprintf(&g.out, "\tmov rax, [rbp+%d]\n\tmov [rbp%d], rax\n", 48+8*(i-4), off)
+				src := 48 + 8*(i-4)
+				if p.Type != nil && p.Type.IsFloat() {
+					if c != "" {
+						if p.Type.Bits == 32 {
+							fmt.Fprintf(&g.out, "\tmovss %s, [rbp+%d]\n", c, src)
+						} else {
+							fmt.Fprintf(&g.out, "\tmovsd %s, [rbp+%d]\n", c, src)
+						}
+					} else {
+						off := g.slots[p]
+						fmt.Fprintf(&g.out, "\tmov rax, [rbp+%d]\n\tmov [rbp%d], rax\n", src, off)
+					}
+				} else if c != "" {
+					fmt.Fprintf(&g.out, "\tmov %s, [rbp+%d]\n", c, src)
+				} else {
+					off := g.slots[p]
+					fmt.Fprintf(&g.out, "\tmov rax, [rbp+%d]\n\tmov [rbp%d], rax\n", src, off)
+				}
 			}
 		}
 	}
@@ -1546,14 +1660,150 @@ func bindCoreAsmLine(ln string, resolve func(string, bool) (string, bool)) strin
 	return out.String()
 }
 
+type coreLocKind int
+
+const (
+	coreLocGPR coreLocKind = iota
+	coreLocXMM
+	coreLocSlot
+)
+
+type coreLoc struct {
+	kind coreLocKind
+	name string // GPR or XMM register name
+	off  int    // frame slot offset for coreLocSlot
+}
+
+func (g *x64Gen) valueLoc(v *core.Value) (coreLoc, bool, error) {
+	if v == nil {
+		return coreLoc{}, false, nil
+	}
+	if v.Kind != core.VReg && v.Kind != core.VParam {
+		return coreLoc{}, false, nil
+	}
+	if c := g.regAlloc.colorOf(v); c != "" {
+		if v.Type != nil && v.Type.IsFloat() {
+			return coreLoc{kind: coreLocXMM, name: c}, true, nil
+		}
+		return coreLoc{kind: coreLocGPR, name: c}, true, nil
+	}
+	off, err := g.slotOf(v)
+	if err != nil {
+		return coreLoc{}, false, err
+	}
+	return coreLoc{kind: coreLocSlot, off: off}, true, nil
+}
+
+func (g *x64Gen) moveLoc(src, dst coreLoc, typ *core.Type) error {
+	if src == dst {
+		return nil
+	}
+	isF32 := typ != nil && typ.IsFloat() && typ.Bits == 32
+	switch src.kind {
+	case coreLocSlot:
+		switch dst.kind {
+		case coreLocSlot:
+			fmt.Fprintf(&g.out, "\tmov rax, [rbp%d]\n\tmov [rbp%d], rax\n", src.off, dst.off)
+		case coreLocGPR:
+			fmt.Fprintf(&g.out, "\tmov %s, [rbp%d]\n", dst.name, src.off)
+		case coreLocXMM:
+			if isF32 {
+				fmt.Fprintf(&g.out, "\tmovss %s, [rbp%d]\n", dst.name, src.off)
+			} else {
+				fmt.Fprintf(&g.out, "\tmovsd %s, [rbp%d]\n", dst.name, src.off)
+			}
+		}
+	case coreLocGPR:
+		switch dst.kind {
+		case coreLocSlot:
+			fmt.Fprintf(&g.out, "\tmov [rbp%d], %s\n", dst.off, src.name)
+		case coreLocGPR:
+			if src.name != dst.name {
+				fmt.Fprintf(&g.out, "\tmov %s, %s\n", dst.name, src.name)
+			}
+		default:
+			return fmt.Errorf("cannot move GPR %s into %v", src.name, dst.kind)
+		}
+	case coreLocXMM:
+		switch dst.kind {
+		case coreLocSlot:
+			if isF32 {
+				fmt.Fprintf(&g.out, "\tmovss [rbp%d], %s\n", dst.off, src.name)
+			} else {
+				fmt.Fprintf(&g.out, "\tmovsd [rbp%d], %s\n", dst.off, src.name)
+			}
+		case coreLocXMM:
+			if src.name != dst.name {
+				if isF32 {
+					fmt.Fprintf(&g.out, "\tmovss %s, %s\n", dst.name, src.name)
+				} else {
+					fmt.Fprintf(&g.out, "\tmovsd %s, %s\n", dst.name, src.name)
+				}
+			}
+		default:
+			return fmt.Errorf("cannot move XMM %s into %v", src.name, dst.kind)
+		}
+	}
+	return nil
+}
+
+// moveToLoc materialises an arbitrary SSA operand (possibly a constant/global)
+// into a destination location.
+func (g *x64Gen) moveToLoc(src *core.Value, dst coreLoc) error {
+	if src == nil {
+		return fmt.Errorf("nil move source")
+	}
+	if loc, ok, err := g.valueLoc(src); err != nil {
+		return err
+	} else if ok {
+		return g.moveLoc(loc, dst, src.Type)
+	}
+	if src.Type != nil && src.Type.IsFloat() {
+		switch dst.kind {
+		case coreLocXMM:
+			return g.loadFloat(src, dst.name)
+		case coreLocSlot:
+			if err := g.loadFloat(src, "xmm5"); err != nil {
+				return err
+			}
+			if src.Type.Bits == 32 {
+				fmt.Fprintf(&g.out, "\tmovss [rbp%d], xmm5\n", dst.off)
+			} else {
+				fmt.Fprintf(&g.out, "\tmovsd [rbp%d], xmm5\n", dst.off)
+			}
+			return nil
+		default:
+			return fmt.Errorf("cannot move float constant into %v", dst.kind)
+		}
+	}
+	switch dst.kind {
+	case coreLocGPR:
+		return g.loadVal(src, dst.name)
+	case coreLocSlot:
+		if err := g.loadVal(src, "rax"); err != nil {
+			return err
+		}
+		fmt.Fprintf(&g.out, "\tmov [rbp%d], rax\n", dst.off)
+		return nil
+	default:
+		return fmt.Errorf("cannot move non-float value into %v", dst.kind)
+	}
+}
+
+// emitPhiCopies materializes the incoming values of every phi in toBlock on
+// the edge fromBlock as a parallel copy. Destinations may be physical
+// registers (allocated virtual registers) or stack spill slots; cycles are
+// broken with the 8-byte scratch slot.
 func (g *x64Gen) emitPhiCopies(fromBlock, toBlock *core.Block) error {
 	if toBlock == nil {
 		return fmt.Errorf("nil branch target")
 	}
 	type move struct {
-		dst     int
-		src     *core.Value
-		srcTemp bool
+		dst    coreLoc
+		typ    *core.Type
+		src    *core.Value
+		hasSrc bool
+		srcLoc coreLoc
 	}
 	var moves []move
 	for _, in := range toBlock.Instrs {
@@ -1570,53 +1820,66 @@ func (g *x64Gen) emitPhiCopies(fromBlock, toBlock *core.Block) error {
 		if val == nil {
 			return fmt.Errorf("phi in %s has no incoming edge from %s", toBlock.Name, fromBlock.Name)
 		}
-		dst, err := g.slotOf(in.Result)
-		if err != nil {
+		dstLoc, ok, err := g.valueLoc(in.Result)
+		if err != nil || !ok {
+			return fmt.Errorf("phi result %s has no destination location", in.Result)
+		}
+		m := move{dst: dstLoc, typ: in.Result.Type, src: val}
+		if sl, ok, err := g.valueLoc(val); err != nil {
 			return err
+		} else if ok {
+			if sl == dstLoc {
+				continue // value already in place
+			}
+			m.hasSrc = true
+			m.srcLoc = sl
 		}
-		// Skip a trivial self-copy when the incoming value already lives in
-		// the destination slot (can occur with hand-written/rotated IR).
-		moves = append(moves, move{dst: dst, src: val})
+		moves = append(moves, m)
 	}
+	tempLoc := coreLoc{kind: coreLocSlot, off: g.tempSlot}
 	for len(moves) > 0 {
-		pendingDst := map[int]bool{}
-		for _, m := range moves {
-			pendingDst[m.dst] = true
-		}
-		progress := false
-		for i := 0; i < len(moves); i++ {
-			m := moves[i]
-			isBlocked := false
-			if !m.srcTemp && m.src != nil && (m.src.Kind == core.VReg || m.src.Kind == core.VParam) {
-				if off, err := g.slotOf(m.src); err == nil && pendingDst[off] {
-					isBlocked = true
+		// A move can execute once no other remaining move still needs to read
+		// its destination's old value.
+		idx := -1
+		for i, m := range moves {
+			blocked := false
+			for j, other := range moves {
+				if i == j || !other.hasSrc {
+					continue
+				}
+				if other.srcLoc == m.dst {
+					blocked = true
+					break
 				}
 			}
-			if isBlocked {
-				continue
+			if !blocked {
+				idx = i
+				break
 			}
-			if m.srcTemp {
-				fmt.Fprintf(&g.out, "\tmov rax, [rbp%d]\n", g.tempSlot)
-			} else if err := g.loadVal(m.src, "rax"); err != nil {
-				return err
-			}
-			fmt.Fprintf(&g.out, "\tmov [rbp%d], rax\n", m.dst)
-			moves = append(moves[:i], moves[i+1:]...)
-			progress = true
-			i--
 		}
-		if progress {
+		if idx >= 0 {
+			m := moves[idx]
+			if m.hasSrc {
+				if err := g.moveLoc(m.srcLoc, m.dst, m.typ); err != nil {
+					return err
+				}
+			} else if err := g.moveToLoc(m.src, m.dst); err != nil {
+				return err
+			} else {
+				_ = m.typ
+			}
+			moves = append(moves[:idx], moves[idx+1:]...)
 			continue
 		}
-		// All remaining moves form cycles. Spill the first destination's old
-		// value to the scratch slot and replace reads of that destination.
+		// All remaining moves form cycles. Save one destination's old value
+		// into the scratch slot and redirect every reader of that destination.
 		victim := moves[0]
-		fmt.Fprintf(&g.out, "\tmov rax, [rbp%d]\n\tmov [rbp%d], rax\n", victim.dst, g.tempSlot)
+		if err := g.moveLoc(victim.dst, tempLoc, victim.typ); err != nil {
+			return err
+		}
 		for i := range moves {
-			if moves[i].src != nil && (moves[i].src.Kind == core.VReg || moves[i].src.Kind == core.VParam) {
-				if off, err := g.slotOf(moves[i].src); err == nil && off == victim.dst {
-					moves[i].srcTemp = true
-				}
+			if moves[i].hasSrc && moves[i].srcLoc == victim.dst {
+				moves[i].srcLoc = tempLoc
 			}
 		}
 	}
@@ -1694,6 +1957,14 @@ func (g *x64Gen) emitRet(fn *core.Function, in *core.Instr) error {
 		}
 	} else {
 		g.out.WriteString("\txor eax, eax\n")
+	}
+	// Restore the nonvolatile registers this function used. Return values are
+	// already in rax/xmm0, which are not part of the allocated palette.
+	for _, r := range g.regAlloc.usedGPR {
+		fmt.Fprintf(&g.out, "\tmov %s, [rbp%d]\n", r, g.saveSlots[r])
+	}
+	for _, x := range g.regAlloc.usedXMM {
+		fmt.Fprintf(&g.out, "\tmovdqa %s, [rbp%d]\n", x, g.saveSlots[x])
 	}
 	g.out.WriteString("\tmov rsp, rbp\n\tpop rbp\n\tret\n")
 	return nil

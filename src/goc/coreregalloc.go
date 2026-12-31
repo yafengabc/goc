@@ -1,0 +1,516 @@
+package compiler
+
+import (
+	"sort"
+
+	"goc/core"
+)
+
+// x64 callee-saved register palettes. The current core x64 code generator uses
+// rax/rcx/rdx/r8-r11 and xmm0-xmm5 as fixed scratch/argument registers, so the
+// allocator works with the registers the emitter never touches directly:
+// rbx/rsi/rdi/r12-r15 and xmm6-xmm15. All chosen registers are nonvolatile
+// under the Win64 ABI and are saved/restored by the function prologue/epilogue
+// only when actually used.
+var coreGPRRegs = []string{"rbx", "rsi", "rdi", "r12", "r13", "r14", "r15"}
+var coreXMMRegs = []string{"xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"}
+
+type coreRegAllocResult struct {
+	color   map[*core.Value]string
+	usedGPR []string
+	usedXMM []string
+}
+
+func (r *coreRegAllocResult) colorOf(v *core.Value) string {
+	if r == nil || v == nil {
+		return ""
+	}
+	return r.color[v]
+}
+
+func cloneIDSet(in map[int]bool) map[int]bool {
+	out := make(map[int]bool, len(in))
+	for k := range in {
+		out[k] = true
+	}
+	return out
+}
+
+func sameIDSet(a, b map[int]bool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if !b[k] {
+			return false
+		}
+	}
+	return true
+}
+
+type coreAllocClass int
+
+const (
+	coreClassGPR coreAllocClass = iota
+	coreClassXMM
+)
+
+// allocateCoreRegisters performs liveness analysis, interference graph
+// construction and Chaitin-Briggs style graph coloring over the SSA values of
+// fn. Uncolored values remain in stack slots (spills). Functions containing
+// inline assembly are left untouched so hand-written asm sees its expected
+// stack-resident variable bindings.
+func allocateCoreRegisters(fn *core.Function) *coreRegAllocResult {
+	res := &coreRegAllocResult{color: map[*core.Value]string{}}
+	if fn == nil {
+		return res
+	}
+	for _, b := range fn.Blocks {
+		for _, in := range b.Instrs {
+			if in != nil && in.Op == core.OpInlineAsm {
+				return res
+			}
+		}
+	}
+
+	var vals []*core.Value
+	idx := map[*core.Value]int{}
+	var class []coreAllocClass
+	for _, v := range fn.Values {
+		if v == nil || (v.Kind != core.VReg && v.Kind != core.VParam) {
+			continue
+		}
+		if v.Type == nil || v.Type.IsVoid() {
+			continue
+		}
+		idx[v] = len(vals)
+		vals = append(vals, v)
+		if v.Type.IsFloat() {
+			class = append(class, coreClassXMM)
+		} else {
+			class = append(class, coreClassGPR)
+		}
+	}
+	n := len(vals)
+	if n == 0 {
+		return res
+	}
+
+	bidx := map[*core.Block]int{}
+	for i, b := range fn.Blocks {
+		bidx[b] = i
+	}
+	nblocks := len(fn.Blocks)
+	entryDefs := make([]map[int]bool, nblocks)
+	for i := range entryDefs {
+		entryDefs[i] = map[int]bool{}
+	}
+	for bi, b := range fn.Blocks {
+		for _, in := range b.Instrs {
+			if in != nil && in.Op == core.OpPhi && in.Result != nil {
+				if id, ok := idx[in.Result]; ok {
+					entryDefs[bi][id] = true
+				}
+			}
+		}
+	}
+	if ei, ok := bidx[fn.Entry]; ok {
+		for _, p := range fn.Params {
+			if id, ok := idx[p]; ok {
+				entryDefs[ei][id] = true
+			}
+		}
+	}
+
+	operandIDs := func(in *core.Instr) []int {
+		if in == nil {
+			return nil
+		}
+		var out []int
+		for _, a := range in.Args {
+			if a == nil {
+				continue
+			}
+			if id, ok := idx[a]; ok {
+				out = append(out, id)
+			}
+		}
+		if in.Indirect != nil {
+			if id, ok := idx[in.Indirect]; ok {
+				out = append(out, id)
+			}
+		}
+		return out
+	}
+
+	cfg := core.BuildCFG(fn)
+
+	// SSA liveness fixed point. Phi operands are used on the predecessor edge
+	// into the phi's block; phi results (and function parameters in entry) are
+	// defined at block entry.
+	liveIn := make([]map[int]bool, nblocks)
+	liveOut := make([]map[int]bool, nblocks)
+	for i := range liveIn {
+		liveIn[i] = map[int]bool{}
+		liveOut[i] = map[int]bool{}
+	}
+	for {
+		changed := false
+		for bi, b := range fn.Blocks {
+			live := cloneIDSet(liveOut[bi])
+			for ii := len(b.Instrs) - 1; ii >= 0; ii-- {
+				in := b.Instrs[ii]
+				if in == nil || in.Op == core.OpPhi {
+					continue
+				}
+				if in.Result != nil {
+					if id, ok := idx[in.Result]; ok {
+						delete(live, id)
+					}
+				}
+				for _, u := range operandIDs(in) {
+					live[u] = true
+				}
+			}
+			for id := range entryDefs[bi] {
+				delete(live, id)
+			}
+			if !sameIDSet(live, liveIn[bi]) {
+				liveIn[bi] = live
+				changed = true
+			}
+			out := map[int]bool{}
+			for _, s := range cfg.Succs[b] {
+				si := bidx[s]
+				for id := range liveIn[si] {
+					out[id] = true
+				}
+				for _, in := range s.Instrs {
+					if in == nil || in.Op != core.OpPhi {
+						continue
+					}
+					for _, inc := range in.Incoming {
+						if inc.Block != b || inc.Value == nil {
+							continue
+						}
+						if id, ok := idx[inc.Value]; ok {
+							out[id] = true
+						}
+					}
+				}
+			}
+			if !sameIDSet(out, liveOut[bi]) {
+				liveOut[bi] = out
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+
+	adj := make([]map[int]bool, n)
+	for i := range adj {
+		adj[i] = map[int]bool{}
+	}
+	addEdge := func(a, b int) {
+		if a == b || class[a] != class[b] {
+			return
+		}
+		adj[a][b] = true
+		adj[b][a] = true
+	}
+
+	// Build the interference graph. Besides the classic def-vs-live-out edges,
+	// values simultaneously live at a block entry form a clique (needed for SSA
+	// values defined on different control-flow paths that meet at a merge), and
+	// entry definitions (params and phis) all interfere with each other and
+	// with values live through block entry.
+	for bi, b := range fn.Blocks {
+		live := cloneIDSet(liveOut[bi])
+		for ii := len(b.Instrs) - 1; ii >= 0; ii-- {
+			in := b.Instrs[ii]
+			if in == nil || in.Op == core.OpPhi {
+				continue
+			}
+			ops := operandIDs(in)
+			if in.Result != nil {
+				if d, ok := idx[in.Result]; ok {
+					for u := range live {
+						addEdge(d, u)
+					}
+					delete(live, d)
+				}
+			}
+			for _, u := range ops {
+				live[u] = true
+			}
+		}
+		edefs := make([]int, 0, len(entryDefs[bi]))
+		for id := range entryDefs[bi] {
+			edefs = append(edefs, id)
+		}
+		sort.Ints(edefs)
+		for i := 0; i < len(edefs); i++ {
+			for j := i + 1; j < len(edefs); j++ {
+				addEdge(edefs[i], edefs[j])
+			}
+		}
+		for _, d := range edefs {
+			for u := range live {
+				addEdge(d, u)
+			}
+		}
+		for id := range entryDefs[bi] {
+			delete(live, id)
+		}
+		liveIDs := make([]int, 0, len(live))
+		for id := range live {
+			liveIDs = append(liveIDs, id)
+		}
+		for i := 0; i < len(liveIDs); i++ {
+			for j := i + 1; j < len(liveIDs); j++ {
+				addEdge(liveIDs[i], liveIDs[j])
+			}
+		}
+	}
+
+	// Phi move hints for biased coloring (mild coalescing: prefer the same
+	// physical register as an already-colored phi partner when conflict-free).
+	hints := make([]map[int]bool, n)
+	for i := range hints {
+		hints[i] = map[int]bool{}
+	}
+	for _, b := range fn.Blocks {
+		for _, in := range b.Instrs {
+			if in == nil || in.Op != core.OpPhi || in.Result == nil {
+				continue
+			}
+			r, ok := idx[in.Result]
+			if !ok {
+				continue
+			}
+			for _, inc := range in.Incoming {
+				if inc.Value == nil {
+					continue
+				}
+				if v, ok := idx[inc.Value]; ok && class[v] == class[r] {
+					hints[r][v] = true
+					hints[v][r] = true
+				}
+			}
+		}
+	}
+
+	_, weight := coreBlockWeights(fn, cfg, bidx)
+	cost := make([]int, n)
+	for bi, b := range fn.Blocks {
+		w := weight[bi]
+		for _, in := range b.Instrs {
+			if in == nil {
+				continue
+			}
+			if in.Result != nil {
+				if id, ok := idx[in.Result]; ok {
+					cost[id] += w
+				}
+			}
+			if in.Op == core.OpPhi {
+				continue
+			}
+			for _, u := range operandIDs(in) {
+				cost[u] += w
+			}
+		}
+		for _, s := range cfg.Succs[b] {
+			for _, in := range s.Instrs {
+				if in == nil || in.Op != core.OpPhi {
+					continue
+				}
+				for _, inc := range in.Incoming {
+					if inc.Block != b || inc.Value == nil {
+						continue
+					}
+					if id, ok := idx[inc.Value]; ok {
+						cost[id] += w
+					}
+				}
+			}
+		}
+	}
+
+	colorClass := func(ids []int, palette []string) map[int]string {
+		inSet := map[int]bool{}
+		for _, id := range ids {
+			inSet[id] = true
+		}
+		removed := map[int]bool{}
+		stack := make([]int, 0, len(ids))
+		remaining := len(ids)
+		k := len(palette)
+		for remaining > 0 {
+			chosen := -1
+			for _, id := range ids {
+				if removed[id] {
+					continue
+				}
+				deg := 0
+				for nb := range adj[id] {
+					if inSet[nb] && !removed[nb] {
+						deg++
+					}
+				}
+				if deg < k {
+					chosen = id
+					break
+				}
+			}
+			if chosen < 0 {
+				bestScore := 0.0
+				for _, id := range ids {
+					if removed[id] {
+						continue
+					}
+					deg := 0
+					for nb := range adj[id] {
+						if inSet[nb] && !removed[nb] {
+							deg++
+						}
+					}
+					if deg == 0 {
+						deg = 1
+					}
+					score := float64(cost[id]+1) / float64(deg)
+					if chosen < 0 || score < bestScore || (score == bestScore && id < chosen) {
+						chosen = id
+						bestScore = score
+					}
+				}
+			}
+			removed[chosen] = true
+			stack = append(stack, chosen)
+			remaining--
+		}
+		colors := map[int]string{}
+		inPalette := map[string]bool{}
+		for _, p := range palette {
+			inPalette[p] = true
+		}
+		for i := len(stack) - 1; i >= 0; i-- {
+			id := stack[i]
+			used := map[string]bool{}
+			for nb := range adj[id] {
+				if c, ok := colors[nb]; ok {
+					used[c] = true
+				}
+			}
+			chosen := ""
+			hintIDs := make([]int, 0, len(hints[id]))
+			for h := range hints[id] {
+				hintIDs = append(hintIDs, h)
+			}
+			sort.Ints(hintIDs)
+			for _, h := range hintIDs {
+				if c, ok := colors[h]; ok && inPalette[c] && !used[c] {
+					chosen = c
+					break
+				}
+			}
+			if chosen == "" {
+				for _, c := range palette {
+					if !used[c] {
+						chosen = c
+						break
+					}
+				}
+			}
+			if chosen != "" {
+				colors[id] = chosen
+			}
+		}
+		return colors
+	}
+
+	var gprIDs, xmmIDs []int
+	for id := 0; id < n; id++ {
+		if class[id] == coreClassXMM {
+			xmmIDs = append(xmmIDs, id)
+		} else {
+			gprIDs = append(gprIDs, id)
+		}
+	}
+	sort.Ints(gprIDs)
+	sort.Ints(xmmIDs)
+	gprColors := colorClass(gprIDs, coreGPRRegs)
+	xmmColors := colorClass(xmmIDs, coreXMMRegs)
+	usedG := map[string]bool{}
+	usedX := map[string]bool{}
+	for id, c := range gprColors {
+		res.color[vals[id]] = c
+		usedG[c] = true
+	}
+	for id, c := range xmmColors {
+		res.color[vals[id]] = c
+		usedX[c] = true
+	}
+	for _, r := range coreGPRRegs {
+		if usedG[r] {
+			res.usedGPR = append(res.usedGPR, r)
+		}
+	}
+	for _, r := range coreXMMRegs {
+		if usedX[r] {
+			res.usedXMM = append(res.usedXMM, r)
+		}
+	}
+	return res
+}
+
+// coreBlockWeights estimates natural-loop nesting depth and a matching spill
+// cost multiplier (1, 8, 64, 512, capped at depth 6, mirroring toscc's loop
+// weighted spill cost).
+func coreBlockWeights(fn *core.Function, cfg *core.CFG, bidx map[*core.Block]int) ([]int, []int) {
+	nb := len(fn.Blocks)
+	depth := make([]int, nb)
+	dt := core.Dominators(fn, cfg)
+	for _, b := range fn.Blocks {
+		for _, s := range cfg.Succs[b] {
+			if dt == nil || !dt.Dominates(s, b) {
+				continue
+			}
+			loop := map[int]bool{bidx[s]: true}
+			stack := []*core.Block{b}
+			for len(stack) > 0 {
+				x := stack[len(stack)-1]
+				stack = stack[:len(stack)-1]
+				xi := bidx[x]
+				if loop[xi] {
+					continue
+				}
+				loop[xi] = true
+				if x == s {
+					continue
+				}
+				for _, p := range cfg.Preds[x] {
+					stack = append(stack, p)
+				}
+			}
+			for idx := range loop {
+				depth[idx]++
+			}
+		}
+	}
+	weight := make([]int, nb)
+	for i := range weight {
+		d := depth[i]
+		if d > 6 {
+			d = 6
+		}
+		w := 1
+		for j := 0; j < d; j++ {
+			w *= 8
+		}
+		weight[i] = w
+	}
+	return depth, weight
+}

@@ -114,7 +114,9 @@ C AST (goc/frontend)
 ## M2 初始切片进展
 
 - `src/goc/corex64.go`：从 core IR 生成 Win64 x86-64 Intel 语法汇编（goa 可直接汇编为 PE）。
-  - 每个 SSA 值/参数使用栈槽，phi 在分支边上做并行拷贝（带循环 temp 破环）
+  - SSA 值/参数经图着色寄存器分配优先使用 Win64 非易失寄存器，未着色值溢出到栈槽；
+    phi 在分支边上做并行拷贝（寄存器/栈槽混合目标，带循环 temp 破环）；含内联汇编
+    的函数禁用分配以保持变量栈绑定
   - 支持 M1 coregen 的整数/指针/数组/控制流/递归/直接调用/全局标量
   - Win64 ABI 入口 `_start`（ExitProcess）、前 4 个参数走寄存器、其余走栈参数、16 字节栈对齐
   - 支持 `-c` 生成可重定位 COFF 对象和函数指针/间接调用；暂限：仅
@@ -599,6 +601,39 @@ __goc_iat_thunk_GetCurrentProcessId:
 - 测试：core 验证 IR 打印/非指针绑定拒绝；coregen 校验绑定名与 IR；x64 在 PE 与
   COFF 对象路径运行局部变量、参数、全局变量读写与跨函数调用的 `__asm` 块，
   退出码 43。
+
+## M2 x64 后端：图着色寄存器分配（toscc 路线）
+
+- 新增 `src/goc/coreregalloc.go`：在 SSA core IR 上做活性分析、干涉图构造与
+  Chaitin-Briggs 简化/选择式图着色，参考 toscc 的 `regalloc.go` 结构与 spill
+  cost 思路。
+  - 物理寄存器调色板：GPR `rbx/rsi/rdi/r12-r15`，XMM `xmm6-xmm15`；均为
+    Win64 非易失寄存器，后端其余代码生成固定使用 caller-saved 临时寄存器，
+    因此分配值与现有 scratch/参数装载不冲突。
+  - SSA 活性：phi operand 计入前驱边使用，phi result/parameters 计入块入口定义；
+    def-vs-live-out、块入口同时活跃值团、entry defs 两两干涉。
+  - spill cost 按自然循环嵌套加权（1/8/64/512，上限 6 层），度数/代价启发式选择
+    溢出候选；phi 关系提供偏向着色提示，能无冲突合并 phi 源/目的寄存器。
+  - 未着色值继续使用原有栈槽，属于真正 spill；所有使用寄存器在 prologue 保存、
+    每个 return 前恢复（GPR 8 字节槽、XMM 16 字节对齐槽 + `movdqa`）。
+  - 函数含 `OpInlineAsm` 时跳过分配，保证手写汇编变量仍是栈对象。
+- x64 后端集成：
+  - `loadVal`/`loadFloat`/`storeResult`/`storeResultFloat` 统一处理“已分配物理寄存器
+    或栈槽”；支持 int<->float bitcast 经 `movq` 在 GPR/XMM 间传位型、变参调用
+    浮点实参从已分配 XMM 复制原始位到 GP。
+  - `emitPhiCopies` 泛化为寄存器/栈槽混合位置的并行拷贝，并按“目标不再被其余
+    move 读取”的顺序调度，环用 8 字节 scratch 槽破环（修正了原先仅按栈槽的
+    链式复制顺序）。
+  - prologue 按参数位置装入分配寄存器或 spill 槽；变参函数先把 rcx/rdx/r8/r9
+    溢出到 home space，再按槽位把固定参数装入寄存器/XMM 或栈槽。
+- 测试：`TestCoreX64RegisterAllocationPressure` 在 PE 与 COFF 对象路径运行
+  12 个整数和 12 个 double 的循环轮换 phi（强制 GPR/XMM 压力与 spill）、
+  跨调用浮点值保活及 helper 调用，结果 42；全量 core/goc/frontend 测试通过。
+- 基准对比（同一批无 libc 程序，预热后中位数，最新 core vs 分配前 core）：
+  `sieve 603→478ms`、`compute 145→111ms`、`sort 366→238ms`、
+  `fib 40→32ms`；`big` 可执行体积 `31232→28672` 字节；`compute` 已与老默认版
+  持平（约 111ms vs 112ms），其余仍慢于老 `-O2`，后续可继续扩展 caller-saved
+  调色板、coalescing、窥孔/寻址折叠与循环优化。
 
 ## 9. 风险与控制
 

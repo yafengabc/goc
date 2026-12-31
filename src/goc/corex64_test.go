@@ -1176,6 +1176,39 @@ int main(void) {
 	}
 }
 
+func TestCoreX64RegisterAllocationPressure(t *testing.T) {
+	src := `
+double helper(double x, double y) { return x + y; }
+int main(void) {
+    int a=1,b=2,c=3,d=4,e=5,f=6,g=7,h=8,i=9,j=10,k=11,l=12;
+    for (int r = 0; r < 12; r++) {
+        int t = a;
+        a = b; b = c; c = d; d = e; e = f; f = g;
+        g = h; h = i; i = j; j = k; k = l; l = t;
+    }
+    if (!(a == 1 && b == 2 && c == 3 && d == 4 && e == 5 && f == 6 &&
+          g == 7 && h == 8 && i == 9 && j == 10 && k == 11 && l == 12))
+        return 1;
+    double da=1.0, db=2.0, dc=3.0, dd=4.0, de=5.0, df=6.0;
+    double dg=7.0, dh=8.0, di=9.0, dj=10.0, dk=11.0, dl=12.0;
+    for (int r = 0; r < 12; r++) {
+        double t = da;
+        da = db; db = dc; dc = dd; dd = de; de = df; df = dg;
+        dg = dh; dh = di; di = dj; dj = dk; dk = dl; dl = t;
+        if ((r & 3) == 0) da = helper(da, 0.0);
+    }
+    double s = helper(da, db);
+    if (!(da == 1.0 && db == 2.0 && dc == 3.0 && s == 3.0)) return 2;
+    return 42;
+}`
+	coreRunExit(t, src, 42)
+	if runtime.GOOS == "windows" {
+		if got := linkCoreObjectsAndExit(t, src); got != 42 {
+			t.Fatalf("object register pressure exit = %d, want 42", got)
+		}
+	}
+}
+
 func TestCoreX64InlineAsm(t *testing.T) {
 	src := `
 int g;
