@@ -536,7 +536,13 @@ func (g *x64Gen) loadVal(v *core.Value, reg string) error {
 		if v.Global == nil {
 			return fmt.Errorf("global value without global")
 		}
-		fmt.Fprintf(&g.out, "\tlea %s, [rip+%s]\n", reg, g.glbLabel(v.Global.Name))
+		label := g.glbLabel(v.Global.Name)
+		if v.Offset > 0 {
+			label = fmt.Sprintf("%s+%d", label, v.Offset)
+		} else if v.Offset < 0 {
+			label = fmt.Sprintf("%s%d", label, v.Offset)
+		}
+		fmt.Fprintf(&g.out, "\tlea %s, [rip+%s]\n", reg, label)
 	case core.VFunc:
 		if v.Func != nil && v.Func.External && v.Func.ImportLibrary != "" {
 			// Imported DLL function address: read the pointer from its IAT slot.
@@ -1687,12 +1693,93 @@ func (g *x64Gen) emitGEP(in *core.Instr) error {
 	if len(in.Args) < 1 || in.Result == nil {
 		return fmt.Errorf("gep malformed")
 	}
-	if err := g.loadVal(in.Args[0], "rax"); err != nil {
-		return err
-	}
 	base := in.Args[0].Type
 	if base == nil || !base.IsPtr() || base.Elem == nil {
 		return fmt.Errorf("gep base is not a pointer")
+	}
+	dst := ""
+	if in.Result.Type != nil && in.Result.Type.IsPtr() {
+		if c := g.regAlloc.colorOf(in.Result); c != "" && gpr32Names[c] != "" {
+			dst = c
+		}
+	}
+	if dst == "" {
+		return g.emitGEPGeneric(in, base)
+	}
+	// Fast path for a single indexed GEP whose result shares the index's
+	// register: LEA can read the old index and write the result in place.
+	if len(in.Args) == 2 && in.Args[1].Kind != core.VConstInt && g.gprOf(in.Args[1]) == dst {
+		sz, err := g.ti.SizeOf(base.Elem)
+		if err != nil {
+			return err
+		}
+		if br := g.gprOf(in.Args[0]); br != "" && br != dst && (sz == 1 || sz == 2 || sz == 4 || sz == 8) {
+			if sz == 1 {
+				fmt.Fprintf(&g.out, "\tlea %s, [%s+%s]\n", dst, br, dst)
+			} else {
+				fmt.Fprintf(&g.out, "\tlea %s, [%s+%s*%d]\n", dst, br, dst, sz)
+			}
+			return nil
+		}
+		return g.emitGEPGeneric(in, base)
+	}
+	// Any other live index allocated to dst would be clobbered when the base
+	// is loaded; use the rax/rcx generic path in that case.
+	for i := 1; i < len(in.Args); i++ {
+		if in.Args[i].Kind != core.VConstInt && g.gprOf(in.Args[i]) == dst {
+			return g.emitGEPGeneric(in, base)
+		}
+	}
+	if err := g.loadVal(in.Args[0], dst); err != nil {
+		return err
+	}
+	cur := base.Elem
+	if len(in.Args) > 1 {
+		sz, err := g.ti.SizeOf(cur)
+		if err != nil {
+			return err
+		}
+		if err := g.addIndexTo(dst, in.Args[1], sz); err != nil {
+			return err
+		}
+		for i := 2; i < len(in.Args); i++ {
+			idx := in.Args[i]
+			switch cur.Kind {
+			case core.ArrayKind:
+				es, err := g.ti.SizeOf(cur.Elem)
+				if err != nil {
+					return err
+				}
+				if err := g.addIndexTo(dst, idx, es); err != nil {
+					return err
+				}
+				cur = cur.Elem
+			case core.StructKind:
+				if idx.Kind != core.VConstInt {
+					return fmt.Errorf("gep struct index must be constant")
+				}
+				if idx.Int < 0 || idx.Int >= int64(len(cur.Fields)) {
+					return fmt.Errorf("gep struct index out of range")
+				}
+				fo, ft, err := g.ti.FieldOffset(cur, int(idx.Int))
+				if err != nil {
+					return err
+				}
+				if err := g.addImmTo(dst, fo); err != nil {
+					return err
+				}
+				cur = ft
+			default:
+				return fmt.Errorf("gep cannot index into %s", cur)
+			}
+		}
+	}
+	return nil
+}
+
+func (g *x64Gen) emitGEPGeneric(in *core.Instr, base *core.Type) error {
+	if err := g.loadVal(in.Args[0], "rax"); err != nil {
+		return err
 	}
 	cur := base.Elem
 	if len(in.Args) > 1 {
@@ -1738,6 +1825,54 @@ func (g *x64Gen) emitGEP(in *core.Instr) error {
 	return g.storeResult(in, "rax")
 }
 
+func (g *x64Gen) addImmTo(dst string, off int64) error {
+	if off == 0 {
+		return nil
+	}
+	if off >= math.MinInt32 && off <= math.MaxInt32 {
+		fmt.Fprintf(&g.out, "\tadd %s, %d\n", dst, off)
+		return nil
+	}
+	fmt.Fprintf(&g.out, "\tmov rcx, %d\n\tadd %s, rcx\n", off, dst)
+	return nil
+}
+
+func (g *x64Gen) addIndexTo(dst string, idx *core.Value, size int64) error {
+	if idx == nil {
+		return fmt.Errorf("nil gep index")
+	}
+	if idx.Kind == core.VConstInt {
+		return g.addImmTo(dst, idx.Int*size)
+	}
+	idxReg := g.gprOf(idx)
+	if idxReg != "" {
+		if idxReg == dst {
+			return fmt.Errorf("internal: gep index aliases destination %s", dst)
+		}
+		switch size {
+		case 1:
+			fmt.Fprintf(&g.out, "\tadd %s, %s\n", dst, idxReg)
+		case 2, 4, 8:
+			fmt.Fprintf(&g.out, "\tlea %s, [%s+%s*%d]\n", dst, dst, idxReg, size)
+		default:
+			fmt.Fprintf(&g.out, "\tmov rcx, %s\n\timul rcx, %d\n\tadd %s, rcx\n", idxReg, size, dst)
+		}
+		return nil
+	}
+	if err := g.loadVal(idx, "rcx"); err != nil {
+		return err
+	}
+	switch size {
+	case 1:
+		fmt.Fprintf(&g.out, "\tadd %s, rcx\n", dst)
+	case 2, 4, 8:
+		fmt.Fprintf(&g.out, "\tlea %s, [%s+rcx*%d]\n", dst, dst, size)
+	default:
+		fmt.Fprintf(&g.out, "\timul rcx, %d\n\tadd %s, rcx\n", size, dst)
+	}
+	return nil
+}
+
 func (g *x64Gen) addIndex(baseReg string, idx *core.Value, size int64) error {
 	if idx == nil {
 		return fmt.Errorf("nil gep index")
@@ -1747,7 +1882,11 @@ func (g *x64Gen) addIndex(baseReg string, idx *core.Value, size int64) error {
 		if off == 0 {
 			return nil
 		}
-		fmt.Fprintf(&g.out, "\tadd %s, %d\n", baseReg, off)
+		if off >= math.MinInt32 && off <= math.MaxInt32 {
+			fmt.Fprintf(&g.out, "\tadd %s, %d\n", baseReg, off)
+			return nil
+		}
+		fmt.Fprintf(&g.out, "\tmov rcx, %d\n\tadd %s, rcx\n", off, baseReg)
 		return nil
 	}
 	if err := g.loadVal(idx, "rcx"); err != nil {

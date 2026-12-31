@@ -664,22 +664,36 @@ __goc_iat_thunk_GetCurrentProcessId:
   - GEP 索引扩展折叠：GEP 索引若是同符号性的 `sext`/`zext`（canonical i32 已
     带满 64 位），直接使用源窄整数，GEP 允许任意整数索引宽度；扩展指令由
     DCE 删除，减少数组访问前的符号扩展链
+  - 循环强度削减（LSR）：`runLSR` 对简单计数归纳变量识别的自然循环，把
+    `gep base, ..., i`（及常量偏移 `i+C`）替换为指针 phi：
+    `p = phi [gep base,...,init, pre], [gep p, step, latch]`；相同
+    `(base, leading indices, induction)` 的 GEP 共享指针 phi，常量偏移变为
+    `gep p, C`。指针宽度索引或 C 有符号索引才转换；窄无符号索引可能按自身
+    宽度回绕，保守跳过以避免 miscompile
+  - GEP 直接目的寄存器：结果已分配 GPR 时直接用 `lea dst, [dst+idx*scale]`/
+    `add dst, offset` 计算，省去 rax/rcx 中转与回写；单索引且结果与索引同
+    寄存器时用一条 `lea dst, [base+index*scale]` 原地完成；`loadVal` 也支持
+    全局值带 Offset 的符号地址
 - 测试：`TestCoreX64RegisterAllocationPressure` 在 PE 与 COFF 对象路径运行
   12 个整数和 12 个 double 的循环轮换 phi（强制 GPR/XMM 压力与 spill）、
   跨调用浮点值保活及 helper 调用，结果 42；`TestSimplifyConditionsGVNAndDCE`、
   `TestSimplifyAlgebraicAndConstants`、`TestSimplifyCFGConstantBranches`、
-  `TestSimplifyLICM`、`TestInlineSimpleCalls`、`TestSimplifyGEPIndexExtension`
-  校验条件折叠、常量代数化简、GEP 索引扩展折叠、CFG 常分支/phi 修剪、
-  简单函数内联、GVN、DCE 与循环不变量外提；全量 core/goc/frontend 测试通过。
+  `TestSimplifyLICM`、`TestInlineSimpleCalls`、`TestSimplifyGEPIndexExtension`、
+  `TestSimplifyLSRPtrInduction`、`TestSimplifyLSROffset`、
+  `TestSimplifyLSRSkipsNarrowUnsignedIndex` 校验条件折叠、常量代数化简、
+  GEP 索引扩展折叠、CFG 常分支/phi 修剪、简单函数内联、LSR（含窄无符号回绕
+  跳过）、GVN、DCE 与循环不变量外提；x64 端到端
+  `TestCoreX64LoopStrengthReductionUnsignedWrap` 验证无符号 32 位回绕循环
+  语义正确；全量 core/goc/frontend 测试通过。
 - 基准对比（同一批无 libc 程序，预热后中位数）：
-  - 初始分配前 → 当前：`sieve 603→269ms`、`compute 145→109ms`、
-    `sort 366→79ms`、`fib 40→27ms`；`big` 体积 `31232→19456` 字节。
+  - 初始分配前 → 当前：`sieve 603→240ms`、`compute 145→110ms`、
+    `sort 366→79ms`、`fib 40→28ms`；`big` 体积 `31232→19456` 字节。
   - 对照老 goc 默认（305/112/156/33ms，big 24576B）：四项运行速度均已反超，
     `big` 体积也更小（19456 vs 24576）。
-  - 对照老 `-O2`（207/110/58/27ms，big 19456B）：`compute 109 vs 110ms`、
-    `fib 27 vs 27ms` 持平或略快，`sieve 269 vs 207ms`（1.30x）、
-    `sort 79 vs 58ms`（1.36x）仍有差距；下一步继续补真正 move coalescing、
-    spill 槽复用、循环 LSR/强度削减与窥孔。
+  - 对照老 `-O2`（207/110/58/27ms，big 19456B）：`compute 110 vs 110ms`
+    持平、`fib 28 vs 27ms` 接近，`sieve 240 vs 207ms`（1.16x）、
+    `sort 79 vs 58ms`（1.36x）仍有差距；下一步继续补 move coalescing、
+    spill 槽复用、别名感知内存优化/DSE 与窥孔。
 
 ## toscc 标量 benchmark 对照（12 例）
 
@@ -688,26 +702,26 @@ __goc_iat_thunk_GetCurrentProcessId:
   参考值一致（12/12）。
 - **代码大小**按 PE `.text` 节 `VirtualSize` 比较（不用被 512B 对齐量化的总文件
   大小），单位字节：
-  - 逐例 old / oldO2 / core：arith 638/477/458、calls 745/701/680、
-    crc32 604/404/495、fib 294/184/250、globals 1019/765/742、
-    ifexpr 1006/934/1004、loops 595/291/330、matmul 997/673/819、
-    sieve 731/443/487、sort 944/558/650、spill 1882/1369/1177、
-    unsigned 606/434/405。
-  - 总计：old **10061 B**、old `-O2` **7233 B**、core **7497 B**；core 比
-    老默认小 25.5%，比老 `-O2` 大 3.7%。core 在 arith/calls/globals/spill/
-    unsigned 上小于 oldO2，在 crc32/fib/ifexpr/loops/matmul/sieve/sort
-    上仍大于 oldO2。
+  - 逐例 old / oldO2 / core：arith 638/477/254、calls 745/701/524、
+    crc32 604/404/406、fib 294/184/233、globals 1019/765/580、
+    ifexpr 1006/934/551、loops 595/291/250、matmul 997/673/592、
+    sieve 731/443/364、sort 944/558/486、spill 1882/1369/1299、
+    unsigned 606/434/332。
+  - 总计：old **10061 B**、old `-O2` **7233 B**、core **5871 B**；core 比
+    老默认小 41.6%，比老 `-O2` 小 18.8%，并且每个用例都小于老默认。
+    相对 oldO2 仅 crc32 大 2 B、fib 大 49 B，其余 10 例均更小。
 - **速度**用 `bench_main` 包装并按每例选定的重复次数扩展到每配置约
   300–650ms（预热后 3 次中位数，消除进程启动噪声；单位 ms，越短越快）：
-  - 逐例 old / oldO2 / core：arith 337/312/146、calls 519/313/233、
-    crc32 454/312/456、fib 377/345/355、globals 392/324/231、
-    ifexpr 434/300/400、loops 645/322/410、matmul 439/364/251、
-    sieve 609/317/436、sort 513/304/463、spill 508/317/216、
+  - 逐例 old / oldO2 / core：arith 337/312/145、calls 519/313/220、
+    crc32 454/312/396、fib 377/345/355、globals 392/324/230、
+    ifexpr 434/300/398、loops 645/322/409、matmul 439/364/244、
+    sieve 609/317/447、sort 513/304/377、spill 508/317/212、
     unsigned 431/301/312。
   - 重复次数分别为 48M/40M/600k/1300/10M/60M/14M/300k/660k/550k/2.5M/72M；
     三配置的 scaled 退出码逐例一致，结果也与 toscc 参考一致。
-  - 新增常量代数化简后 `arith` 的常量表达式被折叠，core 236ms；`matmul`/
-    `spill`/`globals` 等也快于 oldO2，`ifexpr`/`loops`/`sieve`/`sort` 仍落后。
+  - 内联与 LSR/GEP 直接寻址后，`arith/calls/globals/matmul/spill` 快于
+    oldO2，`fib/unsigned` 接近；`crc32/ifexpr/loops/sieve/sort` 仍落后，
+    其中 `sort` 已从 463ms 降到 377ms（LSR + 直接 GEP 收益明显）。
 
 ## 9. 风险与控制
 

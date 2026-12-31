@@ -107,6 +107,22 @@ int main(void) {
 }`, 18)
 }
 
+func TestCoreX64LoopStrengthReductionUnsignedWrap(t *testing.T) {
+	coreRunExit(t, `
+int a[4];
+int main(void) {
+    int sum = 0;
+    unsigned int i;
+    a[0] = 1; a[1] = 2; a[2] = 4; a[3] = 8;
+    i = 0xfffffffeu;
+    while (i != 2u) {
+        if (i < 4u) sum = sum + a[i];
+        i = i + 1u;
+    }
+    return sum;
+}`, 3)
+}
+
 func TestCoreX64GlobalsRecursion(t *testing.T) {
 	coreRunExit(t, `
 int g = 5;

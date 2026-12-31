@@ -14,9 +14,11 @@ import (
 //   - folds selects with constant conditions
 //   - folds integer constants and algebraic identities, strength-reduces
 //     multiply/unsigned divide/remainder by powers of two
+//   - folds redundant extension casts in GEP indices
 //   - dominator-scoped GVN for pure scalar/address expressions and
 //     non-volatile loads (loads are invalidated by stores, calls and asm)
 //   - natural-loop LICM for pure non-trapping instructions
+//   - loop strength reduction for GEPs driven by simple counted inductions
 //   - removes dead pure instructions transitively and drops their values
 //
 // The pass preserves types and the CFG; it is intended to run after
@@ -553,6 +555,7 @@ func simplifyFunction(fn *Function) error {
 	if err := simplifyCFG(fn); err != nil {
 		return err
 	}
+	runLSR(fn)
 
 	// Count uses and transitively remove dead pure instructions.
 	uses := map[*Value]int{}

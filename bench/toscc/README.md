@@ -30,19 +30,23 @@ is quantized by section/raw alignment). Values are bytes:
 
 | case | old default | old `-O2` | core |
 |---|---:|---:|---:|
-| arith | 638 | 477 | 458 |
-| calls | 745 | 701 | 680 |
-| crc32 | 604 | 404 | 495 |
-| fib | 294 | 184 | 250 |
-| globals | 1019 | 765 | 742 |
-| ifexpr | 1006 | 934 | 1004 |
-| loops | 595 | 291 | 330 |
-| matmul | 997 | 673 | 819 |
-| sieve | 731 | 443 | 487 |
-| sort | 944 | 558 | 650 |
-| spill | 1882 | 1369 | 1177 |
-| unsigned | 606 | 434 | 405 |
-| **total** | **10061** | **7233** | **7497** |
+| arith | 638 | 477 | 254 |
+| calls | 745 | 701 | 524 |
+| crc32 | 604 | 404 | 406 |
+| fib | 294 | 184 | 233 |
+| globals | 1019 | 765 | 580 |
+| ifexpr | 1006 | 934 | 551 |
+| loops | 595 | 291 | 250 |
+| matmul | 997 | 673 | 592 |
+| sieve | 731 | 443 | 364 |
+| sort | 944 | 558 | 486 |
+| spill | 1882 | 1369 | 1299 |
+| unsigned | 606 | 434 | 332 |
+| **total** | **10061** | **7233** | **5871** |
+
+Core is smaller than the old default backend on every case. Its total is 5871 B,
+18.8% below old `-O2`; only `crc32` (406 vs 404) and `fib` (233 vs 184) are
+slightly larger than old `-O2`.
 
 ## Speed
 
@@ -54,17 +58,17 @@ rough work estimates so every configuration stays in the 300-650 ms range.
 
 | case | repeat count | old default | old `-O2` | core |
 |---|---:|---:|---:|---:|
-| arith | 48,000,000 | 337 | 312 | **146** |
-| calls | 40,000,000 | 519 | 313 | **233** |
-| crc32 | 600,000 | 454 | 312 | 456 |
+| arith | 48,000,000 | 337 | 312 | **145** |
+| calls | 40,000,000 | 519 | 313 | **220** |
+| crc32 | 600,000 | 454 | 312 | 396 |
 | fib | 1,300 | 377 | 345 | 355 |
-| globals | 10,000,000 | 392 | 324 | **231** |
-| ifexpr | 60,000,000 | 434 | 300 | 400 |
-| loops | 14,000,000 | 645 | 322 | 410 |
-| matmul | 300,000 | 439 | 364 | **251** |
-| sieve | 660,000 | 609 | 317 | 436 |
-| sort | 550,000 | 513 | 304 | 463 |
-| spill | 2,500,000 | 508 | 317 | **216** |
+| globals | 10,000,000 | 392 | 324 | **230** |
+| ifexpr | 60,000,000 | 434 | 300 | 398 |
+| loops | 14,000,000 | 645 | 322 | 409 |
+| matmul | 300,000 | 439 | 364 | **244** |
+| sieve | 660,000 | 609 | 317 | 447 |
+| sort | 550,000 | 513 | 304 | 377 |
+| spill | 2,500,000 | 508 | 317 | **212** |
 | unsigned | 72,000,000 | 431 | 301 | 312 |
 
 All three configurations also produced identical scaled exit codes for every

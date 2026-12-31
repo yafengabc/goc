@@ -928,6 +928,122 @@ func TestSimplifyLICM(t *testing.T) {
 	}
 }
 
+func buildLSRLoopModule(t *testing.T, idxType *Type, withOffset bool) (*Module, *Function, *Block, *Block) {
+	t.Helper()
+	m := NewModule("lsr", X86_64Windows())
+	fn, _ := m.NewFunction("f", FuncOf(idxType, []*Type{PtrTo(idxType), idxType}, false), []string{"p", "n"})
+	header := fn.NewBlock("header")
+	body := fn.NewBlock("body")
+	exit := fn.NewBlock("exit")
+	b := NewBuilder(fn)
+	p, n := fn.Params[0], fn.Params[1]
+	zero := b.ConstInt(0, idxType)
+	one := b.ConstInt(1, idxType)
+	b.Br(header)
+
+	b.SetBlock(header)
+	iv := b.Phi(idxType)
+	acc := b.Phi(idxType)
+	b.AddIncoming(iv, fn.Entry, zero)
+	b.AddIncoming(acc, fn.Entry, zero)
+	var cond *Value
+	if idxType.Signed {
+		cond = b.ICmp(CmpSlt, iv.Result, n)
+	} else {
+		cond = b.ICmp(CmpUlt, iv.Result, n)
+	}
+	b.CondBr(cond, body, exit)
+
+	b.SetBlock(body)
+	idx := iv.Result
+	if withOffset {
+		idx = b.Add(idx, one)
+	}
+	addr := b.GEP(p, idx)
+	v := b.Load(addr, 0, false)
+	acc2 := b.Add(acc.Result, v)
+	next := b.Add(iv.Result, one)
+	b.AddIncoming(iv, body, next)
+	b.AddIncoming(acc, body, acc2)
+	b.Br(header)
+
+	b.SetBlock(exit)
+	b.Ret(acc.Result)
+	if err := b.Err(); err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	return m, fn, header, body
+}
+
+func TestSimplifyLSRPtrInduction(t *testing.T) {
+	m, fn, header, _ := buildLSRLoopModule(t, I32, false)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	ptrPhis := 0
+	for _, in := range header.Instrs {
+		if in != nil && in.Op == OpPhi && in.Result != nil && in.Result.Type.IsPtr() {
+			ptrPhis++
+		}
+	}
+	if ptrPhis != 1 {
+		t.Fatalf("expected one pointer induction phi, got %d\n%s", ptrPhis, fn.Dump())
+	}
+	if n := countOps(fn, OpGEP); n != 2 {
+		t.Fatalf("expected preheader init and latch update GEP only, got %d\n%s", n, fn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
+func TestSimplifyLSROffset(t *testing.T) {
+	m, fn, header, _ := buildLSRLoopModule(t, I32, true)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	ptrPhis := 0
+	for _, in := range header.Instrs {
+		if in != nil && in.Op == OpPhi && in.Result != nil && in.Result.Type.IsPtr() {
+			ptrPhis++
+		}
+	}
+	if ptrPhis != 1 {
+		t.Fatalf("expected one shared pointer induction phi, got %d\n%s", ptrPhis, fn.Dump())
+	}
+	// Preheader init, latch update, and the body's constant-offset GEP.
+	if n := countOps(fn, OpGEP); n != 3 {
+		t.Fatalf("expected three GEPs after offset LSR, got %d\n%s", n, fn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
+func TestSimplifyLSRSkipsNarrowUnsignedIndex(t *testing.T) {
+	m, fn, header, _ := buildLSRLoopModule(t, U32, false)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	for _, in := range header.Instrs {
+		if in != nil && in.Op == OpPhi && in.Result != nil && in.Result.Type.IsPtr() {
+			t.Fatalf("unsigned narrow index must not be strength-reduced\n%s", fn.Dump())
+		}
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
 func TestPassManager(t *testing.T) {
 	m := buildSumModule(t)
 	pm := Pipeline(VerifyPass{})
