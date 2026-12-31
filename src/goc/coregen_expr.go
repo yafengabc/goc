@@ -695,6 +695,9 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 			if err != nil {
 				return nil, nil, err
 			}
+			if fn.ImportLibrary != "" && funcDeclHasAggregateABI(fd) {
+				return nil, nil, fmt.Errorf("taking the address of imported DLL function %q with aggregate by-value parameters or return is not implemented", x.Name)
+			}
 			v := fg.b.FuncAddr(fn)
 			if v == nil {
 				return nil, nil, fg.b.Err()
@@ -1514,6 +1517,24 @@ func isAggregateFrontendType(t *frontend.Type) bool {
 	return t != nil && (t.Kind == frontend.KStruct || t.Kind == frontend.KUnion)
 }
 
+// funcDeclHasAggregateABI reports whether fd passes or returns a struct/union
+// by value. Imported DLL functions with such signatures use the Win64 lowered
+// carrier ABI, which differs from the internal function-pointer ABI.
+func funcDeclHasAggregateABI(fd *frontend.FuncDecl) bool {
+	if fd == nil {
+		return false
+	}
+	if isAggregateFrontendType(fd.Ret) {
+		return true
+	}
+	for _, pt := range fd.ParamTypes {
+		if isAggregateFrontendType(pt) {
+			return true
+		}
+	}
+	return false
+}
+
 // aggregateArgTemp evaluates an aggregate call argument and copies it into a
 // fresh caller-side temporary for the internal by-value ABI.
 func (fg *funcGen) aggregateArgTemp(ae frontend.Expr, paramCore *core.Type) (*core.Value, error) {
@@ -1569,17 +1590,16 @@ func (fg *funcGen) evalCall(x *frontend.Call) (*core.Value, *frontend.Type, erro
 		return nil, nil, fmt.Errorf("call to undefined function %q", x.Name)
 	}
 	retType := fd.Ret
-	hiddenSret := isAggregateFrontendType(retType)
 	ft := fn.Type
-	if fn.External {
-		if hiddenSret {
-			return nil, nil, fmt.Errorf("external function @%s returning aggregate by value is not implemented", x.Name)
-		}
-		for _, pt := range fd.ParamTypes {
-			if isAggregateFrontendType(pt) {
-				return nil, nil, fmt.Errorf("external function @%s taking aggregate by value is not implemented", x.Name)
-			}
-		}
+	dllABI := fn.External && fn.ImportLibrary != ""
+	retAgg := isAggregateFrontendType(retType)
+	// Internal and DLL large-aggregate returns both use a hidden first sret
+	// pointer and a void core return; a DLL small aggregate returns a raw
+	// integer in RAX and is copied back into a caller temporary.
+	hiddenSret := retAgg && ft.Ret != nil && ft.Ret.IsVoid()
+	smallAggRet := retAgg && !hiddenSret
+	if smallAggRet && (!dllABI || ft.Ret == nil || !ft.Ret.IsInt()) {
+		return nil, nil, fmt.Errorf("call to %s: aggregate return has no raw integer carrier", x.Name)
 	}
 	paramCts := ft.Params
 	if hiddenSret {
@@ -1603,7 +1623,16 @@ func (fg *funcGen) evalCall(x *frontend.Call) (*core.Value, *frontend.Type, erro
 	}
 	for i, ae := range x.Args {
 		if i < len(fd.ParamTypes) && isAggregateFrontendType(fd.ParamTypes[i]) {
-			tmp, err := fg.aggregateArgTemp(ae, paramCts[i])
+			pc := paramCts[i]
+			if dllABI && pc.IsInt() {
+				raw, err := fg.dllSmallAggregateArg(ae, fd.ParamTypes[i], pc)
+				if err != nil {
+					return nil, nil, fmt.Errorf("call to %s arg %d: %w", x.Name, i, err)
+				}
+				args = append(args, raw)
+				continue
+			}
+			tmp, err := fg.aggregateArgTemp(ae, pc)
 			if err != nil {
 				return nil, nil, fmt.Errorf("call to %s arg %d: %w", x.Name, i, err)
 			}
@@ -1631,7 +1660,76 @@ func (fg *funcGen) evalCall(x *frontend.Call) (*core.Value, *frontend.Type, erro
 	if hiddenSret {
 		return sretTmp, retType, nil
 	}
+	if smallAggRet {
+		tmp, err := fg.aggregateFromRawInt(res, retType, ft.Ret)
+		if err != nil {
+			return nil, nil, fmt.Errorf("call to %s return: %w", x.Name, err)
+		}
+		return tmp, retType, nil
+	}
 	return res, retType, nil
+}
+
+// dllSmallAggregateArg evaluates an aggregate argument to an imported DLL
+// function whose Win64 size is 1/2/4/8 bytes, loading the object's raw bytes
+// into the integer carrier type (passed in a GP/stack slot).
+func (fg *funcGen) dllSmallAggregateArg(ae frontend.Expr, paramFT *frontend.Type, rawType *core.Type) (*core.Value, error) {
+	if rawType == nil || !rawType.IsInt() || rawType.Bits != 8 && rawType.Bits != 16 && rawType.Bits != 32 && rawType.Bits != 64 {
+		return nil, fmt.Errorf("internal: bad DLL aggregate carrier %s", rawType)
+	}
+	wantCT, err := fg.cg.convertType(paramFT)
+	if err != nil {
+		return nil, err
+	}
+	sz, err := fg.cg.ti.SizeOf(wantCT)
+	if err != nil {
+		return nil, err
+	}
+	if sz*8 != int64(rawType.Bits) {
+		return nil, fmt.Errorf("DLL aggregate carrier %s does not match size %d", rawType, sz)
+	}
+	v, at, err := fg.evalExpr(ae)
+	if err != nil {
+		return nil, err
+	}
+	if !isAggregateFrontendType(at) {
+		return nil, fmt.Errorf("aggregate argument has non-aggregate type")
+	}
+	if v == nil || v.Type == nil || !v.Type.IsPtr() || v.Type.Elem == nil || !v.Type.Elem.Equal(wantCT) {
+		return nil, fmt.Errorf("aggregate argument type mismatch")
+	}
+	rawPtr := fg.b.BitCast(v, core.PtrTo(rawType))
+	raw := fg.b.Load(rawPtr, 0, false)
+	if raw == nil {
+		return nil, fg.b.Err()
+	}
+	return raw, nil
+}
+
+// aggregateFromRawInt receives a small aggregate returned in a raw integer
+// register and copies its low bytes into a fresh aggregate temporary.
+func (fg *funcGen) aggregateFromRawInt(raw *core.Value, retFT *frontend.Type, rawType *core.Type) (*core.Value, error) {
+	if raw == nil || raw.Type == nil || !raw.Type.IsInt() {
+		return nil, fmt.Errorf("aggregate return value is not a raw integer")
+	}
+	if !raw.Type.Equal(rawType) {
+		return nil, fmt.Errorf("aggregate return carrier %s, want %s", raw.Type, rawType)
+	}
+	ct, err := fg.cg.convertType(retFT)
+	if err != nil {
+		return nil, err
+	}
+	sz, err := fg.cg.ti.SizeOf(ct)
+	if err != nil {
+		return nil, err
+	}
+	if sz*8 != int64(raw.Type.Bits) {
+		return nil, fmt.Errorf("aggregate return carrier %s does not match size %d", raw.Type, sz)
+	}
+	tmp := fg.b.Alloca(ct, 0)
+	rawPtr := fg.b.BitCast(tmp, core.PtrTo(raw.Type))
+	fg.b.Store(rawPtr, raw, 0, false)
+	return tmp, nil
 }
 
 // evalIndirectCall evaluates a call through a computed function-pointer value.

@@ -842,6 +842,60 @@ int main(void) { struct P p = {1}; return f(1, p); }`)
 	}
 }
 
+func TestCoreGenDLLAggregateABI(t *testing.T) {
+	src := `
+struct P { int x; int y; };
+struct Q { int x; int y; int z; };
+struct B { char c; };
+struct S2 { short a; short b; };
+extern struct P getp(int a, int b), user32;
+extern struct B getb(void), user32;
+extern struct S2 gets2(void), user32;
+extern struct Q getq(int a, int b), user32;
+extern int usep(struct Q q, struct B b, struct S2 s), user32;
+int main(void) {
+    struct P p = getp(1, 2);
+    struct Q q = {1, 2, 3};
+    struct B b = getb();
+    struct S2 s = gets2();
+    q = getq(4, 5);
+    return p.x + usep(q, b, s);
+}`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`declare func @getp(i32, i32) -> u64 import "user32"`,
+		`declare func @getb() -> u8 import "user32"`,
+		`declare func @gets2() -> u32 import "user32"`,
+		`declare func @getq(*@Q {x: i32, y: i32, z: i32}, i32, i32) -> void import "user32"`,
+		`declare func @usep(*@Q {x: i32, y: i32, z: i32}, u8, u32) -> i32 import "user32"`,
+		`call u64 @getp(1, 2)`,
+		`call void @getq(`,
+		`store u64`,
+		`load u8`,
+		`load u32`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+}
+
+func TestCoreGenRejectsImportedAggregateAddress(t *testing.T) {
+	prog, err := parseCoreModule(t, `
+struct P { int x; int y; };
+extern struct P getp(void), user32;
+int main(void) {
+    struct P (*fp)(void) = getp;
+    return fp().x;
+}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := GenCoreModule(prog, false); err == nil || !strings.Contains(err.Error(), "taking the address") {
+		t.Fatalf("imported aggregate address error = %v", err)
+	}
+}
+
 func TestCoreGenWideStrings(t *testing.T) {
 	src := `
 unsigned short *wp = L"hi";

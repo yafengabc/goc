@@ -103,9 +103,9 @@ C AST (goc/frontend)
   - 外部函数原型自动转为 core `declare func`
   - `GenCoreModule(prog, linux)` + `goc -emit-core-ir`（/`--emit-core-ir`）文本输出
   - 明确拒绝：Linux x86-64 的 long double（需 x87 后端）、内联汇编、
-    外部 DLL 聚合按值 ABI（goto/label、varargs/stdarg、基础 struct/union
-    （含 bit-field）、窄/宽字符串、float/double 与 Windows MSVC 语义的
-    long double 已支持）
+    取外部 DLL 聚合按值函数的地址（goto/label、varargs/stdarg、基础 struct/union
+    （含 bit-field）、窄/宽字符串、float/double、外部 DLL 聚合按值 ABI 与
+    Windows MSVC 语义的 long double 已支持）
   - `src/goc/coregen_test.go` 覆盖简单调用/if、循环/数组/指针、globals/外部声明/
     递归、逻辑短路/三目、零初始化指针，并验证旧 goc 路径仍可工作。
 - **M1 之后的下一步**：把 `coregen` 接入新的 x64 后端（M2），在此之前可先扩展
@@ -436,8 +436,9 @@ __goc_iat_thunk_GetCurrentProcessId:
   返回 void），调用方分配临时对象并传入。定义、原型、函数指针类型共用同一转换。
 - 聚合表达式（局部/全局/成员/数组元素/调用结果/赋值结果）在 coregen 层以“对象地址”
   表示；成员访问、局部初始化、整体赋值、`return` 自动从该地址复制字节。
-- 外部 DLL 函数按值传/返聚合仍明确拒绝（Win64 真实聚合 ABI 与内部 ABI 不同）；
-  函数指针间接调用、递归、聚合参数内部修改隔离均支持。
+- 外部 DLL 函数按值传/返聚合的 Win64 ABI 见后续章节；取此类导入函数地址仍明确
+  拒绝（函数指针 ABI 与内部 ABI 不同）。函数指针间接调用、递归、聚合参数内部修改
+  隔离均支持。
 - 测试：`make/add/sum` 结构体返回、按值传参、调用结果成员访问
   `make(5,6).x`、函数指针 `fp(a,c)`，在 PE 可执行和 COFF 对象路径运行并验证
   调用方对象不被被调修改，结果 43。
@@ -514,6 +515,22 @@ __goc_iat_thunk_GetCurrentProcessId:
   `va_copy`/聚合实参拒绝；x64 在 PE 可执行与 COFF 对象路径运行包含 7 个实参跨栈、
   有符号/无符号窄类型提升、float->double 提升、指针 va_arg、va_copy、固定 float
   命名参数、函数指针间接变参调用，退出码 136；外部 DLL 浮点变参明确报错。
+
+## M2 C 语言特性：外部 DLL 聚合按值 Win64 ABI
+
+- `convertDLLFuncSignature` 仅对带 DLL 提示的导入声明（`extern ... , user32;`）
+  按真实 Win64 聚合 ABI 降低 core 签名：
+  - 大小 1/2/4/8 字节的 struct/union 参数用无符号整数载体 `u8/u16/u32/u64`
+    传递（调用方从聚合临时对象按小端原始字节 load 到整数槽）；返回同样用
+    `u8/u16/u32/u64` 从 RAX 接收，再写回调用方聚合临时对象。
+  - 其他大小（如 12 字节 struct）按指针传递调用方副本；返回使用隐藏首参数
+    `__sret` 指针并返回 void，自动计入固定参数位置。
+- 内部 goc 函数、无 DLL 提示的跨单元声明和函数指针仍使用内部“指针副本 +
+  sret”ABI；导入 DLL 的聚合函数地址/全局函数指针初值明确报错，避免混用两套 ABI。
+- 测试：coregen 校验 1/2/4/8 字节返回载体、大聚合指针参数与隐藏 sret 声明及
+  IR 调用形态；x64 在 PE 可执行与 COFF 对象路径实际调用 user32 `PtInRect`
+  （POINT 8 字节按值参数）和 kernel32 `GetLargestConsoleWindowSize`（COORD
+  4 字节按值返回），退出码分别为 7 和 42。
 
 ## 9. 风险与控制
 

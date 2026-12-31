@@ -229,7 +229,78 @@ func (cg *coreGen) convertFuncSignature(retFT *frontend.Type, paramFT []*fronten
 }
 
 func (cg *coreGen) convertFuncType(fd *frontend.FuncDecl) (*core.Type, error) {
+	if fd != nil && fd.DLL != "" && !cg.linux {
+		return cg.convertDLLFuncSignature(fd.Ret, fd.ParamTypes, fd.Variadic)
+	}
 	return cg.convertFuncSignature(fd.Ret, fd.ParamTypes, fd.Variadic)
+}
+
+// dllRawAggType reports whether a Win64 aggregate is passed/returned in a
+// single integer register (size 1, 2, 4 or 8) and returns the raw integer core
+// type used to carry its bytes. Larger aggregates pass by pointer / hidden sret.
+func (cg *coreGen) dllRawAggType(ct *core.Type) (*core.Type, bool, error) {
+	if ct == nil || ct.Kind != core.StructKind {
+		return nil, false, nil
+	}
+	sz, err := cg.ti.SizeOf(ct)
+	if err != nil {
+		return nil, false, err
+	}
+	switch sz {
+	case 1:
+		return core.U8, true, nil
+	case 2:
+		return core.U16, true, nil
+	case 4:
+		return core.U32, true, nil
+	case 8:
+		return core.U64, true, nil
+	}
+	return nil, false, nil
+}
+
+// convertDLLFuncSignature lowers an imported Windows DLL prototype to the
+// real Win64 ABI: aggregates of 1/2/4/8 bytes travel/return as raw integers in
+// RAX/GP slots, while larger aggregates use a caller-provided pointer (and a
+// hidden first sret pointer for returns). Internal goc functions keep the
+// pointer-copy internal ABI from convertFuncSignature.
+func (cg *coreGen) convertDLLFuncSignature(retFT *frontend.Type, paramFT []*frontend.Type, variadic bool) (*core.Type, error) {
+	ret, err := cg.convertType(retFT)
+	if err != nil {
+		return nil, err
+	}
+	var params []*core.Type
+	if ret.Kind == core.StructKind {
+		raw, small, err := cg.dllRawAggType(ret)
+		if err != nil {
+			return nil, err
+		}
+		if small {
+			ret = raw
+		} else {
+			params = append(params, core.PtrTo(ret))
+			ret = core.VoidType
+		}
+	}
+	for _, pt := range paramFT {
+		ct, err := cg.convertType(pt)
+		if err != nil {
+			return nil, err
+		}
+		if ct.Kind == core.StructKind {
+			raw, small, err := cg.dllRawAggType(ct)
+			if err != nil {
+				return nil, err
+			}
+			if small {
+				ct = raw
+			} else {
+				ct = core.PtrTo(ct)
+			}
+		}
+		params = append(params, ct)
+	}
+	return core.FuncOf(ret, params, variadic), nil
 }
 
 // convertType maps the M1 C subset onto core scalar/pointer/array/function
@@ -1169,6 +1240,9 @@ func (cg *coreGen) constInit(e frontend.Expr, ct *core.Type) (*core.Value, error
 				fn, err := cg.lookupFunction(x.Name)
 				if err != nil {
 					return nil, err
+				}
+				if fn.ImportLibrary != "" && funcDeclHasAggregateABI(fd) {
+					return nil, fmt.Errorf("taking the address of imported DLL function %q with aggregate by-value parameters or return is not implemented", x.Name)
 				}
 				return &core.Value{Kind: core.VFunc, Type: core.PtrTo(fn.Type), Func: fn}, nil
 			}

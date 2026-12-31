@@ -710,13 +710,49 @@ int main(void) {
 	}
 }
 
-func TestCoreX64RejectsExternalAggregateByValue(t *testing.T) {
-	prog, err := parseCoreModule(t, `struct P { int x; }; extern int f(struct P p), kernel32; int main(void) { struct P p = {1}; return f(p); }`)
-	if err != nil {
-		t.Fatal(err)
+func TestCoreX64DLLAggregateSmallParam(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Win32 DLL call is Windows-only")
 	}
-	if mod, err := GenCoreModule(prog, false); err == nil || !strings.Contains(err.Error(), "external function") {
-		t.Fatalf("expected external aggregate ABI rejection, got module=%v err=%v", mod, err)
+	src := `
+struct POINT { int x; int y; };
+struct RECT { int l; int t; int r; int b; };
+extern int PtInRect(struct RECT *rc, struct POINT pt), user32;
+int main(void) {
+    struct RECT r = {0, 0, 100, 100};
+    struct POINT inside = {50, 60};
+    struct POINT outside = {150, 20};
+    if (!PtInRect(&r, inside)) return 1;
+    if (PtInRect(&r, outside)) return 2;
+    return 7;
+}`
+	coreRunExit(t, src, 7)
+	if got := linkCoreObjectsAndExit(t, src); got != 7 {
+		t.Fatalf("object DLL small aggregate param exit = %d, want 7", got)
+	}
+}
+
+func TestCoreX64DLLAggregateSmallReturn(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Win32 DLL call is Windows-only")
+	}
+	src := `
+struct COORD { short X; short Y; };
+extern void *CreateFileA(char *name, unsigned long access, unsigned long share, void *sec, unsigned long disp, unsigned long flags, void *tmpl), kernel32;
+extern struct COORD GetLargestConsoleWindowSize(void *h), kernel32;
+extern int AllocConsole(void), kernel32;
+extern int FreeConsole(void), kernel32;
+int main(void) {
+    AllocConsole();
+    void *h = CreateFileA("CONOUT$", 0x40000000, 3, 0, 3, 0, 0);
+    struct COORD c = GetLargestConsoleWindowSize(h);
+    int ok = (int)c.X > 0 && (int)c.Y > 0;
+    FreeConsole();
+    return ok ? 42 : 7;
+}`
+	coreRunExit(t, src, 42)
+	if got := linkCoreObjectsAndExit(t, src); got != 42 {
+		t.Fatalf("object DLL small aggregate return exit = %d, want 42", got)
 	}
 }
 
