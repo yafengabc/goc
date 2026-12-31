@@ -20,8 +20,9 @@ import (
 //   - runKnownBits: typed known-zero/known-one analysis and mask/compare folds
 //   - runLICM: natural-loop invariant code motion
 //   - runLinearize: affine linear expression normalization
-//   - foldTrivialPhis / foldDiamondSelect / runThreadPhiBranches / simplifyCFG:
-//     phi/select/branch threading cleanup and linear block merging
+//   - foldTrivialPhis / foldDiamondSelect / runThreadPhiBranches /
+//     runThreadImpliedCompareBranches / simplifyCFG: phi/select/branch threading
+//     cleanup and linear block merging
 //   - runLSR: pointer induction strength reduction
 //   - runDCE: transitive dead pure instruction elimination
 //
@@ -772,6 +773,10 @@ func simplifyFunction(fn *Function) error {
 			phiChanged := foldTrivialPhis(fn, repl, resolve)
 			selChanged := foldDiamondSelect(fn, repl)
 			threadChanged := runThreadPhiBranches(fn)
+			cmpThreadChanged := false
+			if !threadChanged {
+				cmpThreadChanged = runThreadImpliedCompareBranches(fn)
+			}
 			if phiChanged || selChanged {
 				applyRewrites()
 			}
@@ -779,7 +784,7 @@ func simplifyFunction(fn *Function) error {
 			if err != nil {
 				return err
 			}
-			if phiChanged || selChanged || threadChanged || cfgChanged {
+			if phiChanged || selChanged || threadChanged || cmpThreadChanged || cfgChanged {
 				changed = true
 			} else {
 				break
