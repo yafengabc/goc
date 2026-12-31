@@ -1599,6 +1599,46 @@ int main(void) { return sum_pair(9); }`)
 	}
 }
 
+func TestCoreX64DirectALUReusesSecondOperand(t *testing.T) {
+	emit := func(op core.Opcode, typ *core.Type, args []*core.Value, colors map[*core.Value]string) string {
+		t.Helper()
+		res := &core.Value{Kind: core.VReg, Type: typ}
+		colors[res] = "r8"
+		g := &x64Gen{regAlloc: &coreRegAllocResult{color: colors}}
+		in := &core.Instr{Op: op, Args: args, Result: res}
+		if err := g.emitBinary(in); err != nil {
+			t.Fatalf("emitBinary: %v", err)
+		}
+		return g.out.String()
+	}
+
+	// u32 commutative op: dst already holds the second operand; combine the
+	// first directly and skip redundant zero-extension.
+	u0 := &core.Value{Kind: core.VReg, Type: core.U32}
+	u1 := &core.Value{Kind: core.VReg, Type: core.U32}
+	got := emit(core.OpAdd, core.U32, []*core.Value{u0, u1}, map[*core.Value]string{u0: "r9", u1: "r8"})
+	if got != "\tadd r8d, r9d\n" {
+		t.Fatalf("u32 add reuse emitted %q", got)
+	}
+
+	// i32 subtraction with dst holding the subtrahend uses neg+add and a
+	// single sign-extension, with no capture moves through rax.
+	i0 := &core.Value{Kind: core.VReg, Type: core.I32}
+	i1 := &core.Value{Kind: core.VReg, Type: core.I32}
+	got = emit(core.OpSub, core.I32, []*core.Value{i0, i1}, map[*core.Value]string{i0: "r9", i1: "r8"})
+	if !strings.Contains(got, "\tneg r8d\n") || !strings.Contains(got, "\tadd r8d, r9d\n") ||
+		!strings.Contains(got, "\tmovsxd r8, r8d\n") || strings.Contains(got, "rax") {
+		t.Fatalf("i32 reversed sub emitted %q", got)
+	}
+
+	// Same value on both sides: x - x becomes zero directly.
+	same := &core.Value{Kind: core.VReg, Type: core.I32}
+	got = emit(core.OpSub, core.I32, []*core.Value{same, same}, map[*core.Value]string{same: "r8"})
+	if !strings.Contains(got, "\txor r8d, r8d\n") || strings.Contains(got, "neg") || strings.Contains(got, "rax") {
+		t.Fatalf("i32 self sub emitted %q", got)
+	}
+}
+
 func TestCoreX64FusedSelectCompareLiveness(t *testing.T) {
 	m := core.NewModule("fusedsel", core.X86_64Windows())
 	id, _ := m.NewFunction("id", core.FuncOf(core.I32, []*core.Type{core.I32}, false), []string{"v"})

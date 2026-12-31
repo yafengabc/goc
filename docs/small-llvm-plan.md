@@ -783,6 +783,14 @@ __goc_iat_thunk_GetCurrentProcessId:
     edge 块入边。短路的 `&&`/`||` 不再物化 i1 phi 再测一次，后端可直接融合比较
     与分支。`sort` 的 `j >= 0 && a[j] > key` 热循环 `.text` 437→404 B、
     314→264 ms；总 `.text` 2673→2640 B（比 clang `-Os` 2720 B 小约 3%）
+  - x64 直接目的 ALU 复用与 32 位操作：直接目的 ALU 在结果寄存器已经持有
+    第二操作数时不再经 `rax` 捕获，交换律运算（add/imul/and/or/xor）直接
+    `op dst, src`，subtraction 用 `neg dst; add dst, x`（同一值则直接清零）；
+    i32/u32 直接 ALU/移位改用 32 位指令（少 REX.W 字节且硬件自动零扩展高 32
+    位），u32 结果跳过冗余 `mov r32, r32`，signed i32 仍保留一次 `movsxd`。
+    `calls` 184→178、`fib` 209→201、`crc32` 306→292（速度 261→237 ms）、
+    `matmul` 523→512、`sort` 404→398 B，总 `.text` 2640→2595 B（比 clang
+    `-Os` 2720 B 小约 5%，12 例中双方各赢 6 例）
 - 测试：`TestCoreX64RegisterAllocationPressure` 在 PE 与 COFF 对象路径运行
   12 个整数和 12 个 double 的循环轮换 phi（强制 GPR/XMM 压力与 spill）、
   跨调用浮点值保活及 helper 调用，结果 42；`TestSimplifyConditionsGVNAndDCE`、
@@ -822,7 +830,8 @@ __goc_iat_thunk_GetCurrentProcessId:
   `TestCoreX64SROAPromotesLocalStructFields` 验证局部 struct 字段经 SROA +
   mem2reg 后无 alloca/load/store 且运行正确，
   `TestCoreX64FusedSelectCompareLiveness` 验证融合 select 的 cmp 操作数跨调用
-  保持存活，
+  保持存活，`TestCoreX64DirectALUReusesSecondOperand` 校验直接目的 ALU 复用
+  第二操作数、反向减法与 u32 零扩展省略，
   `TestCoreX64BitFields` 回归验证位域复合赋值，
   `TestCoreX64BranchFallthrough` 校验简单循环只剩回边一条无条件跳转；
   goa `isa_test.go` 校验 `movzx/movsx` 字节寄存器编码；全量
@@ -844,26 +853,27 @@ __goc_iat_thunk_GetCurrentProcessId:
   -Wl,-e,_start` 和最小 freestanding `_start`；core 使用 `goc.exe -core-x64`。
 - **代码大小**按原始未缩放 `.c` 的 PE `.text` 节 `VirtualSize` 比较（不用被
   512B 对齐量化的总文件大小），单位字节：
-  - 逐例 clang/core：arith 64/39、calls 160/184、crc32 240/306、
-    fib 128/209、globals 192/228、ifexpr 80/55、loops 96/220、
-    matmul 752/523、sieve 432/323、sort 400/404、spill 80/110、
+  - 逐例 clang/core：arith 64/39、calls 160/178、crc32 240/292、
+    fib 128/201、globals 192/228、ifexpr 80/55、loops 96/220、
+    matmul 752/512、sieve 432/323、sort 400/398、spill 80/110、
     unsigned 96/39。
-  - 总计：clang **2720 B**、core **2640 B**；core 总大小比 clang 小约 3%，
-    clang 在 7 例更小（calls/crc32/fib/globals/loops/sort/spill），
-    core 在 arith/ifexpr/matmul/sieve/unsigned 更小（unsigned 由 if-conversion
-    暴露内联+常量折叠，212→39 B；sort 由布尔 phi 穿透 437→404 B）。
+  - 总计：clang **2720 B**、core **2595 B**；core 总大小比 clang 小约 5%，
+    clang 在 6 例更小（calls/crc32/fib/globals/loops/spill），
+    core 在 arith/ifexpr/matmul/sieve/sort/unsigned 更小（unsigned 由
+    if-conversion 暴露内联+常量折叠，212→39 B；sort 由布尔 phi 穿透
+    437→404 B，再由直接 ALU 优化到 398 B）。
 - **速度**：每例把 `main` 改名为 `bench_main`，外层重复循环用
   `int (*volatile f)(void) = bench_main; ... acc += f();` 调用，避免 clang 把
   整个基准循环消除或外提；clang/core 使用同一份缩放源码。预热后 3 次中位数，
   单位 ms，越短越快；重复次数分别为
   48M/40M/600k/1300/10M/60M/14M/300k/660k/550k/2.5M/72M：
-  - 逐例 clang/core：arith 56/55、calls 155/183、crc32 209/261、
-    fib 141/342、globals 47/187、ifexpr 68/68、loops 118/369、
-    matmul 48/248、sieve 191/364、sort 123/264、spill 7/26、
-    unsigned 80/82。
-  - core/clang 比值：arith 0.98x、calls 1.18x、crc32 1.25x、fib 2.43x、
-    globals 3.98x、ifexpr 1.00x、loops 3.13x、matmul 5.17x、sieve 1.91x、
-    sort 2.15x、spill 3.71x、unsigned 1.03x；两者 scaled 退出码逐例一致。
+  - 逐例 clang/core：arith 56/56、calls 155/184、crc32 209/237、
+    fib 141/341、globals 47/188、ifexpr 68/69、loops 118/368、
+    matmul 48/246、sieve 191/364、sort 123/265、spill 7/27、
+    unsigned 80/83。
+  - core/clang 比值：arith 1.00x、calls 1.19x、crc32 1.13x、fib 2.42x、
+    globals 4.00x、ifexpr 1.01x、loops 3.12x、matmul 5.13x、sieve 1.91x、
+    sort 2.15x、spill 3.86x、unsigned 1.04x；两者 scaled 退出码逐例一致。
     volatile 调用阻止整循环消除，但 clang 仍会优化/常量折叠 `bench_main` 函数体
     （如 `fib(24)`、`spill`），这是真实优化差距的一部分。
 

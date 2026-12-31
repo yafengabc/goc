@@ -1400,7 +1400,9 @@ func (g *x64Gen) emitBinary(in *core.Instr) error {
 					}
 					fmt.Fprintf(&g.out, "\t%s %s, cl\n", op, shiftDst)
 				}
-				g.canonReg(in.Result.Type, dst)
+				if !(in.Result.Type.Bits == 32 && !in.Result.Type.Signed) {
+					g.canonReg(in.Result.Type, dst)
+				}
 				return nil
 			}
 			var alu string
@@ -1419,32 +1421,92 @@ func (g *x64Gen) emitBinary(in *core.Instr) error {
 				alu = "xor"
 			}
 			if alu != "" {
-				imm, hasImm := g.immOperand(in.Args[1])
+				// Use a 32-bit operation for i32/u32 results: it computes
+				// the same low 32 bits, is one byte shorter without REX.W,
+				// and zero-extends the destination so unsigned results need
+				// no extra canonicalization.
+				alu32 := in.Result.Type.Bits == 32
+				dstOp := dst
+				raxOp := "rax"
+				if alu32 {
+					if r32, ok := gpr32Names[dst]; ok {
+						dstOp = r32
+					}
+					raxOp = "eax"
+				}
+				opReg := func(r string) string {
+					if alu32 {
+						if r32, ok := gpr32Names[r]; ok {
+							return r32
+						}
+					}
+					return r
+				}
+				imm0, hasImm0 := g.immOperand(in.Args[0])
+				imm1, hasImm1 := g.immOperand(in.Args[1])
+				r0 := g.gprOf(in.Args[0])
 				r1 := g.gprOf(in.Args[1])
-				captured := ""
-				if r1 == dst {
-					if err := g.loadVal(in.Args[1], "rax"); err != nil {
-						return err
+				commutative := in.Op != core.OpSub
+				if r1 == dst && commutative {
+					// dst already holds the second operand. For commutative
+					// ops keep it as the accumulator and combine the first
+					// operand directly, avoiding capture/restore moves.
+					if r0 == dst {
+						fmt.Fprintf(&g.out, "\t%s %s, %s\n", alu, dstOp, dstOp)
+					} else if hasImm0 {
+						fmt.Fprintf(&g.out, "\t%s %s, %d\n", alu, dstOp, imm0)
+					} else if r0 != "" {
+						fmt.Fprintf(&g.out, "\t%s %s, %s\n", alu, dstOp, opReg(r0))
+					} else {
+						if err := g.loadVal(in.Args[0], "rax"); err != nil {
+							return err
+						}
+						fmt.Fprintf(&g.out, "\t%s %s, %s\n", alu, dstOp, raxOp)
 					}
-					captured = "rax"
-				}
-				if err := g.loadVal(in.Args[0], dst); err != nil {
-					return err
-				}
-				switch {
-				case hasImm:
-					fmt.Fprintf(&g.out, "\t%s %s, %d\n", alu, dst, imm)
-				case captured != "":
-					fmt.Fprintf(&g.out, "\t%s %s, %s\n", alu, dst, captured)
-				case r1 != "" && r1 != dst:
-					fmt.Fprintf(&g.out, "\t%s %s, %s\n", alu, dst, r1)
-				default:
-					if err := g.loadVal(in.Args[1], "rax"); err != nil {
-						return err
+				} else if in.Op == core.OpSub && r1 == dst {
+					if r0 == dst {
+						// Both operands are the same value (dst holds it):
+						// x - x == 0.
+						fmt.Fprintf(&g.out, "\txor %s, %s\n", dstOp, dstOp)
+					} else {
+						// dst holds the subtrahend: x - dst == -dst + x.
+						fmt.Fprintf(&g.out, "\tneg %s\n", dstOp)
+						switch {
+						case hasImm0 && imm0 == 0:
+							// The negation is already the result.
+						case hasImm0:
+							fmt.Fprintf(&g.out, "\tadd %s, %d\n", dstOp, imm0)
+						case r0 != "":
+							fmt.Fprintf(&g.out, "\tadd %s, %s\n", dstOp, opReg(r0))
+						default:
+							if err := g.loadVal(in.Args[0], "rax"); err != nil {
+								return err
+							}
+							fmt.Fprintf(&g.out, "\tadd %s, %s\n", dstOp, raxOp)
+						}
 					}
-					fmt.Fprintf(&g.out, "\t%s %s, rax\n", alu, dst)
+				} else {
+					// Start the accumulator with the first operand.
+					if r0 != dst {
+						if err := g.loadVal(in.Args[0], dst); err != nil {
+							return err
+						}
+					}
+					switch {
+					case hasImm1:
+						fmt.Fprintf(&g.out, "\t%s %s, %d\n", alu, dstOp, imm1)
+					case r1 != "":
+						fmt.Fprintf(&g.out, "\t%s %s, %s\n", alu, dstOp, opReg(r1))
+					default:
+						if err := g.loadVal(in.Args[1], "rax"); err != nil {
+							return err
+						}
+						fmt.Fprintf(&g.out, "\t%s %s, %s\n", alu, dstOp, raxOp)
+					}
 				}
-				g.canonReg(in.Result.Type, dst)
+				if !(in.Result.Type.Bits == 32 && !in.Result.Type.Signed) {
+					g.canonReg(in.Result.Type, dst)
+				}
 				return nil
 			}
 		}
