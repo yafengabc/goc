@@ -27,6 +27,8 @@ type x64Gen struct {
 	labelSeq    int
 	curFn       *core.Function
 	nextBlock   *core.Block // block emitted immediately after the current one
+	frameless   bool
+	fnHasCall   bool
 	slots       map[*core.Value]int
 	objOff      map[*core.Instr]int
 	useCount    map[*core.Value]int
@@ -431,9 +433,7 @@ func (g *x64Gen) prepareFrame(fn *core.Function) error {
 	}
 	g.regAlloc = allocateCoreRegisters(fn)
 	used := 0
-	// One 8-byte scratch slot used to break parallel phi-copy cycles.
-	used += 8
-	g.tempSlot = -used
+	g.tempSlot = 0
 	// Only values that were not assigned a physical register need frame slots.
 	for _, v := range fn.Values {
 		if v.Kind == core.VReg || v.Kind == core.VParam {
@@ -823,8 +823,30 @@ func (g *x64Gen) emitFunction(fn *core.Function) error {
 	g.curFn = fn
 	g.fnPrefix = asmIdent(fn.Name)
 	fmt.Fprintf(&g.out, "%s:\n", g.fnLabel(fn.Name))
-	g.out.WriteString("\tpush rbp\n\tmov rbp, rsp\n")
-	g.emitStackAlloc(g.frame)
+	hasCall, hasAsmOrVa := false, false
+	for _, b := range fn.Blocks {
+		for _, in := range b.Instrs {
+			switch in.Op {
+			case core.OpCall:
+				hasCall = true
+			case core.OpInlineAsm, core.OpVaStart:
+				hasAsmOrVa = true
+			}
+		}
+	}
+	frameless := g.frame == 0 && !(fn.Type != nil && fn.Type.Variadic) &&
+		len(fn.Params) <= 4 && !hasAsmOrVa
+	g.frameless = frameless
+	g.fnHasCall = hasCall
+	if frameless {
+		if hasCall {
+			// Align the stack and preserve rbp without changing it.
+			g.out.WriteString("\tpush rbp\n")
+		}
+	} else {
+		g.out.WriteString("\tpush rbp\n\tmov rbp, rsp\n")
+		g.emitStackAlloc(g.frame)
+	}
 	// Save every nonvolatile physical register used by the register allocator
 	// before loading parameters into them. Caller-saved allocated registers
 	// (r8-r11) need no save/restore.
@@ -2735,7 +2757,6 @@ func (g *x64Gen) emitPhiCopies(fromBlock, toBlock *core.Block) error {
 		}
 		moves = append(moves, m)
 	}
-	tempLoc := coreLoc{kind: coreLocSlot, off: g.tempSlot}
 	for len(moves) > 0 {
 		// A move can execute once no other remaining move still needs to read
 		// its destination's old value.
@@ -2770,9 +2791,15 @@ func (g *x64Gen) emitPhiCopies(fromBlock, toBlock *core.Block) error {
 			moves = append(moves[:idx], moves[idx+1:]...)
 			continue
 		}
-		// All remaining moves form cycles. Save one destination's old value
-		// into the scratch slot and redirect every reader of that destination.
+		// All remaining moves form cycles. Break one with a fixed scratch
+		// register (rax/xmm0 are outside the allocator palette), avoiding a
+		// dedicated stack temp slot in every function.
 		victim := moves[0]
+		// rcx is never a destination or constant-load scratch in phi copies.
+		tempLoc := coreLoc{kind: coreLocGPR, name: "rcx"}
+		if victim.typ != nil && victim.typ.IsFloat() {
+			tempLoc = coreLoc{kind: coreLocXMM, name: "xmm0"}
+		}
 		if err := g.moveLoc(victim.dst, tempLoc, victim.typ); err != nil {
 			return err
 		}
@@ -2869,6 +2896,13 @@ func (g *x64Gen) emitRet(fn *core.Function, in *core.Instr) error {
 	}
 	for _, x := range g.regAlloc.usedXMM {
 		fmt.Fprintf(&g.out, "\tmovdqa %s, [rbp%d]\n", x, g.saveSlots[x])
+	}
+	if g.frameless {
+		if g.fnHasCall {
+			g.out.WriteString("\tpop rbp\n")
+		}
+		g.out.WriteString("\tret\n")
+		return nil
 	}
 	g.out.WriteString("\tmov rsp, rbp\n\tpop rbp\n\tret\n")
 	return nil
