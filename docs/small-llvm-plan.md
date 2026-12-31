@@ -812,6 +812,10 @@ __goc_iat_thunk_GetCurrentProcessId:
   - 指令级 mild coalescing：寄存器分配的 hints 从 phi 扩展到普通指令，结果
     优先复用可共享颜色的操作数寄存器（call/inline asm 除外，干涉图保证仅在
     操作数死亡后共享）；`calls` 178→172 B，总 `.text` 2474→2468 B
+  - 零比较用 `test reg, reg`：`emitICmp`/融合分支/融合 select 比较立即数 0
+    时生成 `test reg, reg`（3 B，与 `cmp reg, 0` 的 ZF/SF/CF/OF 完全一致），
+    每处省 1 B；`calls` 172→171、`crc32` 262→261、`sieve` 323→321、
+    `sort` 380→379 B，总 `.text` 2468→2463 B（比 clang `-Os` 2720 B 小约 9%）
 - 测试：`TestCoreX64RegisterAllocationPressure` 在 PE 与 COFF 对象路径运行
   12 个整数和 12 个 double 的循环轮换 phi（强制 GPR/XMM 压力与 spill）、
   跨调用浮点值保活及 helper 调用，结果 42；`TestSimplifyConditionsGVNAndDCE`、
@@ -877,11 +881,11 @@ __goc_iat_thunk_GetCurrentProcessId:
   -Wl,-e,_start` 和最小 freestanding `_start`；core 使用 `goc.exe -core-x64`。
 - **代码大小**按原始未缩放 `.c` 的 PE `.text` 节 `VirtualSize` 比较（不用被
   512B 对齐量化的总文件大小），单位字节：
-  - 逐例 clang/core：arith 64/39、calls 160/172、crc32 240/262、
+  - 逐例 clang/core：arith 64/39、calls 160/171、crc32 240/261、
     fib 128/158、globals 192/228、ifexpr 80/55、loops 96/220、
-    matmul 752/482、sieve 432/323、sort 400/380、spill 80/110、
+    matmul 752/482、sieve 432/321、sort 400/379、spill 80/110、
     unsigned 96/39。
-  - 总计：clang **2720 B**、core **2468 B**；core 总大小比 clang 小约 9%，
+  - 总计：clang **2720 B**、core **2463 B**；core 总大小比 clang 小约 9%，
     clang 在 6 例更小（calls/crc32/fib/globals/loops/spill），
     core 在 arith/ifexpr/matmul/sieve/sort/unsigned 更小（unsigned 由
     if-conversion 暴露内联+常量折叠，212→39 B；sort 由布尔 phi 穿透

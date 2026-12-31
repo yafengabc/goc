@@ -998,6 +998,24 @@ func (g *x64Gen) blockLabel(fn *core.Function, b *core.Block) string {
 	return fmt.Sprintf(".L%s_b%d", g.fnPrefix, b.Index)
 }
 
+// cmpRegImmLine returns the instruction that sets flags for comparing reg
+// against imm. Comparing against zero is encoded as test reg,reg, which sets
+// the same ZF/SF/CF/OF flags on x86-64 in one byte less.
+func cmpRegImmLine(reg string, imm int64) string {
+	if imm == 0 {
+		return fmt.Sprintf("\ttest %s, %s\n", reg, reg)
+	}
+	return fmt.Sprintf("\tcmp %s, %d\n", reg, imm)
+}
+
+func (g *x64Gen) emitCmpRegImm(reg string, imm int64) {
+	if imm == 0 {
+		fmt.Fprintf(&g.out, "\ttest %s, %s\n", reg, reg)
+		return
+	}
+	fmt.Fprintf(&g.out, "\tcmp %s, %d\n", reg, imm)
+}
+
 func (g *x64Gen) fusedICmpForTerm(b *core.Block, in *core.Instr) *core.Instr {
 	if b == nil || in == nil || in.Op != core.OpCondBr || len(in.Args) != 1 {
 		return nil
@@ -1063,7 +1081,7 @@ func (g *x64Gen) emitFusedICmpCondBr(fn *core.Function, b *core.Block, term, cmp
 	var cmpLine string
 	switch {
 	case r0 != "" && hasImm:
-		cmpLine = fmt.Sprintf("\tcmp %s, %d\n", r0, imm)
+		cmpLine = cmpRegImmLine(r0, imm)
 	case r0 != "" && r1 != "":
 		cmpLine = fmt.Sprintf("\tcmp %s, %s\n", r0, r1)
 	case r0 != "":
@@ -1075,7 +1093,7 @@ func (g *x64Gen) emitFusedICmpCondBr(fn *core.Function, b *core.Block, term, cmp
 		if err := g.loadVal(cmp.Args[0], "rax"); err != nil {
 			return err
 		}
-		cmpLine = fmt.Sprintf("\tcmp rax, %d\n", imm)
+		cmpLine = cmpRegImmLine("rax", imm)
 	default:
 		if err := g.loadVal(cmp.Args[0], "rax"); err != nil {
 			return err
@@ -1699,7 +1717,7 @@ func (g *x64Gen) emitICmp(in *core.Instr) error {
 	imm, hasImm := g.immOperand(in.Args[1])
 	switch {
 	case r0 != "" && hasImm:
-		fmt.Fprintf(&g.out, "\tcmp %s, %d\n", r0, imm)
+		g.emitCmpRegImm(r0, imm)
 	case r0 != "" && r1 != "":
 		fmt.Fprintf(&g.out, "\tcmp %s, %s\n", r0, r1)
 	case r0 != "":
@@ -1711,7 +1729,7 @@ func (g *x64Gen) emitICmp(in *core.Instr) error {
 		if err := g.loadVal(in.Args[0], "rax"); err != nil {
 			return err
 		}
-		fmt.Fprintf(&g.out, "\tcmp rax, %d\n", imm)
+		g.emitCmpRegImm("rax", imm)
 	default:
 		if err := g.loadVal(in.Args[0], "rax"); err != nil {
 			return err
@@ -2291,7 +2309,7 @@ func (g *x64Gen) emitCmpFlags(a, b *core.Value) error {
 	imm, hasImm := g.immOperand(b)
 	switch {
 	case r0 != "" && hasImm:
-		fmt.Fprintf(&g.out, "\tcmp %s, %d\n", r0, imm)
+		g.emitCmpRegImm(r0, imm)
 	case r0 != "" && r1 != "":
 		fmt.Fprintf(&g.out, "\tcmp %s, %s\n", r0, r1)
 	case r0 != "":
@@ -2303,7 +2321,7 @@ func (g *x64Gen) emitCmpFlags(a, b *core.Value) error {
 		if err := g.loadVal(a, "rax"); err != nil {
 			return err
 		}
-		fmt.Fprintf(&g.out, "\tcmp rax, %d\n", imm)
+		g.emitCmpRegImm("rax", imm)
 	default:
 		if err := g.loadVal(a, "rax"); err != nil {
 			return err
