@@ -189,6 +189,31 @@ func (ti *TargetInfo) LayoutStruct(t *Type) (StructLayout, error) {
 	var lay StructLayout
 	lay.Align = 1
 	lay.Offsets = make([]int64, len(t.Fields))
+	if t.Union {
+		var maxSize int64
+		for i, f := range t.Fields {
+			if f.Type == nil || f.Type.Kind == VoidKind || f.Type.Kind == FuncKind {
+				return StructLayout{}, fmt.Errorf("field %d (%s) has invalid type", i, f.Name)
+			}
+			a, err := ti.AlignOf(f.Type)
+			if err != nil {
+				return lay, err
+			}
+			s, err := ti.SizeOf(f.Type)
+			if err != nil {
+				return lay, err
+			}
+			if a > lay.Align {
+				lay.Align = a
+			}
+			if s > maxSize {
+				maxSize = s
+			}
+			lay.Offsets[i] = 0
+		}
+		lay.Size = roundUp(maxSize, int64(lay.Align))
+		return lay, nil
+	}
 	var off int64
 	for i, f := range t.Fields {
 		if f.Type == nil || f.Type.Kind == VoidKind || f.Type.Kind == FuncKind {

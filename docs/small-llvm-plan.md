@@ -102,8 +102,8 @@ C AST (goc/frontend)
   - if/switch/while/for/do-while、break/continue、return、直接函数调用（含递归）
   - 外部函数原型自动转为 core `declare func`
   - `GenCoreModule(prog, linux)` + `goc -emit-core-ir`（/`--emit-core-ir`）文本输出
-  - 明确拒绝：union、long double、宽字符串、bit-field、goto/label、内联汇编、
-    varargs（基础 struct 与 float/double 已支持）
+  - 明确拒绝：long double、宽字符串、bit-field、goto/label、内联汇编、
+    varargs（基础 struct/union 与 float/double 已支持）
   - `src/goc/coregen_test.go` 覆盖简单调用/if、循环/数组/指针、globals/外部声明/
     递归、逻辑短路/三目、零初始化指针，并验证旧 goc 路径仍可工作。
 - **M1 之后的下一步**：把 `coregen` 接入新的 x64 后端（M2），在此之前可先扩展
@@ -375,6 +375,22 @@ __goc_iat_thunk_GetCurrentProcessId:
 - 测试：`double`/`float` 函数参数与返回、全局/数组常量、条件比较、int/double/float
   转换、struct 内浮点字段，PE 可执行与 COFF 对象路径结果一致。已知边界：极端
   unsigned 64-bit 浮点转换未做完整范围处理。
+
+## M2 C 语言特性：union
+
+- core `Type` 新增 `Union` 标志（仍为 StructKind），`UnionOf` 构造 union 类型；
+  类型相等区分 struct/union，printer 输出 `@U union{...}`。
+- `TargetInfo.LayoutStruct` 对 union 将所有字段偏移设为 0，大小为最大字段大小按最大
+  对齐向上取整；GEP 字段访问复用 `FieldOffset`，所有成员共享偏移 0。
+- `coregen` 支持 union 类型转换、`.`/`->` 成员访问、局部 union 位置/指定花括号初始化
+  （支持第一个成员默认、`.member =` 指定成员）、union 内嵌 struct/数组/浮点字段；
+  零初始化全局/static union 进入 `.bss`；union 字节位型在不同成员间按原始字节读写
+  （`a.f = 1.0f; a.u == 0x3f800000` 验证通过）。
+- 仍明确限制：union 按值参数/返回/赋值、全局 union 花括号常量初始化、bit-field 和
+  匿名成员提升仍不支持。
+- 测试：core union 布局/打印/类型区分；coregen IR 全局 union 和 struct 内嵌 union；
+  x64 在 PE 可执行与 COFF 对象路径运行 union 成员重解释、局部/全局/指针访问及
+  struct 内嵌 union 初始化。
 
 ## 9. 风险与控制
 

@@ -38,6 +38,7 @@ type Type struct {
 	Ret      *Type
 	Variadic bool
 	Name     string // optional nominal name (structs/functions), never required for equality
+	Union    bool   // StructKind: fields overlap at offset 0 (C union)
 }
 
 var (
@@ -93,6 +94,12 @@ func StructOf(name string, fields ...Field) *Type {
 	return &Type{Kind: StructKind, Name: name, Fields: fields}
 }
 
+// UnionOf is a StructKind type whose fields all start at offset 0 and whose
+// size is the maximum field size rounded to the maximum alignment.
+func UnionOf(name string, fields ...Field) *Type {
+	return &Type{Kind: StructKind, Name: name, Fields: fields, Union: true}
+}
+
 // FuncOf returns a function type.
 func FuncOf(ret *Type, params []*Type, variadic bool) *Type {
 	return &Type{Kind: FuncKind, Ret: ret, Params: params, Variadic: variadic}
@@ -146,7 +153,7 @@ func (t *Type) Equal(u *Type) bool {
 	case ArrayKind:
 		return t.ArrayLen == u.ArrayLen && t.Elem.Equal(u.Elem)
 	case StructKind:
-		if len(t.Fields) != len(u.Fields) {
+		if t.Union != u.Union || len(t.Fields) != len(u.Fields) {
 			return false
 		}
 		for i := range t.Fields {
@@ -203,6 +210,9 @@ func (t *Type) String() string {
 		name := ""
 		if t.Name != "" {
 			name = "@" + t.Name + " "
+		}
+		if t.Union {
+			return name + "union{" + strings.Join(parts, ", ") + "}"
 		}
 		return name + "{" + strings.Join(parts, ", ") + "}"
 	case FuncKind:

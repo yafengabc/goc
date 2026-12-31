@@ -212,8 +212,8 @@ func (fg *funcGen) typeOf(e frontend.Expr) (*frontend.Type, error) {
 			}
 			bt = bt.Elem
 		}
-		if bt.Kind != frontend.KStruct {
-			return nil, fmt.Errorf("member access on non-struct type")
+		if bt.Kind != frontend.KStruct && bt.Kind != frontend.KUnion {
+			return nil, fmt.Errorf("member access on non-struct/union type")
 		}
 		idx := frontend.MemberIndex(bt, x.Name)
 		if idx < 0 {
@@ -464,8 +464,8 @@ func (fg *funcGen) evalLValue(e frontend.Expr) (*core.Value, *frontend.Type, err
 				return nil, nil, err
 			}
 			pt = decayType(pt)
-			if pt.Kind != frontend.KPtr || pt.Elem == nil || pt.Elem.Kind != frontend.KStruct {
-				return nil, nil, fmt.Errorf("'->' base is not a pointer to struct")
+			if pt.Kind != frontend.KPtr || pt.Elem == nil || (pt.Elem.Kind != frontend.KStruct && pt.Elem.Kind != frontend.KUnion) {
+				return nil, nil, fmt.Errorf("'->' base is not a pointer to struct/union")
 			}
 			if !p.Type.IsPtr() || p.Type.Elem == nil || p.Type.Elem.Kind != core.StructKind {
 				return nil, nil, fmt.Errorf("'->' base has non-struct core pointer type %s", p.Type)
@@ -476,8 +476,8 @@ func (fg *funcGen) evalLValue(e frontend.Expr) (*core.Value, *frontend.Type, err
 			if err != nil {
 				return nil, nil, err
 			}
-			if bt.Kind != frontend.KStruct {
-				return nil, nil, fmt.Errorf("member access on non-struct type")
+			if bt.Kind != frontend.KStruct && bt.Kind != frontend.KUnion {
+				return nil, nil, fmt.Errorf("member access on non-struct/union type")
 			}
 			baseAddr, st = a, bt
 		}

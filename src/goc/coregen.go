@@ -238,24 +238,25 @@ func (cg *coreGen) convertType(t *frontend.Type) (*core.Type, error) {
 			params[i] = pt
 		}
 		return core.FuncOf(ret, params, t.Variadic), nil
-	case frontend.KStruct:
+	case frontend.KStruct, frontend.KUnion:
 		fields := make([]core.Field, 0, len(t.Members))
 		for _, m := range t.Members {
 			if m == nil || m.BitWidth > 0 {
-				return nil, fmt.Errorf("bit-field struct members are not implemented in M1")
+				return nil, fmt.Errorf("bit-field members are not implemented in M1")
 			}
 			ft, err := cg.convertType(m.Type)
 			if err != nil {
-				return nil, fmt.Errorf("struct member %s: %w", m.Name, err)
+				return nil, fmt.Errorf("aggregate member %s: %w", m.Name, err)
 			}
 			fields = append(fields, core.Field{Name: m.Name, Type: ft})
 		}
 		if len(fields) == 0 {
-			return nil, fmt.Errorf("empty struct type is not implemented in M1")
+			return nil, fmt.Errorf("empty struct/union type is not implemented in M1")
+		}
+		if t.Kind == frontend.KUnion {
+			return core.UnionOf(t.Tag, fields...), nil
 		}
 		return core.StructOf(t.Tag, fields...), nil
-	case frontend.KUnion:
-		return nil, fmt.Errorf("union lowering is not implemented in M1")
 	case frontend.KFloat:
 		return core.F32, nil
 	case frontend.KDouble:
@@ -367,8 +368,8 @@ func (cg *coreGen) addGlobal(g *frontend.DeclStmt) error {
 					cg.globals[g.Name].InitElems = vals
 				}
 			}
-		} else if g.Typ.Kind == frontend.KStruct {
-			return fmt.Errorf("global @%s: struct initializer is not implemented in M1", g.Name)
+		} else if g.Typ.Kind == frontend.KStruct || g.Typ.Kind == frontend.KUnion {
+			return fmt.Errorf("global @%s: aggregate initializer is not implemented in M1", g.Name)
 		} else {
 			initExpr := g.Init
 			if bi, ok := initExpr.(*frontend.BraceInit); ok {

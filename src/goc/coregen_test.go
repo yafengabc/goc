@@ -607,6 +607,34 @@ int main(void) {
 	}
 }
 
+func TestCoreGenUnions(t *testing.T) {
+	src := `
+union U { int i; float f; unsigned int u; };
+struct Box { int tag; union U val; };
+union U gu;
+int main(void) {
+    union U a;
+    a.f = 1.0f;
+    if (a.u != 1065353216) return 2;
+    union U b = {.i = 42};
+    union U c = {7};
+    gu.i = 5;
+    union U *p = &b;
+    struct Box box = {1, {.i = 9}};
+    return b.i + c.i + gu.i + p->i + box.val.i + box.tag;
+}`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`global @gu : @U union{i: i32, f: f32, u: u32} = zeroinitializer`,
+		`alloca @U union{i: i32, f: f32, u: u32}`,
+		`alloca @Box {tag: i32, val: @U union{i: i32, f: f32, u: u32}}`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+}
+
 func TestCoreGenExternalImportLibrary(t *testing.T) {
 	src := `
 extern int GetCurrentProcessId(void), kernel32;

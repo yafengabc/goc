@@ -722,6 +722,30 @@ func TestCoreX64RejectsStructByValue(t *testing.T) {
 	}
 }
 
+func TestCoreX64Unions(t *testing.T) {
+	src := `
+union U { int i; float f; unsigned int u; };
+struct Box { int tag; union U val; };
+union U gu;
+int main(void) {
+    union U a;
+    a.f = 1.0f;
+    if (a.u != 1065353216) return 2;
+    union U b = {.i = 42};
+    union U c = {7};
+    gu.i = 5;
+    union U *p = &b;
+    struct Box box = {1, {.i = 9}};
+    return b.i + c.i + gu.i + p->i + box.val.i + box.tag;
+}`
+	coreRunExit(t, src, 106)
+	if runtime.GOOS == "windows" {
+		if got := linkCoreObjectsAndExit(t, src); got != 106 {
+			t.Fatalf("object union exit = %d, want 106", got)
+		}
+	}
+}
+
 func TestCoreX64StringLiterals(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Win32 import + string execution is Windows-only")

@@ -134,16 +134,16 @@ func (fg *funcGen) emitLocalDecl(d *frontend.DeclStmt) error {
 		}
 		return nil
 	}
-	if d.Typ.Kind == frontend.KStruct {
+	if d.Typ.Kind == frontend.KStruct || d.Typ.Kind == frontend.KUnion {
 		if d.Init == nil {
 			return nil
 		}
 		bi, ok := d.Init.(*frontend.BraceInit)
 		if !ok {
-			return fmt.Errorf("local struct %s initializer must use braces in M1", d.Name)
+			return fmt.Errorf("local aggregate %s initializer must use braces in M1", d.Name)
 		}
 		if err := fg.emitStructBraceInit(addr, d.Typ, bi); err != nil {
-			return fmt.Errorf("local struct %s initializer: %w", d.Name, err)
+			return fmt.Errorf("local aggregate %s initializer: %w", d.Name, err)
 		}
 		return nil
 	}
@@ -206,7 +206,7 @@ func (fg *funcGen) zeroArray(addr *core.Value, typ *frontend.Type) error {
 	}
 	for i := 0; i < typ.Len; i++ {
 		elemAddr := fg.arrayElemAddr(addr, i)
-		if typ.Elem.Kind == frontend.KArr || typ.Elem.Kind == frontend.KStruct {
+		if typ.Elem.Kind == frontend.KArr || typ.Elem.Kind == frontend.KStruct || typ.Elem.Kind == frontend.KUnion {
 			if err := fg.zeroTypedObject(elemAddr, typ.Elem); err != nil {
 				return err
 			}
@@ -240,18 +240,16 @@ func (fg *funcGen) zeroTypedObject(addr *core.Value, typ *frontend.Type) error {
 	switch typ.Kind {
 	case frontend.KArr:
 		return fg.zeroArray(addr, typ)
-	case frontend.KStruct:
+	case frontend.KStruct, frontend.KUnion:
 		for i, m := range typ.Members {
 			if m == nil || m.BitWidth > 0 {
-				return fmt.Errorf("bit-field struct members are not implemented in M1")
+				return fmt.Errorf("bit-field aggregate members are not implemented in M1")
 			}
 			if err := fg.zeroTypedObject(fg.structFieldAddr(addr, i), m.Type); err != nil {
 				return err
 			}
 		}
 		return nil
-	case frontend.KUnion:
-		return fmt.Errorf("union initializer is not implemented in M1")
 	default:
 		ct, err := fg.cg.convertType(typ)
 		if err != nil {
@@ -267,8 +265,8 @@ func (fg *funcGen) zeroTypedObject(addr *core.Value, typ *frontend.Type) error {
 }
 
 func (fg *funcGen) emitStructBraceInit(addr *core.Value, typ *frontend.Type, bi *frontend.BraceInit) error {
-	if typ == nil || typ.Kind != frontend.KStruct {
-		return fmt.Errorf("brace initializer target is not a struct")
+	if typ == nil || (typ.Kind != frontend.KStruct && typ.Kind != frontend.KUnion) {
+		return fmt.Errorf("brace initializer target is not a struct/union")
 	}
 	if err := fg.zeroTypedObject(addr, typ); err != nil {
 		return err
@@ -279,6 +277,33 @@ func (fg *funcGen) emitStructBraceInit(addr *core.Value, typ *frontend.Type, bi 
 func (fg *funcGen) writeStructBraceElems(addr *core.Value, typ *frontend.Type, bi *frontend.BraceInit) error {
 	if bi == nil {
 		return nil
+	}
+	if typ.Kind == frontend.KUnion {
+		if len(bi.Elems) == 0 {
+			return nil
+		}
+		if len(bi.Elems) > 1 {
+			return fmt.Errorf("too many initializers for union (at most one member)")
+		}
+		el := bi.Elems[0]
+		if el.DesigIdx >= 0 {
+			return fmt.Errorf("array designator \"[%d] =\" is only valid in an array initializer", el.DesigIdx)
+		}
+		idx := 0
+		if el.Desig != "" {
+			idx = frontend.MemberIndex(typ, el.Desig)
+			if idx < 0 {
+				return fmt.Errorf("union has no member %q", el.Desig)
+			}
+		}
+		if idx >= len(typ.Members) {
+			return nil
+		}
+		m := typ.Members[idx]
+		if m == nil || m.BitWidth > 0 {
+			return fmt.Errorf("bit-field aggregate members are not implemented in M1")
+		}
+		return fg.writeAggregateFieldInit(fg.structFieldAddr(addr, idx), m.Type, el.E)
 	}
 	for i, el := range bi.Elems {
 		if el.DesigIdx >= 0 {
@@ -296,50 +321,48 @@ func (fg *funcGen) writeStructBraceElems(addr *core.Value, typ *frontend.Type, b
 		}
 		m := typ.Members[idx]
 		if m == nil || m.BitWidth > 0 {
-			return fmt.Errorf("bit-field struct members are not implemented in M1")
+			return fmt.Errorf("bit-field aggregate members are not implemented in M1")
 		}
-		faddr := fg.structFieldAddr(addr, idx)
-		if nbi, ok := el.E.(*frontend.BraceInit); ok {
-			switch m.Type.Kind {
-			case frontend.KStruct:
-				if err := fg.writeStructBraceElems(faddr, m.Type, nbi); err != nil {
-					return err
-				}
-			case frontend.KArr:
-				if err := fg.writeArrayBraceElems(faddr, m.Type, nbi); err != nil {
-					return err
-				}
-			default:
-				return fmt.Errorf("braced initializer for scalar struct member type %s", m.Type)
-			}
-			continue
-		}
-		if m.Type.Kind == frontend.KStruct {
-			return fmt.Errorf("struct-valued member initializer requires nested braces in M1")
-		}
-		if m.Type.Kind == frontend.KArr {
-			if sl, ok := el.E.(*frontend.StrLit); ok && m.Type.Elem != nil && m.Type.Elem.IsChar() {
-				if err := fg.writeLocalStringArrayBytes(faddr, m.Type, sl); err != nil {
-					return err
-				}
-				continue
-			}
-			return fmt.Errorf("array struct member initializer requires braces or a string literal in M1")
-		}
-		ect, err := fg.cg.convertType(m.Type)
-		if err != nil {
+		if err := fg.writeAggregateFieldInit(fg.structFieldAddr(addr, idx), m.Type, el.E); err != nil {
 			return err
 		}
-		iv, it, err := fg.evalExpr(el.E)
-		if err != nil {
-			return err
-		}
-		iv, err = fg.convertForType(iv, it, ect)
-		if err != nil {
-			return err
-		}
-		fg.b.Store(faddr, iv, 0, false)
 	}
+	return nil
+}
+
+func (fg *funcGen) writeAggregateFieldInit(faddr *core.Value, mt *frontend.Type, e frontend.Expr) error {
+	if nbi, ok := e.(*frontend.BraceInit); ok {
+		switch mt.Kind {
+		case frontend.KStruct, frontend.KUnion:
+			return fg.writeStructBraceElems(faddr, mt, nbi)
+		case frontend.KArr:
+			return fg.writeArrayBraceElems(faddr, mt, nbi)
+		default:
+			return fmt.Errorf("braced initializer for scalar aggregate member type %s", mt)
+		}
+	}
+	if mt.Kind == frontend.KStruct || mt.Kind == frontend.KUnion {
+		return fmt.Errorf("aggregate-valued member initializer requires nested braces in M1")
+	}
+	if mt.Kind == frontend.KArr {
+		if sl, ok := e.(*frontend.StrLit); ok && mt.Elem != nil && mt.Elem.IsChar() {
+			return fg.writeLocalStringArrayBytes(faddr, mt, sl)
+		}
+		return fmt.Errorf("array aggregate member initializer requires braces or a string literal in M1")
+	}
+	ect, err := fg.cg.convertType(mt)
+	if err != nil {
+		return err
+	}
+	iv, it, err := fg.evalExpr(e)
+	if err != nil {
+		return err
+	}
+	iv, err = fg.convertForType(iv, it, ect)
+	if err != nil {
+		return err
+	}
+	fg.b.Store(faddr, iv, 0, false)
 	return nil
 }
 
@@ -395,7 +418,7 @@ func (fg *funcGen) writeArrayBraceElems(addr *core.Value, typ *frontend.Type, bi
 				if err := fg.writeArrayBraceElems(elemAddr, typ.Elem, nbi); err != nil {
 					return err
 				}
-			case frontend.KStruct:
+			case frontend.KStruct, frontend.KUnion:
 				if err := fg.writeStructBraceElems(elemAddr, typ.Elem, nbi); err != nil {
 					return err
 				}
@@ -404,8 +427,8 @@ func (fg *funcGen) writeArrayBraceElems(addr *core.Value, typ *frontend.Type, bi
 			}
 			continue
 		}
-		if typ.Elem.Kind == frontend.KStruct {
-			return fmt.Errorf("struct array element requires a nested braced initializer in M1")
+		if typ.Elem.Kind == frontend.KStruct || typ.Elem.Kind == frontend.KUnion {
+			return fmt.Errorf("aggregate array element requires a nested braced initializer in M1")
 		}
 		if typ.Elem.Kind == frontend.KArr {
 			if sl, ok := el.E.(*frontend.StrLit); ok && typ.Elem.Elem != nil && typ.Elem.Elem.IsChar() {
@@ -478,8 +501,8 @@ func (fg *funcGen) emitStaticLocal(d *frontend.DeclStmt, ct *core.Type) error {
 	isArray := d.Typ.Kind == frontend.KArr
 	g := fg.cg.newStaticGlobal(d.Name, ct)
 	if d.Init != nil {
-		if d.Typ.Kind == frontend.KStruct {
-			return fmt.Errorf("static local struct %q initializer is not implemented in M1", d.Name)
+		if d.Typ.Kind == frontend.KStruct || d.Typ.Kind == frontend.KUnion {
+			return fmt.Errorf("static local aggregate %q initializer is not implemented in M1", d.Name)
 		}
 		if isArray {
 			if sl, ok := d.Init.(*frontend.StrLit); ok {

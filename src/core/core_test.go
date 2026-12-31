@@ -564,6 +564,31 @@ func TestFloatOpsAndConversions(t *testing.T) {
 	}
 }
 
+func TestUnionLayoutAndIR(t *testing.T) {
+	u := UnionOf("U", Field{"i", I32}, Field{"d", F64}, Field{"bytes", ArrayOf(U8, 8)})
+	lay, err := X86_64Windows().LayoutStruct(u)
+	if err != nil {
+		t.Fatalf("union layout: %v", err)
+	}
+	if lay.Size != 8 || lay.Align != 8 || lay.Offsets[0] != 0 || lay.Offsets[1] != 0 || lay.Offsets[2] != 0 {
+		t.Fatalf("union layout = %+v", lay)
+	}
+	if u.Equal(StructOf("U", Field{"i", I32}, Field{"d", F64}, Field{"bytes", ArrayOf(U8, 8)})) {
+		t.Errorf("union type compared equal to struct with same fields")
+	}
+	m := NewModule("union", X86_64Windows())
+	m.NewGlobal("gu", u, 0)
+	fn, _ := m.NewFunction("main", FuncOf(I32, nil, false), nil)
+	b := NewBuilder(fn)
+	b.Ret(b.ConstInt(0, I32))
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify union global: %v", err)
+	}
+	if text := m.String(); !strings.Contains(text, `global @gu : @U union{i: i32, d: f64, bytes: [8 x u8]} = zeroinitializer`) {
+		t.Errorf("union print:\n%s", text)
+	}
+}
+
 func TestImportLibraryHint(t *testing.T) {
 	m := NewModule("imp", X86_64Windows())
 	decl, err := m.NewDeclaration("GetCurrentProcessId", FuncOf(I32, nil, false))
