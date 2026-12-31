@@ -830,16 +830,37 @@ int main(void) {
 	}
 }
 
-func TestCoreGenRejectsAggregateVarArg(t *testing.T) {
-	prog, err := parseCoreModule(t, `
-struct P { int x; };
+func TestCoreGenAggregateVarArg(t *testing.T) {
+	src := `
+struct P { int x; int y; };
+struct Q { int x; int y; int z; };
 int f(int n, ...);
-int main(void) { struct P p = {1}; return f(1, p); }`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := GenCoreModule(prog, false); err == nil || !strings.Contains(err.Error(), "aggregate") {
-		t.Fatalf("aggregate vararg error = %v", err)
+extern int g(int n, ...), user32;
+int use(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    struct P p = va_arg(ap, struct P);
+    struct Q q = va_arg(ap, struct Q);
+    va_end(ap);
+    return p.x + q.z;
+}
+int main(void) {
+    struct P p = {1, 2};
+    struct Q q = {3, 4, 5};
+    return f(1, p) + use(2, p, q) + g(1, p, q);
+}`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`func @use(i32 %n, ...) -> i32 {`,
+		`va_start`,
+		`inttoptr`,
+		`declare func @g(i32, ...) -> i32 import "user32"`,
+		`call i32 @g(`,
+		`load u64`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
 	}
 }
 

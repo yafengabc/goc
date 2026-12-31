@@ -509,11 +509,11 @@ __goc_iat_thunk_GetCurrentProcessId:
   - 尾部可变实参做 C 默认实参提升：`float` -> `double`，`_Bool`/`char`/`short`
     整型提升为 `int`（按源类型符号/零扩展）。
   - `va_copy` 直接内建时先读源再写目标；Windows `<stdarg.h>` 下宏展开为指针赋值。
-  - 聚合类型可变实参明确报错；`va_arg`/`va_start` 在非可变参数函数中明确报错。
+  - `va_arg`/`va_start` 在非可变参数函数中明确报错；聚合类型可变实参见后续章节。
 - x64 内部变参调用用 GP/栈原始 8 字节槽传递；导入 DLL 变参调用的浮点实参规则
   见后续“导入 DLL 浮点可变参数 ABI”章节。
 - 测试：core 校验 `va_start` IR 与非可变函数拒绝；coregen 校验变参函数 IR、
-  `va_copy`/聚合实参拒绝；x64 在 PE 可执行与 COFF 对象路径运行包含 7 个实参跨栈、
+  `va_copy` 拒绝；x64 在 PE 可执行与 COFF 对象路径运行包含 7 个实参跨栈、
   有符号/无符号窄类型提升、float->double 提升、指针 va_arg、va_copy、固定 float
   命名参数、函数指针间接变参调用，退出码 136。
 
@@ -564,6 +564,19 @@ __goc_iat_thunk_GetCurrentProcessId:
 - 测试：x64 在 PE 可执行与 COFF 对象路径实际调用 msvcrt `sprintf`，覆盖
   `float` 提升后的 5 个 double（含跨栈槽）、寄存器与栈混合整数/浮点格式化参数；
   校验输出字符串及 NUL 结尾，退出码 7。
+
+## M2 C 语言特性：聚合类型可变实参
+
+- 内部可变参数调用：聚合实参先复制到调用方临时对象，8 字节槽内传递该临时对象
+  指针；`va_arg(ap, struct/union)` 从槽读取指针（`inttoptr` 到 `*aggregate`），
+  把字节复制到被调方新临时对象并作为聚合表达式地址返回，调用方原对象不受被调修改
+  影响。
+- 导入 DLL 可变参数调用按 Win64 聚合规则传递：大小 1/2/4/8 字节的聚合在槽内传
+  原始整数载体（`load u8/u16/u32/u64`），更大的聚合传调用方副本指针；被调 DLL
+  按 MSVC 约定用 `va_arg` 读取。
+- 测试：coregen 校验内部/DLL 聚合可变调用 IR（`inttoptr`、`load u64`、DLL 声明
+  与调用）；x64 在 PE 可执行和 COFF 对象路径运行 8 字节 P 与 12 字节 Q 的
+  直接及函数指针间接变参调用，校验值、调用方对象隔离及修改后结果，退出码 42。
 
 ## 9. 风险与控制
 

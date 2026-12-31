@@ -1038,6 +1038,36 @@ int main(void) {
 	}
 }
 
+func TestCoreX64AggregateVarArgs(t *testing.T) {
+	src := `
+struct P { int x; int y; };
+struct Q { int x; int y; int z; };
+int consume(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    struct P p = va_arg(ap, struct P);
+    struct Q q = va_arg(ap, struct Q);
+    p.x += 100;
+    va_end(ap);
+    return p.x * 1000 + p.y * 100 + q.x * 10 + q.y + q.z;
+}
+int main(void) {
+    struct P p = {3, 4};
+    struct Q q = {5, 6, 7};
+    int a = consume(2, p, q);
+    int (*fp)(int, ...) = consume;
+    int b = fp(2, p, q);
+    if (p.x != 3 || q.z != 7) return 1;
+    return (a == 103463 && b == 103463) ? 42 : 2;
+}`
+	coreRunExit(t, src, 42)
+	if runtime.GOOS == "windows" {
+		if got := linkCoreObjectsAndExit(t, src); got != 42 {
+			t.Fatalf("object aggregate vararg exit = %d, want 42", got)
+		}
+	}
+}
+
 func TestCoreX64ExternalVariadicFloat(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Win32 DLL variadic call is Windows-only")

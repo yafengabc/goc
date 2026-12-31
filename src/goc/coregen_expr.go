@@ -1654,9 +1654,16 @@ func (fg *funcGen) evalCall(x *frontend.Call) (*core.Value, *frontend.Type, erro
 				return nil, nil, fmt.Errorf("call to %s arg %d: %w", x.Name, i, err)
 			}
 		} else if ft.Variadic {
-			v, _, err = fg.promoteVarArg(v, at)
-			if err != nil {
-				return nil, nil, fmt.Errorf("call to %s variadic arg %d: %w", x.Name, i, err)
+			if isAggregateFrontendType(decayType(at)) {
+				v, err = fg.aggregateVarArg(v, at, dllABI)
+				if err != nil {
+					return nil, nil, fmt.Errorf("call to %s variadic arg %d: %w", x.Name, i, err)
+				}
+			} else {
+				v, _, err = fg.promoteVarArg(v, at)
+				if err != nil {
+					return nil, nil, fmt.Errorf("call to %s variadic arg %d: %w", x.Name, i, err)
+				}
 			}
 		}
 		args = append(args, v)
@@ -1802,9 +1809,16 @@ func (fg *funcGen) evalIndirectCall(callee frontend.Expr, argExprs []frontend.Ex
 				return nil, nil, fmt.Errorf("indirect call arg %d: %w", i, err)
 			}
 		} else if ftCore.Variadic {
-			v, _, err = fg.promoteVarArg(v, at)
-			if err != nil {
-				return nil, nil, fmt.Errorf("indirect call variadic arg %d: %w", i, err)
+			if isAggregateFrontendType(decayType(at)) {
+				v, err = fg.aggregateVarArg(v, at, false)
+				if err != nil {
+					return nil, nil, fmt.Errorf("indirect call variadic arg %d: %w", i, err)
+				}
+			} else {
+				v, _, err = fg.promoteVarArg(v, at)
+				if err != nil {
+					return nil, nil, fmt.Errorf("indirect call variadic arg %d: %w", i, err)
+				}
 			}
 		}
 		args = append(args, v)
@@ -1816,10 +1830,47 @@ func (fg *funcGen) evalIndirectCall(callee frontend.Expr, argExprs []frontend.Ex
 	return res, retType, nil
 }
 
+// aggregateVarArg lowers an aggregate argument in a variadic position. Our
+// internal variadic ABI passes a pointer to a caller-made copy in the 8-byte
+// slot (va_arg copies from that pointer). Imported DLL variadic calls follow
+// Win64 aggregate rules: 1/2/4/8-byte aggregates travel as raw integer bits in
+// the slot, while larger aggregates pass a pointer to a caller copy.
+func (fg *funcGen) aggregateVarArg(v *core.Value, at *frontend.Type, dllABI bool) (*core.Value, error) {
+	at = decayType(at)
+	if !isAggregateFrontendType(at) {
+		return nil, fmt.Errorf("variadic aggregate argument has non-aggregate type")
+	}
+	ct, err := fg.cg.convertType(at)
+	if err != nil {
+		return nil, err
+	}
+	if v == nil || v.Type == nil || !v.Type.IsPtr() || v.Type.Elem == nil || !v.Type.Elem.Equal(ct) {
+		return nil, fmt.Errorf("aggregate variadic argument has unexpected address type")
+	}
+	if dllABI {
+		raw, small, err := fg.cg.dllRawAggType(ct)
+		if err != nil {
+			return nil, err
+		}
+		if small {
+			ptr := fg.b.BitCast(v, core.PtrTo(raw))
+			rawVal := fg.b.Load(ptr, 0, false)
+			if rawVal == nil {
+				return nil, fg.b.Err()
+			}
+			return rawVal, nil
+		}
+	}
+	tmp := fg.b.Alloca(ct, 0)
+	if err := fg.emitAggregateCopy(tmp, v, ct); err != nil {
+		return nil, err
+	}
+	return tmp, nil
+}
+
 // promoteVarArg applies the C default argument promotions to an argument in a
 // variadic position: float becomes double, and bool/char/short become int.
-// Aggregate arguments have no simple flat slot representation and are rejected
-// explicitly instead of being silently miscompiled.
+// Aggregates are handled separately by aggregateVarArg.
 func (fg *funcGen) promoteVarArg(v *core.Value, at *frontend.Type) (*core.Value, *frontend.Type, error) {
 	at = decayType(at)
 	if at == nil {
@@ -1966,8 +2017,7 @@ func (fg *funcGen) evalVaArg(x *frontend.VaArgExpr) (*core.Value, *frontend.Type
 	if !fg.fd.Variadic {
 		return nil, nil, fmt.Errorf("va_arg used in a non-variadic function")
 	}
-	if x.Typ.Kind == frontend.KStruct || x.Typ.Kind == frontend.KUnion ||
-		x.Typ.Kind == frontend.KArr || x.Typ.Kind == frontend.KFunc || x.Typ.Kind == frontend.KVoid {
+	if x.Typ.Kind == frontend.KArr || x.Typ.Kind == frontend.KFunc || x.Typ.Kind == frontend.KVoid {
 		return nil, nil, fmt.Errorf("va_arg of type %s is not implemented", typeName(x.Typ))
 	}
 	ct, err := fg.cg.convertType(x.Typ)
@@ -1989,6 +2039,18 @@ func (fg *funcGen) evalVaArg(x *frontend.VaArgExpr) (*core.Value, *frontend.Type
 		return nil, nil, fg.b.Err()
 	}
 	fg.b.Store(apAddr, next, 0, false)
+
+	if isAggregateFrontendType(x.Typ) {
+		// Internal variadic aggregates travel as a pointer to a caller copy
+		// in the 8-byte slot; copy the bytes into a fresh callee temporary and
+		// expose that temporary's address as the aggregate expression value.
+		src := fg.b.IntToPtr(raw, core.PtrTo(ct))
+		tmp := fg.b.Alloca(ct, 0)
+		if err := fg.emitAggregateCopy(tmp, src, ct); err != nil {
+			return nil, nil, err
+		}
+		return tmp, x.Typ, nil
+	}
 
 	var val *core.Value
 	switch {
