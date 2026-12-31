@@ -1703,6 +1703,42 @@ func (g *x64Gen) emitCast(in *core.Instr) error {
 		g.out.WriteString("\tcvtsd2ss xmm0, xmm0\n")
 		return g.storeResultFloat(in, "xmm0")
 	}
+	if dst != nil && (dst.IsInt() || dst.IsPtr()) {
+		if reg := g.regAlloc.colorOf(in.Result); reg != "" && gpr32Names[reg] != "" {
+			if err := g.loadVal(src, reg); err != nil {
+				return err
+			}
+			switch in.Op {
+			case core.OpTrunc:
+				if dst.IsInt() {
+					g.canonReg(dst, reg)
+				}
+			case core.OpZExt:
+				if src.Type != nil && src.Type.IsInt() {
+					u := *src.Type
+					u.Signed = false
+					g.canonReg(&u, reg)
+				}
+				if dst.IsInt() {
+					g.canonReg(dst, reg)
+				}
+			case core.OpSExt:
+				if src.Type != nil && src.Type.IsInt() && !src.Type.Signed {
+					s := *src.Type
+					s.Signed = true
+					g.canonReg(&s, reg)
+				}
+				if dst.IsInt() {
+					g.canonReg(dst, reg)
+				}
+			case core.OpPtrToInt, core.OpIntToPtr, core.OpBitCast:
+				if dst.IsInt() {
+					g.canonReg(dst, reg)
+				}
+			}
+			return nil
+		}
+	}
 	if err := g.loadVal(src, "rax"); err != nil {
 		return err
 	}
@@ -2803,7 +2839,9 @@ func (g *x64Gen) emitRet(fn *core.Function, in *core.Instr) error {
 			if err := g.loadVal(in.Args[0], "rax"); err != nil {
 				return err
 			}
-			if in.Args[0].Type != nil {
+			// SSA integer values are canonical already; only raw constants
+			// may need canonicalising before returning.
+			if in.Args[0].Type != nil && in.Args[0].Kind == core.VConstInt {
 				g.canon(in.Args[0].Type)
 			}
 		}

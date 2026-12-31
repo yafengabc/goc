@@ -38,23 +38,23 @@ because clang expands zeroing loops to `memset` calls at `-Os`.
 | case | clang `-Os` | core |
 |---|---:|---:|
 | arith | 64 | **51** |
-| calls | **160** | 416 |
-| crc32 | **240** | 308 |
-| fib | **128** | 228 |
-| globals | **192** | 395 |
-| ifexpr | **80** | 275 |
-| loops | **96** | 235 |
-| matmul | 752 | **543** |
-| sieve | 432 | **338** |
-| sort | **400** | 440 |
-| spill | **80** | 170 |
-| unsigned | **96** | 245 |
-| **total** | **2720** | **3644** |
+| calls | **160** | 407 |
+| crc32 | **240** | 294 |
+| fib | **128** | 219 |
+| globals | **192** | 389 |
+| ifexpr | **80** | 269 |
+| loops | **96** | 232 |
+| matmul | 752 | **540** |
+| sieve | 432 | **335** |
+| sort | **400** | 437 |
+| spill | **80** | 164 |
+| unsigned | **96** | 234 |
+| **total** | **2720** | **3571** |
 
-Core's total `.text` is 3644 B vs clang `-Os` 2720 B (core 34% larger), and
+Core's total `.text` is 3571 B vs clang `-Os` 2720 B (core 31% larger), and
 clang `-Os` is smaller on 9 of 12 cases. Core is smaller on arith (51 vs 64 B),
-matmul (543 vs 752 B), and sieve (338 vs 432 B); the gap is largest on
-ifexpr, globals, and loops.
+matmul (540 vs 752 B), and sieve (335 vs 432 B); the gap is largest on
+globals, calls, and ifexpr.
 
 ## Speed
 
@@ -70,17 +70,17 @@ of the measured gap.
 | case | repeat count | clang `-Os` | core | core / clang |
 |---|---:|---:|---:|---:|
 | arith | 48,000,000 | **56** | 71 | 1.27x |
-| calls | 40,000,000 | **155** | 191 | 1.23x |
-| crc32 | 600,000 | **209** | 267 | 1.28x |
-| fib | 1,300 | **141** | 349 | 2.48x |
-| globals | 10,000,000 | **47** | 195 | 4.15x |
-| ifexpr | 60,000,000 | **68** | 232 | 3.41x |
-| loops | 14,000,000 | **118** | 372 | 3.15x |
-| matmul | 300,000 | **48** | 247 | 5.15x |
-| sieve | 660,000 | **191** | 359 | 1.88x |
-| sort | 550,000 | **123** | 311 | 2.53x |
-| spill | 2,500,000 | **7** | 27 | 3.86x |
-| unsigned | 72,000,000 | **80** | 267 | 3.34x |
+| calls | 40,000,000 | **155** | 184 | 1.19x |
+| crc32 | 600,000 | **209** | 290 | 1.39x |
+| fib | 1,300 | **141** | 341 | 2.42x |
+| globals | 10,000,000 | **47** | 194 | 4.13x |
+| ifexpr | 60,000,000 | **68** | 220 | 3.24x |
+| loops | 14,000,000 | **118** | 369 | 3.13x |
+| matmul | 300,000 | **48** | 248 | 5.17x |
+| sieve | 660,000 | **191** | 364 | 1.91x |
+| sort | 550,000 | **123** | 315 | 2.56x |
+| spill | 2,500,000 | **7** | 29 | 4.14x |
+| unsigned | 72,000,000 | **80** | 262 | 3.28x |
 
 Both configurations produced identical scaled exit codes for every case. For
 the scaled wrapper, `main` accumulates `int` return values; on
