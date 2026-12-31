@@ -25,11 +25,15 @@ whole benchmark:
 
 | case | .text clang | .text core | speed clang | speed core | core/clang speed |
 |---|---:|---:|---:|---:|---:|
-| array_sum | 160 | 207 | 186 ms | 217 ms | 1.17x |
+| array_sum | 160 | 480 | 186 ms | 88 ms | 0.47x |
 | sort_input | 608 | 343 | 162 ms | 186 ms | 1.15x |
-| calls_input | 128 | 147 | 240 ms | 371 ms | 1.55x |
+| calls_input | 128 | 147 | 240 ms | 370 ms | 1.54x |
 
-`sort_input` is smaller in core already, but still slower in speed (clang
-vectorizes/optimizes the initialization and final sum loops). These cases are a
-better target for backend work such as i32 canonicalization and call/return
-overhead than further closed-program constant folding.
+`array_sum` now vectorizes both runtime-bound loops with SSE2 (4-wide i32
+stores and a reduction), making core faster than clang `-Os` at the cost of
+`.text` size (480 B vs 207 B scalar, plus 80 B of 16-byte constants in
+`.rdata`). `sort_input`'s final 64-iteration sum loop is a small constant-bound
+loop and stays scalar; clang still optimizes/vectorizes initialization and sum.
+These cases are a better target for backend work such as i32 canonicalization,
+call/return overhead, and selective SSE2 vectorization than further
+closed-program constant folding.

@@ -39,6 +39,9 @@ type x64Gen struct {
 	frame        int
 	callArea     int
 	directRet    map[*core.Value]bool
+	vecPlans     map[vecEdge]*vecLoopPlan
+	vecConsts    map[[4]uint32]string
+	vecConstList []vecConstEntry
 	tempSlot     int
 	fnPrefix     string
 	relocatable  bool
@@ -204,6 +207,7 @@ func EmitCoreX64WithOptions(m *core.Module, opts CoreX64Options) (string, error)
 	if g.needArgs {
 		g.emitEntryArgsHelper()
 	}
+	g.emitVecConsts()
 	if err := g.emitGlobals(); err != nil {
 		return "", err
 	}
@@ -860,6 +864,39 @@ func (g *x64Gen) emitFunction(fn *core.Function) error {
 		}
 	}
 	g.curFn = fn
+	g.vecPlans = map[vecEdge]*vecLoopPlan{}
+	for _, pre := range fn.Blocks {
+		if pre == nil || len(pre.Instrs) == 0 {
+			continue
+		}
+		preTerm := pre.Instrs[len(pre.Instrs)-1]
+		if preTerm == nil {
+			continue
+		}
+		var targets []*core.Block
+		switch preTerm.Op {
+		case core.OpBr:
+			targets = append(targets, preTerm.Target)
+		case core.OpCondBr:
+			targets = append(targets, preTerm.True, preTerm.False)
+		}
+		for _, h := range targets {
+			if h == nil || len(h.Instrs) == 0 {
+				continue
+			}
+			hTerm := h.Instrs[len(h.Instrs)-1]
+			if hTerm == nil || hTerm.Op != core.OpCondBr || hTerm.True == nil {
+				continue
+			}
+			key := vecEdge{pre: pre, header: h}
+			if _, exists := g.vecPlans[key]; exists {
+				continue
+			}
+			if plan := g.matchVecLoop(fn, h, hTerm.True, pre, g.useCount); plan != nil {
+				g.vecPlans[key] = plan
+			}
+		}
+	}
 	g.fnPrefix = asmIdent(fn.Name)
 	fmt.Fprintf(&g.out, "%s:\n", g.fnLabel(fn.Name))
 	hasCall, hasAsmOrVa := false, false
@@ -1190,7 +1227,7 @@ func (g *x64Gen) emitFusedICmpCondBr(fn *core.Function, b *core.Block, term, cmp
 		// True edge needs no copies: branch straight there; false edge should
 		// run its phi copies on the fall-through path.
 		fmt.Fprintf(&g.out, "\t%s %s\n", jcc, trueLbl)
-		if err := g.emitPhiCopies(b, term.False); err != nil {
+		if err := g.emitEdgeCopiesAndVec(b, term.False); err != nil {
 			return err
 		}
 		if !falseNext {
@@ -1200,7 +1237,7 @@ func (g *x64Gen) emitFusedICmpCondBr(fn *core.Function, b *core.Block, term, cmp
 	}
 	if !falsePhi {
 		fmt.Fprintf(&g.out, "\t%s %s\n", invertJcc(jcc), falseLbl)
-		if err := g.emitPhiCopies(b, term.True); err != nil {
+		if err := g.emitEdgeCopiesAndVec(b, term.True); err != nil {
 			return err
 		}
 		if !trueNext {
@@ -1210,12 +1247,12 @@ func (g *x64Gen) emitFusedICmpCondBr(fn *core.Function, b *core.Block, term, cmp
 	}
 	edgeLbl := g.nextLabel("ct")
 	fmt.Fprintf(&g.out, "\t%s %s\n", jcc, edgeLbl)
-	if err := g.emitPhiCopies(b, term.False); err != nil {
+	if err := g.emitEdgeCopiesAndVec(b, term.False); err != nil {
 		return err
 	}
 	fmt.Fprintf(&g.out, "\tjmp %s\n", falseLbl)
 	fmt.Fprintf(&g.out, "%s:\n", edgeLbl)
-	if err := g.emitPhiCopies(b, term.True); err != nil {
+	if err := g.emitEdgeCopiesAndVec(b, term.True); err != nil {
 		return err
 	}
 	if !trueNext {
@@ -1292,7 +1329,7 @@ func (g *x64Gen) emitInstr(fn *core.Function, b *core.Block, in *core.Instr) err
 	case core.OpCall:
 		return g.emitCall(in)
 	case core.OpBr:
-		if err := g.emitPhiCopies(b, in.Target); err != nil {
+		if err := g.emitEdgeCopiesAndVec(b, in.Target); err != nil {
 			return err
 		}
 		if !g.isNextBlock(in.Target) {
@@ -1330,12 +1367,12 @@ func (g *x64Gen) emitInstr(fn *core.Function, b *core.Block, in *core.Instr) err
 		}
 		falseEdge := g.nextLabel("cf")
 		fmt.Fprintf(&g.out, "\tjz %s\n", falseEdge)
-		if err := g.emitPhiCopies(b, in.True); err != nil {
+		if err := g.emitEdgeCopiesAndVec(b, in.True); err != nil {
 			return err
 		}
 		fmt.Fprintf(&g.out, "\tjmp %s\n", trueLbl)
 		fmt.Fprintf(&g.out, "%s:\n", falseEdge)
-		if err := g.emitPhiCopies(b, in.False); err != nil {
+		if err := g.emitEdgeCopiesAndVec(b, in.False); err != nil {
 			return err
 		}
 		if !falseNext {
@@ -2987,6 +3024,18 @@ func (g *x64Gen) moveToLoc(src *core.Value, dst coreLoc) error {
 // the edge fromBlock as a parallel copy. Destinations may be physical
 // registers (allocated virtual registers) or stack spill slots; cycles are
 // broken with the 8-byte scratch slot.
+func (g *x64Gen) emitEdgeCopiesAndVec(fromBlock, toBlock *core.Block) error {
+	if err := g.emitPhiCopies(fromBlock, toBlock); err != nil {
+		return err
+	}
+	if g.vecPlans != nil {
+		if plan := g.vecPlans[vecEdge{pre: fromBlock, header: toBlock}]; plan != nil {
+			return g.emitVectorPreloop(plan)
+		}
+	}
+	return nil
+}
+
 func (g *x64Gen) emitPhiCopies(fromBlock, toBlock *core.Block) error {
 	if toBlock == nil {
 		return fmt.Errorf("nil branch target")

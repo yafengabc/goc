@@ -1772,6 +1772,178 @@ func TestCoreX64RejectsExternal(t *testing.T) {
 	}
 }
 
+func TestCoreX64VectorReductionRuntimeBound(t *testing.T) {
+	var a [16]int32
+	for i := range a {
+		a[i] = int32((i*7 + 3) & 15)
+	}
+	acc := int32(0)
+	for n := 0; n <= 13; n++ {
+		s := int32(0)
+		for i := 0; i < n; i++ {
+			s += a[i] * int32(i&3)
+		}
+		acc = acc*7 + s
+	}
+	coreRunExit(t, `
+int sum(int *p, int n) {
+    int s = 0;
+    int i;
+    for (i = 0; i < n; i++) s = s + p[i] * (i & 3);
+    return s;
+}
+int main(void) {
+    int a[16];
+    int i;
+    int n;
+    int acc = 0;
+    for (i = 0; i < 16; i++) a[i] = (i * 7 + 3) & 15;
+    for (n = 0; n <= 13; n++) acc = acc * 7 + sum(a, n);
+    return acc & 255;
+}`, int(acc&255))
+}
+
+func TestCoreX64VectorStoreOpsRuntimeBound(t *testing.T) {
+	var want int32
+	var a [20]int32
+	for n := 0; n <= 17; n++ {
+		for i := 0; i < n; i++ {
+			a[i] = ((int32(i) << 2) ^ ((int32(i) - 9) >> 1)) - int32(i)*5 + 17
+		}
+		for i := 0; i < n; i++ {
+			want = want*3 + a[i]
+		}
+	}
+	coreRunExit(t, `
+void fill(int *p, int n) {
+    int i;
+    for (i = 0; i < n; i++)
+        p[i] = ((i << 2) ^ ((i - 9) >> 1)) - i * 5 + 17;
+}
+int main(void) {
+    int acc = 0;
+    int n;
+    int i;
+    for (n = 0; n <= 17; n++) {
+        int a[20];
+        fill(a, n);
+        for (i = 0; i < n; i++) acc = acc * 3 + a[i];
+    }
+    return acc & 255;
+}`, int(want&255))
+}
+
+func TestCoreX64VectorUnsigned(t *testing.T) {
+	var a [16]uint32
+	for i := range a {
+		a[i] = (uint32(i) << 3) | (uint32(i) >> 1)
+	}
+	acc := uint32(0)
+	for n := uint32(0); n <= 13; n++ {
+		s := uint32(0)
+		for i := uint32(0); i < n; i++ {
+			s += a[i]
+		}
+		acc = (acc*7 + (s & 255)) & 255
+	}
+	coreRunExit(t, `
+void ufill(unsigned *p, unsigned n) {
+    unsigned i;
+    for (i = 0; i < n; i++) p[i] = (i << 3) | (i >> 1);
+}
+unsigned usum(unsigned *p, unsigned n) {
+    unsigned s = 0;
+    unsigned i;
+    for (i = 0; i < n; i++) s = s + p[i];
+    return s;
+}
+int main(void) {
+    unsigned a[16];
+    unsigned i;
+    unsigned n;
+    unsigned acc = 0;
+    for (i = 0; i < 16; i++) a[i] = (i << 3) | (i >> 1);
+    for (n = 0; n <= 13; n++) acc = (acc * 7 + (usum(a, n) & 255u)) & 255u;
+    return (int)acc;
+}`, int(acc))
+}
+
+func TestCoreX64VectorConstantBoundAndNegativeConst(t *testing.T) {
+	var want int32
+	for i := 0; i < 131; i++ {
+		want += int32(i)*(-3) + 100
+	}
+	coreRunExit(t, `
+int a[135];
+int main(void) {
+    int i;
+    int s = 0;
+    for (i = 0; i < 131; i++) a[i] = i * (-3) + 100;
+    for (i = 0; i < 131; i++) s = s + a[i];
+    return s & 255;
+}`, int(want&255))
+}
+
+func TestCoreX64ObjectModeVectorLoop(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("linked Win64 execution is Windows-only")
+	}
+	mainUnit := `
+extern int vsum(int *p, int n);
+volatile int vn = 9;
+int main(void) {
+    int a[12];
+    int i;
+    int n = vn;
+    for (i = 0; i < 12; i++) a[i] = i * 2 + 1;
+    return vsum(a, n) & 255;
+}`
+	sumUnit := `
+int vsum(int *p, int n) {
+    int s = 0;
+    int i;
+    for (i = 0; i < n; i++) s = s + p[i];
+    return s;
+}`
+	if got := linkCoreObjectsAndExit(t, mainUnit, sumUnit); got != 81 {
+		t.Fatalf("linked vector object exit = %d, want 81", got)
+	}
+}
+
+func TestCoreX64VectorEmitsSSE2Body(t *testing.T) {
+	asm := coreAsmFor(t, `
+void fill(int *p, int n) {
+    int i;
+    for (i = 0; i < n; i++)
+        p[i] = ((i << 2) ^ ((i - 9) >> 1)) - i * 5 + 17;
+}
+int main(void) { int a[8]; fill(a, 8); return a[0]; }`)
+	for _, want := range []string{
+		"movdqu", "paddd", "psubd", "pmuludq", "pxor",
+		"pslld", "psrad", "pshufd", "shufps",
+	} {
+		if !strings.Contains(asm, want) {
+			t.Fatalf("vector loop assembly lacks %q:\n%s", want, asm)
+		}
+	}
+}
+
+func TestCoreX64VectorSkipsSmallConstantLoops(t *testing.T) {
+	asm := coreAsmFor(t, `
+int a[64];
+int main(void) {
+    int i = 0;
+    int s = 0;
+    while (i < 64) { a[i] = i * 3; i++; }
+    i = 0;
+    while (i < 64) { s += a[i]; i++; }
+    return s;
+}`)
+	if strings.Contains(asm, "movdqu") {
+		t.Fatalf("small constant-bound loops should stay scalar:\n%s", asm)
+	}
+}
+
 // Keep os imported for platforms where build tags prune the execution helper
 // in future slices.
 var _ = os.DevNull

@@ -899,6 +899,33 @@ __goc_iat_thunk_GetCurrentProcessId:
     rax/xmm0，跳过 storeResult 与 emitRet 的两次搬运；`fib` 135→129 B
     （仅比 clang 128 B 大 1 B），输入 calls_input 147 B。新增
     `TestCoreX64DirectCallReturn`
+  - x64 定向 SSE2 向量化原型（`src/goc/vecx64.go`）：识别单一 preheader
+    边（无条件或条件 guard 边）、header 两个归纳 phi（i=i+1、ptr=gep ptr,1，
+    可选 i32 累加 phi）、连续 i32 数组、单块 body 的 store map 或
+    load+add reduction 循环；body 表达式限制为 i32 add/sub/mul/and/or/xor
+    与常量移位。在 pre->header 边上先运行 4-lane SSE2 pre-loop，把更新后的
+    phi 值写回原寄存器/栈槽，再落入原 scalar header 处理 0..3 次尾部与短循环
+    回退；因此标量循环始终保留为语义 fallback。实现直接复用寄存器分配已着色
+    的 phi 寄存器（无入/出搬运、无额外 push/pop），常量与 {0,1,2,3} lane 偏移
+    放入 `.rdata` 常量池，乘法用 SSE2 `pmuludq` + `pshufd` 序列，归约水平求和
+    后加回累加器；仅当表达式使用索引时才装载 lane 偏移常量。条件 preheader
+    与常量上界 <128 的短循环跳过向量化，避免小循环只增体积不加速。
+    `src/goa/asm.go` 同步增加 `movdqu`、`paddd/psubd/pmuludq`、
+    `pshufd/shufps` 与立即数移位 `pslld/psrld/psrad/psrlq` 编码。
+    正确性覆盖运行时上界 0..17（含所有 4 字节尾部）、有符号/无符号 32 位、
+    负常量、移位/位运算/乘法、`-3*i+100` 常量上界 131 循环以及 COFF 对象链接；
+    测试见 `TestCoreX64VectorReductionRuntimeBound`、
+    `TestCoreX64VectorStoreOpsRuntimeBound`、`TestCoreX64VectorUnsigned`、
+    `TestCoreX64VectorConstantBoundAndNegativeConst`、
+    `TestCoreX64ObjectModeVectorLoop`、`TestCoreX64VectorEmitsSSE2Body`、
+    `TestCoreX64VectorSkipsSmallConstantLoops`。
+    A/B：输入 `array_sum` 两个运行时上界循环均被向量化，`.text` 207→480 B
+    （另有 80 B `.rdata` 常量），速度 217→88 ms（clang `-Os` 186 ms）；
+    toscc `sieve` 的 200 次清零循环向量化，`.text` 285→333 B，速度
+    317→285 ms；其余 toscc 受影响循环均为 <128 的常量上界按启发式保持标量
+    （`crc32` 64、`matmul` 64、`sort` 40），总 `.text` 1942→1990 B（比
+    clang 2720 B 仍小约 27%）。这是有意的体积换速度取舍，未启用长期
+    vector IR/自动向量化。
 - 测试：`TestCoreX64RegisterAllocationPressure` 在 PE 与 COFF 对象路径运行
   12 个整数和 12 个 double 的循环轮换 phi（强制 GPR/XMM 压力与 spill）、
   跨调用浮点值保活及 helper 调用，结果 42；`TestSimplifyConditionsGVNAndDCE`、
@@ -929,7 +956,12 @@ __goc_iat_thunk_GetCurrentProcessId:
   `TestLSRAffineDynamicBase`、`TestLSRDecrementScaledIndex`、
   `TestDCERemovesDeadPhiCycle`、`TestCacheGlobalArrayBase`、
   `TestCoreX64FixedCallArea`、`TestLayoutBlocksPrefersFallthroughSuccessor`、
-  `TestCoreX64I32LowWordRepresentation`、`TestCoreX64DirectCallReturn`
+  `TestCoreX64I32LowWordRepresentation`、`TestCoreX64DirectCallReturn`、
+  `TestCoreX64VectorReductionRuntimeBound`、
+  `TestCoreX64VectorStoreOpsRuntimeBound`、`TestCoreX64VectorUnsigned`、
+  `TestCoreX64VectorConstantBoundAndNegativeConst`、
+  `TestCoreX64ObjectModeVectorLoop`、`TestCoreX64VectorEmitsSSE2Body`、
+  `TestCoreX64VectorSkipsSmallConstantLoops`
   校验条件折叠、常量代数化简、常量 cast 折叠、有符号 2 次幂 div/rem、窄扩展
   折叠、trunc 前冗余 mask、平凡 phi 折叠、仿射线性式规范化、菱形选择
   if-conversion（含双非空纯臂投机+select）、不可达函数裁剪（含全局函数指针
@@ -974,26 +1006,26 @@ __goc_iat_thunk_GetCurrentProcessId:
   512B 对齐量化的总文件大小），单位字节：
   - 逐例 clang/core：arith 64/36、calls 160/149、crc32 240/231、
     fib 128/129、globals 192/210、ifexpr 80/52、loops 96/36、
-    matmul 752/430、sieve 432/285、sort 400/312、spill 80/36、
+    matmul 752/430、sieve 432/333、sort 400/312、spill 80/36、
     unsigned 96/36。
-  - 总计：clang **2720 B**、core **1942 B**；core 总大小比 clang 小约 29%，
+  - 总计：clang **2720 B**、core **1990 B**；core 总大小比 clang 小约 27%，
     clang 在 2 例更小（fib/globals），core 在
     arith/calls/crc32/ifexpr/loops/matmul/sieve/sort/spill/unsigned 更小
     （unsigned 由 if-conversion 暴露内联+常量折叠，212→36 B；sort 经布尔
     phi 穿透、直接 ALU、push/pop 与 LSR 到 312 B；fib 129 B 仅比 clang
-    128 B 大 1 B）。
+    128 B 大 1 B；sieve 因 200 次清零循环 SSE2 向量化 285→333 B）。
 - **速度**：每例把 `main` 改名为 `bench_main`，外层重复循环用
   `int (*volatile f)(void) = bench_main; ... acc += f();` 调用，避免 clang 把
   整个基准循环消除或外提；clang/core 使用同一份缩放源码。预热后 3 次中位数，
   单位 ms，越短越快；重复次数分别为
   48M/40M/600k/1300/10M/60M/14M/300k/660k/550k/2.5M/72M：
-  - 逐例 clang/core：arith 56/55、calls 155/158、crc32 209/226、
+  - 逐例 clang/core：arith 56/55、calls 155/157、crc32 209/226、
     fib 141/218、globals 47/152、ifexpr 68/69、loops 118/19、
-    matmul 48/107、sieve 191/317、sort 123/159、spill 7/7、
+    matmul 48/107、sieve 191/285、sort 123/160、spill 7/7、
     unsigned 80/81。
-  - core/clang 比值：arith 0.98x、calls 1.02x、crc32 1.08x、fib 1.55x、
-    globals 3.23x、ifexpr 1.01x、loops 0.16x、matmul 2.23x、sieve 1.66x、
-    sort 1.29x、spill 1.00x、unsigned 1.01x；两者 scaled 退出码逐例一致。
+  - core/clang 比值：arith 0.98x、calls 1.01x、crc32 1.08x、fib 1.55x、
+    globals 3.23x、ifexpr 1.01x、loops 0.16x、matmul 2.23x、sieve 1.49x、
+    sort 1.30x、spill 1.00x、unsigned 1.01x；两者 scaled 退出码逐例一致。
     volatile 调用阻止整循环消除，但 clang 仍会优化/常量折叠 `bench_main` 函数体
     （如 `fib(24)`、`spill`），这是真实优化差距的一部分。
 - 循环旋转实验：按 P1 尝试把 header 条件克隆到 preheader/latch、header 变成
@@ -1011,12 +1043,15 @@ __goc_iat_thunk_GetCurrentProcessId:
   （运行时 n 的递归 fib）。clang 使用同版本 `-Os -nostdlib -Wl,-e,_start`
   与最小 `_start`，core 使用 `goc -core-x64`；缩放版通过 `-DSCALED` 启用
   文件内 `REPEAT=800000/300000/40000` 的 bench_main 调用循环，4 次中位数。
-- 基线（clang/core）：
-  - `.text`：array_sum 160/207、sort_input 608/343、calls_input 128/147 B
-  - 速度：array_sum 186/217 ms、sort_input 162/186 ms、calls_input 240/371 ms
-    （core/clang 1.17x / 1.15x / 1.55x）
-  - 两侧 unscaled/scaled 退出码逐例一致；sort_input 体积 core 已更小但 clang
-    仍向量化初始化/求和，后续可用于验证 i32 表示重构与调用开销优化。
+- 当前（clang/core，SSE2 向量化后）：
+  - `.text`：array_sum 160/480、sort_input 608/343、calls_input 128/147 B
+    （array_sum 另有 80 B `.rdata` 16 字节向量常量池）
+  - 速度：array_sum 186/88 ms、sort_input 162/186 ms、calls_input 240/370 ms
+    （core/clang 0.47x / 1.15x / 1.54x）
+  - 两侧 unscaled/scaled 退出码逐例一致；array_sum 两个运行时上界循环均被
+    SSE2 向量化，速度从 217→88 ms（已快于 clang），代价是 `.text` 207→480 B；
+    sort_input 的 64 次求和循环是关键常量 <128，按启发式保持标量，体积/速度
+    与标量基线一致。后续可继续扩展多指针点积/双 load 循环并评估代码体积。
 
 ## 9. 风险与控制
 

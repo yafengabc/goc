@@ -1956,8 +1956,11 @@ func (a *Assembler) encode(mnem string, ops []Operand, ln string) error {
 		"cmpnltsd", "cmpnlesd", "cmpordsd",
 		"cmpeqss", "cmpltss", "cmpless", "cmpunordss", "cmpneqss",
 		"cmpnltss", "cmpnless", "cmpordss",
-		"movq", "movd", "movaps", "movapd", "movdqa":
+		"movq", "movd", "movaps", "movapd", "movdqa", "movdqu":
 		return a.encodeSSE(mnem, ops, ln)
+	case "paddd", "psubd", "pmuludq", "pshufd", "shufps",
+		"pslld", "psrld", "psrad", "psrlq":
+		return a.encodeSSEInt(mnem, ops, ln)
 	}
 
 	// Everything conditional is derived from the sixteen condition codes:
@@ -3318,6 +3321,8 @@ var sseSpec = map[string]struct {
 	// aggregate such as a small struct or vector, which is how a struct
 	// assignment lowers once the type is over-aligned.
 	"movdqa": {0x66, 0x6F, false, false},
+	// Unaligned 128-bit integer move, F3 0F 6F (load) / F3 0F 7F (store).
+	"movdqu": {0xF3, 0x6F, false, true},
 	// min/max. goclib implements fmin/fmax on top of these, and once the
 	// inlining pass has run they are the only floating-point compare left in
 	// an otherwise integer-only instruction stream. 5F is MINSD/MINSS (dest
@@ -3461,7 +3466,11 @@ func (a *Assembler) encodeSSE(mnem string, ops []Operand, ln string) error {
 	}
 	op := spec.op
 	if spec.sdx && xmmOp != ops[0] {
-		op |= 1 // movsd/movss store form: xmm is the source, mem is the dest
+		if mnem == "movdqu" {
+			op = 0x7F // F3 0F 7F /r store
+		} else {
+			op |= 1 // movsd/movss store form: xmm is the source, mem is the dest
+		}
 	}
 
 	// REX planning for the rm operand (memory uses the planned extension bits).
@@ -3638,6 +3647,117 @@ var sseCmpPred = map[string]byte{
 
 	"cmpeqss": 0, "cmpltss": 1, "cmpless": 2, "cmpunordss": 3,
 	"cmpneqss": 4, "cmpnltss": 5, "cmpnless": 6, "cmpordss": 7,
+}
+
+// encodeSSEInt emits the packed-integer SSE2 instructions used by the core
+// backend's vector loops: register/memory two-operand ALU, pshufd/shufps with
+// an imm8, and the imm8 shift forms (pslld/psrld/psrad/psrlq/psllq).
+func (a *Assembler) encodeSSEInt(mnem string, ops []Operand, ln string) error {
+	two := map[string]byte{
+		"paddd":   0xFE,
+		"psubd":   0xFA,
+		"pmuludq": 0xF4,
+	}
+	if op, ok := two[mnem]; ok {
+		if len(ops) != 2 {
+			return fmt.Errorf("%s needs 2 operands: %q", mnem, ln)
+		}
+		dst, src := ops[0], ops[1]
+		if !dst.isXMM || (src.kind != K_REG && src.kind != K_MEM) {
+			return fmt.Errorf("%s needs xmm,xmm/m128: %q", mnem, ln)
+		}
+		a.emitByte(0x66)
+		if src.kind == K_MEM {
+			if src.isRip {
+				a.emitSSE(false, dst.reg, 0)
+				a.emitByte(0x0F)
+				a.emitByte(op)
+				a.emitByte(modrmRip(dst.reg))
+				off := a.curOff()
+				a.emitInt32(0)
+				a.fixup(off, src.memSym)
+				return nil
+			}
+			e, err := a.planMem(dst.reg, src)
+			if err != nil {
+				return err
+			}
+			a.emitSSEmem(false, e)
+			a.emitByte(0x0F)
+			a.emitByte(op)
+			a.emitMemEnc(e)
+			return nil
+		}
+		a.emitSSE(false, dst.reg, src.reg)
+		a.emitByte(0x0F)
+		a.emitByte(op)
+		a.emitByte(modrmRegReg(dst.reg, src.reg))
+		return nil
+	}
+	if mnem == "pshufd" || mnem == "shufps" {
+		if len(ops) != 3 || !ops[0].isXMM || (ops[1].kind != K_REG && ops[1].kind != K_MEM) || ops[2].kind != K_IMM {
+			return fmt.Errorf("%s needs xmm,xmm/m128,imm8: %q", mnem, ln)
+		}
+		dst, src, imm := ops[0], ops[1], byte(ops[2].imm)
+		op := byte(0x70)
+		if mnem == "shufps" {
+			op = 0xC6
+		} else {
+			a.emitByte(0x66)
+		}
+		if src.kind == K_MEM {
+			if src.isRip {
+				a.emitSSE(false, dst.reg, 0)
+				a.emitByte(0x0F)
+				a.emitByte(op)
+				a.emitByte(modrmRip(dst.reg))
+				off := a.curOff()
+				a.emitInt32(0)
+				a.fixup(off, src.memSym)
+				a.emitByte(imm)
+				return nil
+			}
+			e, err := a.planMem(dst.reg, src)
+			if err != nil {
+				return err
+			}
+			a.emitSSEmem(false, e)
+			a.emitByte(0x0F)
+			a.emitByte(op)
+			a.emitMemEnc(e)
+			a.emitByte(imm)
+			return nil
+		}
+		a.emitSSE(false, dst.reg, src.reg)
+		a.emitByte(0x0F)
+		a.emitByte(op)
+		a.emitByte(modrmRegReg(dst.reg, src.reg))
+		a.emitByte(imm)
+		return nil
+	}
+	shift := map[string]struct {
+		op  byte
+		dig byte
+	}{
+		"pslld": {0x72, 6},
+		"psrld": {0x72, 2},
+		"psrad": {0x72, 4},
+		"psrlq": {0x73, 2},
+	}
+	if sh, ok := shift[mnem]; ok {
+		if len(ops) != 2 || !ops[0].isXMM || ops[1].kind != K_IMM {
+			return fmt.Errorf("%s needs xmm,imm8: %q", mnem, ln)
+		}
+		reg := ops[0].reg
+		a.emitByte(0x66)
+		a.emitSSE(false, 0, reg)
+		a.emitByte(0x0F)
+		a.emitByte(sh.op)
+		a.emitByte(0xC0 | sh.dig<<3 | byte(reg&7))
+		a.emitByte(byte(ops[1].imm))
+		return nil
+	}
+	return fmt.Errorf("unknown SSE int: %q", mnem)
 }
 
 // encodeSSECmp emits the cmp<cond><sd|ss> family: F2/F3 0F C2 /r ib, where the
