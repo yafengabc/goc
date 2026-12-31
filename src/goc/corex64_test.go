@@ -767,6 +767,27 @@ int main(void) {
 	}
 }
 
+func TestCoreX64BitFields(t *testing.T) {
+	src := `
+struct B { unsigned int a:3; unsigned int b:5; int c:6; int d:10; unsigned char e:4; unsigned char f:4; };
+int main(void) {
+    struct B s;
+    s.a = 5; s.b = 17; s.c = -5; s.d = 300; s.e = 10; s.f = 3;
+    int r = s.a + s.b + s.c + s.d + s.e + s.f;
+    s.a += 2;
+    s.c -= 1;
+    s.e++;
+    if (s.a != 7 || s.c != -6 || s.e != 11 || s.b != 17) return 99;
+    return r + s.e;
+}`
+	coreRunExit(t, src, 341)
+	if runtime.GOOS == "windows" {
+		if got := linkCoreObjectsAndExit(t, src); got != 341 {
+			t.Fatalf("object bit-field exit = %d, want 341", got)
+		}
+	}
+}
+
 func TestCoreX64Unions(t *testing.T) {
 	src := `
 union U { int i; float f; unsigned int u; };

@@ -668,6 +668,29 @@ int main(void) {
 	}
 }
 
+func TestCoreGenBitFields(t *testing.T) {
+	src := `
+struct B { unsigned int a:3; unsigned int b:5; int c:6; int d:10; unsigned char e:4; unsigned char f:4; };
+int main(void) {
+    struct B s;
+    s.a = 5; s.b = 17; s.c = -5; s.d = 300; s.e = 10; s.f = 3;
+    int r = s.a + s.b + s.c + s.d + s.e + s.f;
+    s.a += 2; s.c -= 1; s.e++;
+    return r + s.e;
+}`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`alloca @B {a: u32, b: u32, c: i32, d: i32, e: u8, f: u8}`,
+		`lshr`,
+		`ashr`,
+		`shl`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+}
+
 func TestCoreGenExternalImportLibrary(t *testing.T) {
 	src := `
 extern int GetCurrentProcessId(void), kernel32;

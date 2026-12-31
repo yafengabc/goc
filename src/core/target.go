@@ -214,7 +214,9 @@ func (ti *TargetInfo) LayoutStruct(t *Type) (StructLayout, error) {
 		lay.Size = roundUp(maxSize, int64(lay.Align))
 		return lay, nil
 	}
-	var off int64
+	var off, end int64
+	bitOff := 0
+	var unitSize int64
 	for i, f := range t.Fields {
 		if f.Type == nil || f.Type.Kind == VoidKind || f.Type.Kind == FuncKind {
 			return StructLayout{}, fmt.Errorf("field %d (%s) has invalid type", i, f.Name)
@@ -223,18 +225,55 @@ func (ti *TargetInfo) LayoutStruct(t *Type) (StructLayout, error) {
 		if err != nil {
 			return lay, err
 		}
+		if a > lay.Align {
+			lay.Align = a
+		}
 		s, err := ti.SizeOf(f.Type)
 		if err != nil {
 			return lay, err
 		}
-		if a > lay.Align {
-			lay.Align = a
+		if f.BitWidth > 0 {
+			ub := int(s * 8)
+			if bitOff != 0 && (bitOff+f.BitWidth > ub || s != unitSize) {
+				off += unitSize
+				bitOff = 0
+			}
+			if bitOff == 0 {
+				off = roundUp(off, int64(a))
+				unitSize = s
+			}
+			lay.Offsets[i] = off
+			bitOff += f.BitWidth
+			if off+s > end {
+				end = off + s
+			}
+			continue
+		}
+		if f.BitWidth == 0 && f.Name == "" && f.Type.Kind != StructKind {
+			// Zero-width unnamed bit-field: close the current unit and align the
+			// next member to this base type's allocation unit.
+			if bitOff != 0 {
+				off += unitSize
+				bitOff = 0
+			}
+			off = roundUp(off, s)
+			unitSize = 0
+			lay.Offsets[i] = off
+			continue
+		}
+		if bitOff != 0 {
+			off += unitSize
+			bitOff = 0
+			unitSize = 0
 		}
 		off = roundUp(off, int64(a))
 		lay.Offsets[i] = off
 		off += s
+		if off > end {
+			end = off
+		}
 	}
-	lay.Size = roundUp(off, int64(lay.Align))
+	lay.Size = roundUp(end, int64(lay.Align))
 	return lay, nil
 }
 

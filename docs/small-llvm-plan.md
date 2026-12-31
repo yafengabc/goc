@@ -102,8 +102,8 @@ C AST (goc/frontend)
   - if/switch/while/for/do-while、break/continue、return、直接函数调用（含递归）
   - 外部函数原型自动转为 core `declare func`
   - `GenCoreModule(prog, linux)` + `goc -emit-core-ir`（/`--emit-core-ir`）文本输出
-  - 明确拒绝：long double、宽字符串、bit-field、goto/label、内联汇编、
-    varargs（基础 struct/union 与 float/double 已支持）
+  - 明确拒绝：long double、宽字符串、goto/label、内联汇编、
+    varargs（基础 struct/union（含 bit-field）与 float/double 已支持）
   - `src/goc/coregen_test.go` 覆盖简单调用/if、循环/数组/指针、globals/外部声明/
     递归、逻辑短路/三目、零初始化指针，并验证旧 goc 路径仍可工作。
 - **M1 之后的下一步**：把 `coregen` 接入新的 x64 后端（M2），在此之前可先扩展
@@ -350,7 +350,7 @@ __goc_iat_thunk_GetCurrentProcessId:
 
 ### struct
 - `convertType` 将 C `struct` 映射为 `core.StructOf`（字段顺序/类型），布局、大小、对齐
-  和字段偏移由 core `TargetInfo` 统一计算；含 bit-field 的 struct 和 union 明确拒绝。
+  和字段偏移由 core `TargetInfo` 统一计算；bit-field 布局与访问见后续章节。
 - `evalLValue` 支持 `.` 与 `->` 成员访问（按结构字段索引生成 `gep base, 0, field`），
   支持嵌套成员、结构体数组、指向结构体的指针以及 `&s.member`。
 - 局部 struct 支持位置/指定 `.field =` 花括号初始化：先递归清零所有标量叶子（含
@@ -386,8 +386,8 @@ __goc_iat_thunk_GetCurrentProcessId:
   （支持第一个成员默认、`.member =` 指定成员）、union 内嵌 struct/数组/浮点字段；
   零初始化全局/static union 进入 `.bss`；union 字节位型在不同成员间按原始字节读写
   （`a.f = 1.0f; a.u == 0x3f800000` 验证通过）。
-- 仍明确限制：union 按值参数/返回、bit-field 和匿名成员提升仍不支持；全局 union
-  花括号常量初始化和 union 整体拷贝赋值见后续章节。
+- 仍明确限制：union 按值参数/返回和匿名成员提升仍不支持；全局 union 花括号常量
+  初始化和 union 整体拷贝赋值见后续章节。
 - 测试：core union 布局/打印/类型区分；coregen IR 全局 union 和 struct 内嵌 union；
   x64 在 PE 可执行与 COFF 对象路径运行 union 成员重解释、局部/全局/指针访问及
   struct 内嵌 union 初始化。
@@ -412,6 +412,18 @@ __goc_iat_thunk_GetCurrentProcessId:
   初始化字节（含 padding 与 double 字段）、static struct 初值和 bitcast 拷贝 IR；
   x64 在 PE 可执行与 COFF 对象路径运行全局/static 聚合初值、数组/union 拷贝，
   结果一致。
+
+## M2 C 语言特性：bit-field
+
+- core `Field` 新增 `BitWidth`，`TargetInfo.LayoutStruct` 实现与前端一致的 MSVC 风格
+  位域布局：低比特优先、不跨基础类型存储单元、基础类型宽度变化开新单元、零宽无名
+  位域作为对齐标记；类型相等区分位域布局。
+- `coregen` 复制结构体字段的 `BitWidth`，成员读取通过 `lshr + mask + 可选符号移位`
+  提取；赋值/复合赋值/`++/--` 读取原存储单元、用 `~(mask<<BitOff)` 清除目标位、
+  移位合入并写回；`&bitfield` 明确拒绝。支持无符号/有符号、int/char 等基础类型
+  位域以及普通字段与位域混排。
+- 测试：core 位域布局/类型区分；coregen IR 校验 lshr/ashr/shl；x64 在 PE 可执行与
+  COFF 对象路径运行 3/5/6/10/4/4 位混合结构体读写、复合赋值和自增，结果 341。
 
 ## 9. 风险与控制
 

@@ -19,10 +19,13 @@ const (
 )
 
 // Field is one named member of a struct type. Offsets are computed by the
-// target layout, never stored in the type.
+// target layout, never stored in the type. BitWidth > 0 marks a C bit-field
+// packed low-bit-first inside a storage unit of Type's size; BitWidth == 0
+// with an empty Name and non-aggregate Type is a zero-width alignment marker.
 type Field struct {
-	Name string
-	Type *Type
+	Name     string
+	Type     *Type
+	BitWidth int
 }
 
 // Type is a core IR type. Types are value descriptions, not target-specific
@@ -157,7 +160,8 @@ func (t *Type) Equal(u *Type) bool {
 			return false
 		}
 		for i := range t.Fields {
-			if t.Fields[i].Name != u.Fields[i].Name || !t.Fields[i].Type.Equal(u.Fields[i].Type) {
+			if t.Fields[i].Name != u.Fields[i].Name || t.Fields[i].BitWidth != u.Fields[i].BitWidth ||
+				!t.Fields[i].Type.Equal(u.Fields[i].Type) {
 				return false
 			}
 		}
@@ -303,6 +307,9 @@ func (t *Type) Validate() error {
 			}
 			if f.Type.IsVoid() || f.Type.IsFunc() {
 				return fmt.Errorf("struct field %d has non-value type %s", i, f.Type)
+			}
+			if f.BitWidth < 0 || (f.BitWidth > 0 && (!f.Type.IsInt() || f.BitWidth > f.Type.Bits)) {
+				return fmt.Errorf("struct field %d has invalid bit-field width %d", i, f.BitWidth)
 			}
 		}
 		return nil

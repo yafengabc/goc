@@ -298,8 +298,13 @@ func (fg *funcGen) zeroTypedObject(addr *core.Value, typ *frontend.Type) error {
 		return fg.zeroArray(addr, typ)
 	case frontend.KStruct, frontend.KUnion:
 		for i, m := range typ.Members {
-			if m == nil || m.BitWidth > 0 {
-				return fmt.Errorf("bit-field aggregate members are not implemented in M1")
+			if m == nil {
+				return fmt.Errorf("nil aggregate member")
+			}
+			// Zero-width unnamed bit-field is only an alignment marker and has
+			// no storage of its own.
+			if m.BitWidth == 0 && m.Name == "" && m.Type != nil && m.Type.Kind != frontend.KStruct && m.Type.Kind != frontend.KUnion {
+				continue
 			}
 			if err := fg.zeroTypedObject(fg.structFieldAddr(addr, i), m.Type); err != nil {
 				return err

@@ -391,6 +391,123 @@ func (fg *funcGen) toBool(v *core.Value) (*core.Value, error) {
 	return nil, fmt.Errorf("condition has unsupported type %s", v.Type)
 }
 
+// memberDecl resolves a member access without evaluating its base, returning
+// the aggregate type, field index and member declaration.
+func (fg *funcGen) memberDecl(x *frontend.MemberExpr) (*frontend.Type, int, *frontend.Member, error) {
+	bt, err := fg.typeOf(x.Base)
+	if err != nil {
+		return nil, -1, nil, err
+	}
+	bt = decayType(bt)
+	if x.Arrow {
+		if bt.Kind != frontend.KPtr || bt.Elem == nil {
+			return nil, -1, nil, fmt.Errorf("'->' base is not a pointer")
+		}
+		bt = bt.Elem
+	}
+	if bt.Kind != frontend.KStruct && bt.Kind != frontend.KUnion {
+		return nil, -1, nil, fmt.Errorf("member access on non-struct/union type")
+	}
+	idx := frontend.MemberIndex(bt, x.Name)
+	if idx < 0 {
+		return nil, -1, nil, fmt.Errorf("struct has no member %q", x.Name)
+	}
+	return bt, idx, bt.Members[idx], nil
+}
+
+func (fg *funcGen) evalMemberBase(x *frontend.MemberExpr) (*core.Value, *frontend.Type, error) {
+	if x.Arrow {
+		p, pt, err := fg.evalExpr(x.Base)
+		if err != nil {
+			return nil, nil, err
+		}
+		pt = decayType(pt)
+		if pt.Kind != frontend.KPtr || pt.Elem == nil || (pt.Elem.Kind != frontend.KStruct && pt.Elem.Kind != frontend.KUnion) {
+			return nil, nil, fmt.Errorf("'->' base is not a pointer to struct/union")
+		}
+		if !p.Type.IsPtr() || p.Type.Elem == nil || p.Type.Elem.Kind != core.StructKind {
+			return nil, nil, fmt.Errorf("'->' base has non-struct core pointer type %s", p.Type)
+		}
+		return p, pt.Elem, nil
+	}
+	a, bt, err := fg.evalLValue(x.Base)
+	if err != nil {
+		return nil, nil, err
+	}
+	if bt.Kind != frontend.KStruct && bt.Kind != frontend.KUnion {
+		return nil, nil, fmt.Errorf("member access on non-struct/union type")
+	}
+	return a, bt, nil
+}
+
+func bitfieldMask(w int) uint64 {
+	if w >= 64 {
+		return ^uint64(0)
+	}
+	if w <= 0 {
+		return 0
+	}
+	return (uint64(1) << uint(w)) - 1
+}
+
+func typeBitMask(bits int) uint64 {
+	if bits >= 64 {
+		return ^uint64(0)
+	}
+	if bits <= 0 {
+		return 0
+	}
+	return (uint64(1) << uint(bits)) - 1
+}
+
+func (fg *funcGen) readBitField(faddr *core.Value, m *frontend.Member) (*core.Value, *frontend.Type, error) {
+	ct, err := fg.cg.convertType(m.Type)
+	if err != nil {
+		return nil, nil, err
+	}
+	unit, _, err := fg.loadLValue(faddr, m.Type)
+	if err != nil {
+		return nil, nil, err
+	}
+	if m.BitOff > 0 {
+		unit = fg.b.LShr(unit, fg.b.ConstInt(int64(m.BitOff), ct))
+	}
+	mask := bitfieldMask(m.BitWidth)
+	unit = fg.b.And(unit, fg.b.ConstInt(int64(mask), ct))
+	if m.Type.Signed && m.BitWidth > 0 && m.BitWidth < ct.Bits {
+		shift := ct.Bits - m.BitWidth
+		unit = fg.b.Shl(unit, fg.b.ConstInt(int64(shift), ct))
+		unit = fg.b.AShr(unit, fg.b.ConstInt(int64(shift), ct))
+	}
+	return unit, m.Type, nil
+}
+
+func (fg *funcGen) writeBitField(faddr *core.Value, m *frontend.Member, val *core.Value, vt *frontend.Type) (*core.Value, *frontend.Type, error) {
+	ct, err := fg.cg.convertType(m.Type)
+	if err != nil {
+		return nil, nil, err
+	}
+	val, err = fg.convertForType(val, vt, ct)
+	if err != nil {
+		return nil, nil, err
+	}
+	mask := bitfieldMask(m.BitWidth)
+	masked := fg.b.And(val, fg.b.ConstInt(int64(mask), ct))
+	old, _, err := fg.loadLValue(faddr, m.Type)
+	if err != nil {
+		return nil, nil, err
+	}
+	shiftedMask := mask << uint(m.BitOff)
+	clear := typeBitMask(ct.Bits) & ^shiftedMask
+	old = fg.b.And(old, fg.b.ConstInt(int64(clear), ct))
+	if m.BitOff > 0 {
+		masked = fg.b.Shl(masked, fg.b.ConstInt(int64(m.BitOff), ct))
+	}
+	combined := fg.b.Or(old, masked)
+	fg.b.Store(faddr, combined, 0, false)
+	return fg.readBitField(faddr, m)
+}
+
 func (fg *funcGen) evalLValue(e frontend.Expr) (*core.Value, *frontend.Type, error) {
 	switch x := e.(type) {
 	case *frontend.Ident:
@@ -456,42 +573,23 @@ func (fg *funcGen) evalLValue(e frontend.Expr) (*core.Value, *frontend.Type, err
 		}
 		return basePtr, elemType, nil
 	case *frontend.MemberExpr:
-		var baseAddr *core.Value
-		var st *frontend.Type
-		if x.Arrow {
-			p, pt, err := fg.evalExpr(x.Base)
-			if err != nil {
-				return nil, nil, err
-			}
-			pt = decayType(pt)
-			if pt.Kind != frontend.KPtr || pt.Elem == nil || (pt.Elem.Kind != frontend.KStruct && pt.Elem.Kind != frontend.KUnion) {
-				return nil, nil, fmt.Errorf("'->' base is not a pointer to struct/union")
-			}
-			if !p.Type.IsPtr() || p.Type.Elem == nil || p.Type.Elem.Kind != core.StructKind {
-				return nil, nil, fmt.Errorf("'->' base has non-struct core pointer type %s", p.Type)
-			}
-			baseAddr, st = p, pt.Elem
-		} else {
-			a, bt, err := fg.evalLValue(x.Base)
-			if err != nil {
-				return nil, nil, err
-			}
-			if bt.Kind != frontend.KStruct && bt.Kind != frontend.KUnion {
-				return nil, nil, fmt.Errorf("member access on non-struct/union type")
-			}
-			baseAddr, st = a, bt
+		baseAddr, st, err := fg.evalMemberBase(x)
+		if err != nil {
+			return nil, nil, err
 		}
 		idx := frontend.MemberIndex(st, x.Name)
 		if idx < 0 {
 			return nil, nil, fmt.Errorf("struct has no member %q", x.Name)
 		}
-		zero := fg.b.ConstInt(0, core.I64)
-		fi := fg.b.ConstInt(int64(idx), core.I64)
-		addr := fg.b.GEP(baseAddr, zero, fi)
+		m := st.Members[idx]
+		if m.BitWidth > 0 {
+			return nil, nil, fmt.Errorf("cannot take the address of bit-field %q", x.Name)
+		}
+		addr := fg.structFieldAddr(baseAddr, idx)
 		if addr == nil {
 			return nil, nil, fg.b.Err()
 		}
-		return addr, st.Members[idx].Type, nil
+		return addr, m.Type, nil
 	case *frontend.CommaExpr:
 		// The right side must be an lvalue for (a, x) = v; evaluate left for side effects.
 		if _, _, err := fg.evalExpr(x.Left); err != nil {
@@ -697,6 +795,36 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 		}
 		return out, x.Typ, nil
 	case *frontend.IncDecExpr:
+		if me, ok := x.E.(*frontend.MemberExpr); ok {
+			if _, _, m, merr := fg.memberDecl(me); merr == nil && m.BitWidth > 0 {
+				baseAddr, st, err := fg.evalMemberBase(me)
+				if err != nil {
+					return nil, nil, err
+				}
+				idx := frontend.MemberIndex(st, me.Name)
+				faddr := fg.structFieldAddr(baseAddr, idx)
+				old, ot, err := fg.readBitField(faddr, m)
+				if err != nil {
+					return nil, nil, err
+				}
+				op := "+"
+				if x.Op == "--" {
+					op = "-"
+				}
+				nv, nt, err := fg.applyCompound(op, old, ot, fg.b.ConstInt(1, core.I32), frontend.IntType())
+				if err != nil {
+					return nil, nil, err
+				}
+				newv, newt, err := fg.writeBitField(faddr, m, nv, nt)
+				if err != nil {
+					return nil, nil, err
+				}
+				if x.Prefix {
+					return newv, newt, nil
+				}
+				return old, ot, nil
+			}
+		}
 		addr, lt, err := fg.evalLValue(x.E)
 		if err != nil {
 			return nil, nil, err
@@ -784,11 +912,20 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 		}
 		return fg.loadLValue(addr, lt)
 	case *frontend.MemberExpr:
-		addr, lt, err := fg.evalLValue(x)
+		baseAddr, st, err := fg.evalMemberBase(x)
 		if err != nil {
 			return nil, nil, err
 		}
-		return fg.loadLValue(addr, lt)
+		idx := frontend.MemberIndex(st, x.Name)
+		if idx < 0 {
+			return nil, nil, fmt.Errorf("struct has no member %q", x.Name)
+		}
+		m := st.Members[idx]
+		faddr := fg.structFieldAddr(baseAddr, idx)
+		if m.BitWidth > 0 {
+			return fg.readBitField(faddr, m)
+		}
+		return fg.loadLValue(faddr, m.Type)
 	case *frontend.CondExpr:
 		return fg.evalCondExpr(x)
 	case *frontend.SizeofExpr:
@@ -813,6 +950,36 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 }
 
 func (fg *funcGen) evalAssign(lhs, rhs frontend.Expr, op string, wantValue bool) (*core.Value, *frontend.Type, error) {
+	if me, ok := lhs.(*frontend.MemberExpr); ok {
+		if _, _, m, merr := fg.memberDecl(me); merr == nil && m.BitWidth > 0 {
+			baseAddr, st, err := fg.evalMemberBase(me)
+			if err != nil {
+				return nil, nil, err
+			}
+			idx := frontend.MemberIndex(st, me.Name)
+			faddr := fg.structFieldAddr(baseAddr, idx)
+			if op == "" {
+				rv, rt, err := fg.evalExpr(rhs)
+				if err != nil {
+					return nil, nil, err
+				}
+				return fg.writeBitField(faddr, m, rv, rt)
+			}
+			old, ot, err := fg.readBitField(faddr, m)
+			if err != nil {
+				return nil, nil, err
+			}
+			rv, rt, err := fg.evalExpr(rhs)
+			if err != nil {
+				return nil, nil, err
+			}
+			nv, nt, err := fg.applyCompound(op, old, ot, rv, rt)
+			if err != nil {
+				return nil, nil, err
+			}
+			return fg.writeBitField(faddr, m, nv, nt)
+		}
+	}
 	addr, lt, err := fg.evalLValue(lhs)
 	if err != nil {
 		return nil, nil, err

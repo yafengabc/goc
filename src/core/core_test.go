@@ -35,7 +35,7 @@ func TestTargetLayouts(t *testing.T) {
 	}
 
 	// struct { i8, i64 } on 64-bit: offset 8, size 16, align 8
-	st := StructOf("S", Field{"a", I8}, Field{"b", I64})
+	st := StructOf("S", Field{Name: "a", Type: I8}, Field{Name: "b", Type: I64})
 	for _, ti := range []*TargetInfo{win, lin} {
 		lay, err := ti.LayoutStruct(st)
 		if err != nil {
@@ -58,7 +58,7 @@ func TestTargetLayouts(t *testing.T) {
 	if s, _ := rv.SizeOf(arr); s != 12 {
 		t.Errorf("array size = %d", s)
 	}
-	st2 := StructOf("P", Field{"c", U8}, Field{"i", I32}, Field{"d", U8})
+	st2 := StructOf("P", Field{Name: "c", Type: U8}, Field{Name: "i", Type: I32}, Field{Name: "d", Type: U8})
 	lay2, _ := win.LayoutStruct(st2)
 	if lay2.Size != 12 || lay2.Offsets[1] != 4 || lay2.Offsets[2] != 8 {
 		t.Errorf("padding layout = %+v", lay2)
@@ -180,7 +180,7 @@ func TestGEPAndMemory(t *testing.T) {
 	}
 
 	// Struct field GEP: field 1 of {i8, i64} is +8.
-	st := StructOf("S", Field{"a", I8}, Field{"b", I64})
+	st := StructOf("S", Field{Name: "a", Type: I8}, Field{Name: "b", Type: I64})
 	base := b.ConstNull(PtrTo(st))
 	one := b.ConstInt(1, U8)
 	g := b.GEP(base, zero, one)
@@ -565,7 +565,7 @@ func TestFloatOpsAndConversions(t *testing.T) {
 }
 
 func TestUnionLayoutAndIR(t *testing.T) {
-	u := UnionOf("U", Field{"i", I32}, Field{"d", F64}, Field{"bytes", ArrayOf(U8, 8)})
+	u := UnionOf("U", Field{Name: "i", Type: I32}, Field{Name: "d", Type: F64}, Field{Name: "bytes", Type: ArrayOf(U8, 8)})
 	lay, err := X86_64Windows().LayoutStruct(u)
 	if err != nil {
 		t.Fatalf("union layout: %v", err)
@@ -573,7 +573,7 @@ func TestUnionLayoutAndIR(t *testing.T) {
 	if lay.Size != 8 || lay.Align != 8 || lay.Offsets[0] != 0 || lay.Offsets[1] != 0 || lay.Offsets[2] != 0 {
 		t.Fatalf("union layout = %+v", lay)
 	}
-	if u.Equal(StructOf("U", Field{"i", I32}, Field{"d", F64}, Field{"bytes", ArrayOf(U8, 8)})) {
+	if u.Equal(StructOf("U", Field{Name: "i", Type: I32}, Field{Name: "d", Type: F64}, Field{Name: "bytes", Type: ArrayOf(U8, 8)})) {
 		t.Errorf("union type compared equal to struct with same fields")
 	}
 	m := NewModule("union", X86_64Windows())
@@ -591,7 +591,7 @@ func TestUnionLayoutAndIR(t *testing.T) {
 
 func TestGlobalStructInitBytes(t *testing.T) {
 	m := NewModule("sbytes", X86_64Windows())
-	st := StructOf("P", Field{"x", I32}, Field{"y", I32})
+	st := StructOf("P", Field{Name: "x", Type: I32}, Field{Name: "y", Type: I32})
 	g := m.NewGlobal("gp", st, 4)
 	g.InitBytes = []byte{3, 0, 0, 0, 4, 0, 0, 0}
 	fn, _ := m.NewFunction("main", FuncOf(I32, nil, false), nil)
@@ -609,7 +609,7 @@ func TestGlobalStructInitBytes(t *testing.T) {
 	}
 	g.InitBytes = nil
 	// Pointer relocation slots inside InitBytes (e.g. &global in a struct).
-	pt := StructOf("Ptr", Field{"p", PtrTo(I32)}, Field{"n", I32})
+	pt := StructOf("Ptr", Field{Name: "p", Type: PtrTo(I32)}, Field{Name: "n", Type: I32})
 	gptr := m.NewGlobal("gptr", pt, 8)
 	gptr.InitBytes = make([]byte, 16)
 	base := m.NewGlobal("base", I32, 4)
@@ -620,6 +620,40 @@ func TestGlobalStructInitBytes(t *testing.T) {
 	gptr.InitPtrs = []GlobalReloc{{Offset: 3, Value: &Value{Kind: VGlobal, Type: PtrTo(I32), Global: base}}}
 	if err := m.Verify(); err == nil || !strings.Contains(err.Error(), "InitPtrs") {
 		t.Fatalf("misaligned InitPtrs error = %v", err)
+	}
+}
+
+func TestBitFieldLayout(t *testing.T) {
+	st := StructOf("B",
+		Field{Name: "a", Type: U32, BitWidth: 3},
+		Field{Name: "b", Type: U32, BitWidth: 5},
+		Field{Name: "c", Type: I32, BitWidth: 6},
+		Field{Name: "d", Type: I32, BitWidth: 10},
+		Field{Name: "e", Type: U8, BitWidth: 4},
+		Field{Name: "f", Type: U8, BitWidth: 4},
+	)
+	lay, err := X86_64Windows().LayoutStruct(st)
+	if err != nil {
+		t.Fatalf("layout: %v", err)
+	}
+	wantOff := []int64{0, 0, 0, 0, 4, 4}
+	for i, want := range wantOff {
+		if lay.Offsets[i] != want {
+			t.Errorf("field %d offset = %d, want %d", i, lay.Offsets[i], want)
+		}
+	}
+	if lay.Size != 8 || lay.Align != 4 {
+		t.Errorf("bitfield struct size/align = %d/%d, want 8/4", lay.Size, lay.Align)
+	}
+	if st.Equal(StructOf("B",
+		Field{Name: "a", Type: U32},
+		Field{Name: "b", Type: U32},
+		Field{Name: "c", Type: I32},
+		Field{Name: "d", Type: I32},
+		Field{Name: "e", Type: U8},
+		Field{Name: "f", Type: U8},
+	)) {
+		t.Errorf("bitfield struct compared equal to non-bitfield struct")
 	}
 }
 
