@@ -69,11 +69,15 @@ type Function struct {
 	Type     *Type // FuncKind
 	Module   *Module
 	External bool // declaration only: no blocks/entry
-	Params   []*Value
-	Blocks   []*Block
-	Entry    *Block
-	Values   []*Value // all values owned by this function, in ID order
-	NextID   int
+	// ImportLibrary is an optional link hint for an External declaration
+	// (for example "kernel32" on a PE target). It is ignored for defined
+	// functions and target backends decide whether/how to use it.
+	ImportLibrary string
+	Params        []*Value
+	Blocks        []*Block
+	Entry         *Block
+	Values        []*Value // all values owned by this function, in ID order
+	NextID        int
 }
 
 // Block is a basic block. Instrs includes exactly one terminator as its last

@@ -83,6 +83,9 @@ func formatFunction(f *Function) string {
 			ret = f.Type.Ret
 		}
 		fmt.Fprintf(&sb, ") -> %s", ret)
+		if f.ImportLibrary != "" {
+			fmt.Fprintf(&sb, " import %q", f.ImportLibrary)
+		}
 		return sb.String()
 	}
 	fmt.Fprintf(&sb, "func @%s(", f.Name)

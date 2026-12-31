@@ -497,6 +497,7 @@ func (fg *funcGen) lookupFunction(name string) (*core.Function, error) {
 		if err != nil {
 			return nil, err
 		}
+		fn.ImportLibrary = p.DLL
 		fg.cg.funcs[name] = fn
 		return fn, nil
 	}

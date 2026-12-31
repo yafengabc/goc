@@ -350,6 +350,21 @@ func TestCoreGenRejectsStringArrayInit(t *testing.T) {
 	}
 }
 
+func TestCoreGenExternalImportLibrary(t *testing.T) {
+	src := `
+extern int GetCurrentProcessId(void), kernel32;
+int main(void) { return GetCurrentProcessId() > 0 ? 7 : 9; }`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`call i32 @GetCurrentProcessId()`,
+		`declare func @GetCurrentProcessId() -> i32 import "kernel32"`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+}
+
 func TestCoreGenRejectsUnsupportedFloat(t *testing.T) {
 	prog, err := parseCoreModule(t, `double f(double x) { return x + 1.0; }`)
 	if err != nil {

@@ -114,13 +114,13 @@ C AST (goc/frontend)
 - `src/goc/corex64.go`：从 core IR 生成 Win64 x86-64 Intel 语法汇编（goa 可直接汇编为 PE）。
   - 每个 SSA 值/参数使用栈槽，phi 在分支边上做并行拷贝（带循环 temp 破环）
   - 支持 M1 coregen 的整数/指针/数组/控制流/递归/直接调用/全局标量
-  - Win64 ABI 入口 `_start`（ExitProcess）、最多 4 个寄存器参数、16 字节栈对齐
-  - 暂限：仅 `x86_64-windows`、直接调用模块内函数、最多 4 参数、无对象文件模式
+  - Win64 ABI 入口 `_start`（ExitProcess）、前 4 个参数走寄存器、其余走栈参数、16 字节栈对齐
+  - 暂限：仅 `x86_64-windows`、间接调用未实现、无对象文件模式；外部调用需在原型上给出 DLL
 - CLI：`goc -core-x64 -o app.exe prog.c` 走新核心 + 新 x64 后端；
   `goc -emit-core-ir prog.c` 输出文本 IR。
 - 测试：`corex64_test.go` 汇编并运行生成 PE，覆盖 if/call、循环/数组/指针、
   globals/递归、逻辑短路/三目、for/while/do/break/continue，并在 Windows 上与旧 goc
-  可执行文件退出码差分对比；外部调用按预期拒绝。所有 `src/goc` 测试保持通过。
+  可执行文件退出码差分对比；无 DLL 的外部调用按预期拒绝。所有 `src/goc` 测试保持通过。
 
 ## M2 优化切片：mem2reg
 
@@ -171,6 +171,17 @@ C AST (goc/frontend)
 - 测试：`core_test.go` 覆盖 `ArrayLeafTypes`、平坦初值打印/验证/错误；`coregen_test.go`
   覆盖局部/全局/static/嵌套/指定/零初始化与拒绝用例；`corex64_test.go` 运行生成 PE
   验证局部、全局、static 数组初始化，并与旧 goc 差分。
+
+## M2 Windows PE 加固：Win64 ABI 与 DLL 导入
+
+- 参数超过 4 个：`emitCall` 在 32 字节 shadow space 之上按 `[rsp+32+8*(i-4)]`
+  放置额外参数，并把调用区大小向上取整到 16 字节保持栈对齐；被调函数序言按
+  `[rbp+48+8*(i-4)]` 读取第 5 个及之后的参数。覆盖 7 参数直接调用和转发调用。
+- 外部 DLL 调用：`core.Function.ImportLibrary` 携带原型的链接提示（如 `, kernel32`），
+  `coregen` 从 `FuncDecl.DLL` 复制；x64 后端生成 `extern Name, dll` 并允许直接
+  `call`（goa 转为 IAT 调用）。无 DLL 的外部调用明确报错。测试通过 kernel32
+  `GetCurrentProcessId` 实际运行并与旧 goc 差分。
+- core `verify` 拒绝在已定义函数上设置导入库；printer 输出 `import "dll"`。
 
 ## 9. 风险与控制
 

@@ -294,6 +294,19 @@ int main(void) {
 }`, 142229)
 }
 
+func TestCoreX64MoreThanFourArgs(t *testing.T) {
+	coreRunExit(t, `
+int mix(int a, int b, int c, int d, int e, int f, int g) {
+    return a + 2*b + 3*c + 4*d + 5*e + 6*f + 7*g;
+}
+int relay(int a, int b, int c, int d, int e, int f, int g) {
+    return mix(g, f, e, d, c, b, a);
+}
+int main(void) {
+    return mix(1, 2, 3, 4, 5, 6, 7) + relay(1, 2, 3, 4, 5, 6, 7) * 1000;
+}`, 84140)
+}
+
 func TestCoreX64MatchesOldGoc(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Win64 PE execution is Windows-only in this slice")
@@ -306,6 +319,8 @@ func TestCoreX64MatchesOldGoc(t *testing.T) {
 		`int sw(int x) { int s = 0; switch (x) { case 1: s += 1; case 2: s += 2; break; case 3: s = 10; default: s += 5; } return s; } int main(void) { return sw(1) + sw(2) + sw(3) + sw(9); }`,
 		`int n(void) { static int k = 3; k += 2; return k; } int main(void) { return n() + n() * 10; }`,
 		`int a[4] = {1, 2}; int b[2][2] = {{3, 4}, {[1] = 6}}; int main(void) { int c[3] = {[1] = 5}; return a[0] + a[1] + a[3] + b[0][0] + b[1][1] + c[1]; }`,
+		`int mix(int a,int b,int c,int d,int e,int f,int g){return a+2*b+3*c+4*d+5*e+6*f+7*g;} int main(void){return mix(7,6,5,4,3,2,1);}`,
+		`extern int GetCurrentProcessId(void), kernel32; int main(void) { return GetCurrentProcessId() > 0 ? 7 : 9; }`,
 	}
 	for i, src := range srcs {
 		oldAsm := genAsm(t, src)
@@ -369,6 +384,17 @@ int main(void) { return pick(1); }`)
 	if phis == 0 {
 		t.Errorf("expected a phi after promoting if/else local")
 	}
+}
+
+func TestCoreX64ExternalImportCall(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Win32 import execution is Windows-only")
+	}
+	coreRunExit(t, `
+extern int GetCurrentProcessId(void), kernel32;
+int main(void) {
+    return GetCurrentProcessId() > 0 ? 7 : 9;
+}`, 7)
 }
 
 func TestCoreX64RejectsExternal(t *testing.T) {

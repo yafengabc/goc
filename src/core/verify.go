@@ -83,6 +83,9 @@ func (m *Module) Verify() error {
 		globals[g.Name] = g
 	}
 	for _, fn := range m.Functions {
+		if !fn.External && fn.ImportLibrary != "" {
+			return fmt.Errorf("func @%s: defined function cannot have an import library", fn.Name)
+		}
 		if fn.External {
 			if fn.Entry != nil || len(fn.Blocks) != 0 || len(fn.Params) != 0 || len(fn.Values) != 0 {
 				return fmt.Errorf("func @%s: external declaration must not have a body/params/values", fn.Name)

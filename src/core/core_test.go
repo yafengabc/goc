@@ -364,6 +364,31 @@ func TestArrayLeafTypesAndGlobalInit(t *testing.T) {
 	}
 }
 
+func TestImportLibraryHint(t *testing.T) {
+	m := NewModule("imp", X86_64Windows())
+	decl, err := m.NewDeclaration("GetCurrentProcessId", FuncOf(I32, nil, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	decl.ImportLibrary = "kernel32"
+	fn, _ := m.NewFunction("main", FuncOf(I32, nil, false), nil)
+	b := NewBuilder(fn)
+	b.Ret(b.Call(decl))
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify import declaration: %v", err)
+	}
+	if text := m.String(); !strings.Contains(text, `declare func @GetCurrentProcessId() -> i32 import "kernel32"`) {
+		t.Errorf("import declaration print:\n%s", text)
+	}
+	// Defined functions must not claim an import library.
+	decl.External = false
+	decl.Entry = fn.Entry
+	decl.ImportLibrary = "kernel32"
+	if err := m.Verify(); err == nil || !strings.Contains(err.Error(), "import library") {
+		t.Fatalf("defined function with import library error = %v", err)
+	}
+}
+
 func TestPassManager(t *testing.T) {
 	m := buildSumModule(t)
 	pm := Pipeline(VerifyPass{})
