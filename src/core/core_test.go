@@ -1,0 +1,329 @@
+package core
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestTargetLayouts(t *testing.T) {
+	win := X86_64Windows()
+	lin := X86_64Linux()
+	rv := RV32()
+	arm := ARM32()
+
+	cases := []struct {
+		name string
+		ti   *TargetInfo
+		want int64
+	}{
+		{"win ptr", win, 8}, {"lin ptr", lin, 8}, {"rv ptr", rv, 4}, {"arm ptr", arm, 4},
+	}
+	for _, c := range cases {
+		got, err := c.ti.SizeOf(PtrTo(I32))
+		if err != nil || got != c.want {
+			t.Errorf("%s: SizeOf(*i32)=%d,%v want %d", c.name, got, err, c.want)
+		}
+	}
+	if win.LongBits != 32 || lin.LongBits != 64 || rv.LongBits != 32 || arm.LongBits != 32 {
+		t.Fatalf("C long widths wrong: win=%d lin=%d rv=%d arm=%d", win.LongBits, lin.LongBits, rv.LongBits, arm.LongBits)
+	}
+	if !rv.NeedsSplit64() || win.NeedsSplit64() || lin.NeedsSplit64() {
+		t.Errorf("NeedsSplit64 wrong: win=%v lin=%v rv=%v", win.NeedsSplit64(), lin.NeedsSplit64(), rv.NeedsSplit64())
+	}
+	if !win.LegalWidth(64) || rv.LegalWidth(64) || !rv.LegalWidth(32) {
+		t.Errorf("LegalWidth wrong")
+	}
+
+	// struct { i8, i64 } on 64-bit: offset 8, size 16, align 8
+	st := StructOf("S", Field{"a", I8}, Field{"b", I64})
+	for _, ti := range []*TargetInfo{win, lin} {
+		lay, err := ti.LayoutStruct(st)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if lay.Align != 8 || lay.Size != 16 || lay.Offsets[0] != 0 || lay.Offsets[1] != 8 {
+			t.Errorf("%s struct layout = %+v", ti.Name, lay)
+		}
+	}
+	// On rv32: pointer 4, i64 align 8, same struct size 16.
+	lay, err := rv.LayoutStruct(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lay.Size != 16 || lay.Offsets[1] != 8 {
+		t.Errorf("rv32 struct layout = %+v", lay)
+	}
+	// Array and padding.
+	arr := ArrayOf(I32, 3)
+	if s, _ := rv.SizeOf(arr); s != 12 {
+		t.Errorf("array size = %d", s)
+	}
+	st2 := StructOf("P", Field{"c", U8}, Field{"i", I32}, Field{"d", U8})
+	lay2, _ := win.LayoutStruct(st2)
+	if lay2.Size != 12 || lay2.Offsets[1] != 4 || lay2.Offsets[2] != 8 {
+		t.Errorf("padding layout = %+v", lay2)
+	}
+}
+
+func TestTypeValidationAndEquality(t *testing.T) {
+	if !I32.Equal(IntType(32, true)) || I32.Equal(U32) || I32.Equal(IntType(64, true)) {
+		t.Fatal("integer type equality is wrong")
+	}
+	if !PtrTo(I32).Equal(PtrTo(IntType(32, true))) || PtrTo(I32).Equal(PtrTo(U32)) {
+		t.Fatal("pointer type equality is wrong")
+	}
+	bad := &Type{Kind: IntKind, Bits: 0}
+	if bad.Validate() == nil {
+		t.Fatal("bad integer width accepted")
+	}
+	if (&Type{Kind: PtrKind}).Validate() == nil {
+		t.Fatal("pointer without element accepted")
+	}
+	if (&Type{Kind: StructKind}).Validate() == nil {
+		t.Fatal("empty struct accepted")
+	}
+	if !strings.Contains(F64.String(), "f64") || !strings.Contains(ArrayOf(U8, 4).String(), "[4 x") {
+		t.Fatalf("type printing wrong: %s / %s", F64, ArrayOf(U8, 4))
+	}
+}
+
+func buildSumModule(t *testing.T) *Module {
+	t.Helper()
+	m := NewModule("sum", X86_64Windows())
+	fn, err := m.NewFunction("sum_to", FuncOf(I32, []*Type{I32}, false), []string{"n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := NewBuilder(fn)
+	n := fn.Params[0]
+	zero := b.ConstInt(0, I32)
+	one := b.ConstInt(1, I32)
+	loop := fn.NewBlock("loop")
+	body := fn.NewBlock("body")
+	done := fn.NewBlock("done")
+	b.Br(loop)
+
+	b.SetBlock(loop)
+	i := b.Phi(I32)
+	acc := b.Phi(I32)
+	cond := b.ICmp(CmpSlt, i.Result, n)
+	b.CondBr(cond, body, done)
+
+	b.SetBlock(body)
+	next := b.Add(i.Result, one)
+	sum := b.Add(acc.Result, next)
+	b.Br(loop)
+
+	b.SetBlock(done)
+	b.Ret(acc.Result)
+
+	b.SetBlock(fn.Entry)
+	b.AddIncoming(i, fn.Entry, zero)
+	b.AddIncoming(i, body, next)
+	b.AddIncoming(acc, fn.Entry, zero)
+	b.AddIncoming(acc, body, sum)
+	if err := b.Err(); err != nil {
+		t.Fatalf("builder error: %v", err)
+	}
+	return m
+}
+
+func TestBuilderPrintVerify(t *testing.T) {
+	m := buildSumModule(t)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	text := m.String()
+	for _, want := range []string{
+		`module "sum" target "x86_64-windows"`,
+		`func @sum_to(i32 %n) -> i32 {`,
+		`entry:`,
+		`%t3 = phi i32 [0, entry], [%t6, body]`,
+		`%t4 = phi i32 [0, entry], [%t7, body]`,
+		`%t5 = icmp slt %t3, %n`,
+		`condbr %t5, body, done`,
+		`ret i32 %t4`,
+	} {
+		if !strings.Contains(text, want) {
+			t.Errorf("printed module missing %q:\n%s", want, text)
+		}
+	}
+	fn := m.Functions[0]
+	cfg := BuildCFG(fn)
+	dt := Dominators(fn, cfg)
+	if !dt.Dominates(fn.Entry, fn.BlockByName("loop")) || dt.Dominates(fn.BlockByName("body"), fn.BlockByName("done")) {
+		t.Errorf("dominator relation wrong")
+	}
+	if got := len(cfg.Preds[fn.BlockByName("loop")]); got != 2 {
+		t.Errorf("loop preds = %d, want 2", got)
+	}
+}
+
+func TestGEPAndMemory(t *testing.T) {
+	m := NewModule("mem", X86_64Windows())
+	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{PtrTo(I32)}, false), []string{"p"})
+	b := NewBuilder(fn)
+	p := fn.Params[0]
+	zero := b.ConstInt(0, I32)
+	two := b.ConstInt(2, I32)
+	q := b.GEP(p, two)
+	qval := b.Load(q, 4, false)
+	b.Store(p, qval, 4, false)
+	if err := b.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if q.Type.String() != "*i32" {
+		t.Errorf("gep result type = %s", q.Type)
+	}
+	if off, err := GEPByteOffset(m.Target, PtrTo(I32), []*Value{two}); err != nil || off != 8 {
+		t.Errorf("byte offset = %d, %v", off, err)
+	}
+
+	// Struct field GEP: field 1 of {i8, i64} is +8.
+	st := StructOf("S", Field{"a", I8}, Field{"b", I64})
+	base := b.ConstNull(PtrTo(st))
+	one := b.ConstInt(1, U8)
+	g := b.GEP(base, zero, one)
+	if err := b.Err(); err != nil {
+		t.Fatal(err)
+	}
+	if g.Type.String() != "*i64" {
+		t.Errorf("struct field gep type = %s", g.Type)
+	}
+	if off, err := GEPByteOffset(m.Target, PtrTo(st), []*Value{zero, one}); err != nil || off != 8 {
+		t.Errorf("struct field offset = %d, %v", off, err)
+	}
+	b.Ret(qval)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+
+	// Invalid struct index is rejected by the builder/GEP helper.
+	m2 := NewModule("badgep", X86_64Windows())
+	fn2, _ := m2.NewFunction("g", FuncOf(I32, nil, false), nil)
+	b2 := NewBuilder(fn2)
+	base2 := b2.ConstNull(PtrTo(st))
+	z2 := b2.ConstInt(0, I32)
+	badIdx := b2.ConstInt(2, I32)
+	if got := b2.GEP(base2, z2, badIdx); got != nil || b2.Err() == nil {
+		t.Errorf("out-of-range struct GEP was accepted")
+	}
+}
+
+func TestVerifyRejectsBadIR(t *testing.T) {
+	t.Run("type mismatch", func(t *testing.T) {
+		m := NewModule("bad", X86_64Windows())
+		fn, _ := m.NewFunction("f", FuncOf(I32, nil, false), nil)
+		b := NewBuilder(fn)
+		x := b.ConstInt(1, I32)
+		y := b.ConstInt(2, I64)
+		z := b.Add(x, y)
+		b.Ret(z)
+		if err := m.Verify(); err == nil || !strings.Contains(err.Error(), "types differ") {
+			t.Fatalf("type mismatch error = %v", err)
+		}
+	})
+	t.Run("dominance", func(t *testing.T) {
+		m := NewModule("dom", X86_64Windows())
+		fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{I32}, false), []string{"n"})
+		b := NewBuilder(fn)
+		left := fn.NewBlock("left")
+		right := fn.NewBlock("right")
+		merge := fn.NewBlock("merge")
+		n := fn.Params[0]
+		cond := b.ICmp(CmpNe, n, b.ConstInt(0, I32))
+		b.CondBr(cond, left, right)
+		b.SetBlock(left)
+		x := b.Add(n, n)
+		b.Br(merge)
+		b.SetBlock(right)
+		b.Ret(x) // x is defined in left, does not dominate right
+		b.SetBlock(merge)
+		b.Ret(n)
+		if err := m.Verify(); err == nil || !strings.Contains(err.Error(), "does not dominate") {
+			t.Fatalf("dominance error = %v", err)
+		}
+	})
+	t.Run("phi missing predecessor", func(t *testing.T) {
+		m := buildSumModule(t)
+		fn := m.Functions[0]
+		loop := fn.BlockByName("loop")
+		var phi *Instr
+		for _, in := range loop.Instrs {
+			if in.Op == OpPhi {
+				phi = in
+				break
+			}
+		}
+		phi.Incoming = phi.Incoming[:1]
+		if err := m.Verify(); err == nil || !strings.Contains(err.Error(), "incoming") {
+			t.Fatalf("phi error = %v", err)
+		}
+	})
+	t.Run("unreachable block", func(t *testing.T) {
+		m := buildSumModule(t)
+		fn := m.Functions[0]
+		dead := fn.NewBlock("dead")
+		NewBuilder(fn).Ret(nil)
+		// Make dead a valid terminator block, but leave it unreachable.
+		b := NewBuilder(fn)
+		b.SetBlock(dead)
+		b.Ret(b.ConstInt(0, I32))
+		if err := m.Verify(); err == nil || !strings.Contains(err.Error(), "unreachable") {
+			t.Fatalf("unreachable error = %v", err)
+		}
+	})
+	t.Run("terminator not last", func(t *testing.T) {
+		m := NewModule("term", X86_64Windows())
+		fn, _ := m.NewFunction("f", FuncOf(VoidType, nil, false), nil)
+		b := NewBuilder(fn)
+		r := b.Ret(nil)
+		// Force a second instruction after the terminator through raw append.
+		extra := &Instr{Op: OpUnreachable}
+		fn.Entry.Instrs = append(fn.Entry.Instrs, extra)
+		_ = r
+		if err := m.Verify(); err == nil || !strings.Contains(err.Error(), "terminator") {
+			t.Fatalf("terminator error = %v", err)
+		}
+	})
+	t.Run("wrong return type", func(t *testing.T) {
+		m := NewModule("ret", X86_64Windows())
+		fn, _ := m.NewFunction("f", FuncOf(I64, nil, false), nil)
+		b := NewBuilder(fn)
+		b.Ret(b.ConstInt(1, I32))
+		if err := m.Verify(); err == nil || !strings.Contains(err.Error(), "ret value type") {
+			t.Fatalf("return type error = %v", err)
+		}
+	})
+	t.Run("call arg mismatch", func(t *testing.T) {
+		m := NewModule("call", X86_64Windows())
+		callee, _ := m.NewFunction("g", FuncOf(I32, []*Type{I64}, false), []string{"x"})
+		bg := NewBuilder(callee)
+		bg.Ret(bg.ConstInt(0, I32))
+		fn, _ := m.NewFunction("f", FuncOf(I32, nil, false), nil)
+		b := NewBuilder(fn)
+		b.Ret(b.Call(callee, b.ConstInt(1, I32)))
+		if err := m.Verify(); err == nil || !strings.Contains(err.Error(), "call arg") {
+			t.Fatalf("call arg error = %v", err)
+		}
+	})
+	t.Run("bad store value type", func(t *testing.T) {
+		m := NewModule("store", X86_64Windows())
+		fn, _ := m.NewFunction("f", FuncOf(VoidType, nil, false), nil)
+		b := NewBuilder(fn)
+		p := b.Alloca(I32, 4)
+		b.Store(p, b.ConstInt(1, I64), 4, false)
+		b.Ret(nil)
+		if err := m.Verify(); err == nil || !strings.Contains(err.Error(), "store value type") {
+			t.Fatalf("store type error = %v", err)
+		}
+	})
+}
+
+func TestPassManager(t *testing.T) {
+	m := buildSumModule(t)
+	pm := Pipeline(VerifyPass{})
+	if err := pm.Run(m); err != nil {
+		t.Fatalf("pipeline: %v", err)
+	}
+}

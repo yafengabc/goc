@@ -1,0 +1,100 @@
+# 小 LLVM：新的 64 位优先 typed SSA 核心计划
+
+目标：给 goc 做一个**范围小、纯 Go、自包含**的机器无关中端，替代已经接近天花板的
+x86 指令级优化路径；后续让 TinyOS 的 toscc（RV32/Thumb）和 goc（x86-64）共用同一套
+IR、优化 pass 和 legalization 框架，但**不**复刻完整 LLVM IR，也不依赖 libLLVM。
+
+## 1. 定位与边界
+
+“小 LLVM” = typed virtual-register SSA + CFG/PHI + 机器无关优化 pass + TargetInfo/
+DataLayout + Legalization/ABI lowering + 可插拔后端。不是：
+
+- 不兼容完整 LLVM IR（不支持 vector/SIMD、异常、协程、GC、debug metadata、复杂
+  attributes/intrinsics、poison/undef/freeze 体系）
+- 不要求短期达到 LLVM O2/O3；目标是比当前 goc 指令流优化明显更强、可持续演进
+- 不把物理寄存器写进 IR；保留寄存器 SSA（虚拟寄存器 SSA），物理寄存器只在分配阶段出现
+
+## 2. 分层
+
+```text
+C AST (goc/frontend)
+  -> 新核心 IR (goc/core): typed virtual-register SSA
+  -> 机器无关 pass (verify, constfold, copyprop, DCE, CSE, load/store forwarding,
+                    SROA, inline, LICM, LSR, knownbits, switch/select)
+  -> TargetInfo + Legalization + ABI lowering
+  -> register allocation (按目标寄存器类)
+  -> instruction selection / emission
+       goc    -> x86-64 (Win64 / SysV, COFF / ELF64)
+       toscc  -> RV32 / Thumb-2 / Thumb-1 (TinyOS LZ4TOS)
+```
+
+## 3. M0（当前落地）：核心骨架
+
+新模块 `src/core`（module `goc/core`，零外部依赖）：
+
+- `type.go`：类型系统（i1/i8/i16/i32/i64、指针、f32/f64、数组、结构体、函数），
+  结构等价比较和打印。
+- `target.go`：`TargetInfo`/DataLayout（x86_64-windows、x86_64-linux、rv32、arm32），
+  指针宽度、C 类型宽度、对齐和结构体布局；目标合法整数宽度表。
+- `ir.go`：`Module`/`Global`/`Function`/`Block`/`Value`/`Instr`；虚拟寄存器 SSA，
+  常量/参数/全局值，算术/比较/转换/内存/GEP/PHI/调用/分支/switch/select/ret。
+- `builder.go`：无 panic 的构造入口（错误留给 verifier），便于测试和后续前端 adapter。
+- `print.go`：稳定的文本 dump（`-emit-ir` 的基础）。
+- `dom.go`：CFG、前驱/后继、dominator 集。
+- `verify.go`：结构、类型、SSA 定值/支配、PHI 入边、终结符、调用/分支目标等验证。
+- `pass.go`：最小 Pass/PassManager 接口（先带 VerifyPass）。
+- 单测：布局、builder、打印 golden、合法/非法 IR 验证。
+
+退出标准：`cd src/core && go test ./...` 通过；核心无外部依赖；能验证后续前端 lowering
+生成的 IR。
+
+## 4. M1：goc AST -> 新 IR
+
+- 在 `src/goc` 增加 `coregen`：只覆盖整数/指针/控制流/内存/函数调用，保留 goc
+  现有前端语义和 goclib 注入。
+- 新旧路径并存：新路径先通过测试/内部 flag/独立命令输出 `.s`/`.o`，旧 goc 后端作为
+  differential oracle。
+- 目标：goc 示例与测试中整数/控制流/指针/结构体子集能由新 IR 生成 x64 代码。
+- 退出标准：新旧 goc 对固定语料输出一致；IR verifier 无错误；不改变默认 goc 行为。
+
+## 5. M2：x86-64 后端与完整 goc 语义
+
+- 从 IR 生成 x86-64，覆盖 Win64/SysV ABI、栈帧/callee-save、全局/重定位、
+  结构体参数/返回、varargs、f32/f64、long double（按 goc 语义）、`_BitInt`、atomics/TLS、
+  PE/ELF64 对象与 gocld/goa/goclib 现有链接路径。
+- 建立 goc 全量测试、示例和 gocl/LLVM 差分对照。
+- 退出标准：goc 默认路径可切到新核心，旧后端可回退一个版本。
+
+## 6. M3：toscc / RV32 / Thumb 接入同一核心
+
+- toscc 使用 `goc/core` IR；保留 TinyOS 预处理、汇编器/链接器/LZ4TOS 发射。
+- Legalization：RV32/Thumb 合法宽度 i32；i64 拆成两个 i32 vreg；i64 乘除/移位/
+  helper 展开；f32/f64 先软浮点；ABI 参数/返回在 legalization 处理。
+- 保留 toscc 现有 RV32/Thumb 后端发射能力，逐步迁移到新 IR。
+- 退出标准：toscc `go test ./...`、`scripts/toscc-regress.py` 全部通过；TinyOS 板级
+  链路不回归。
+
+## 7. M4：优化 pass 与性能迭代
+
+- 基础：CFG simplify、常量折叠、copy prop、DCE、ICmp/Select/Switch 折叠。
+- 内存与聚合：CSE、load/store forwarding、DSE（保守 alias）、SROA。
+- 过程/循环：内联、循环信息、LICM、归纳变量/LSR、已知位、强度削减。
+- 每个 pass：可开关、有单测、有 IR/行为/性能回归；先正确再速度。
+- 以 goc 回归、CoreMark/bench 和 toscc TinyOS 程序为基准逐步调优。
+
+## 8. 32/64 位与 C 类型规则
+
+- IR 不写死机器字长；指针宽度、对齐、合法整数宽度由 `TargetInfo` 提供。
+- C 类型布局由前端查 `TargetInfo`：Windows x64 `long=32`、Linux x64 `long=64`、
+  RV32/ARM32 `long=32`；IR 中统一用显式位宽（`i32`/`i64`）和显式转换。
+- 32 位目标上的 i64 在进入寄存器分配前拆成两个 i32 vreg；64 位目标上原生 i64。
+- 不接受“两个 IR”或“每个 pass 里写两套 32/64 分支”；只按 value bitwidth/type 驱动。
+
+## 9. 风险与控制
+
+- 最大风险是范围膨胀：每加一种 C 扩展/目标前先评估是否必须进入核心，优先做 goc/TinyOS
+  真实程序需要的特性。
+- 优化器正确性：所有 pass 必须保留 IR 语义；先小步、可开关、差分测试，不直接复刻
+  LLVM 复杂语义（poison/undef/inbounds）。
+- 与旧 goc 共存：旧路径保留到 parity 验证完成；不在未验证前切换默认。
+- 性能预期：自定义中端短期不如 LLVM；以持续 pass 迭代和真实基准衡量，不承诺立刻追平。

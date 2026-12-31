@@ -1,0 +1,384 @@
+package core
+
+import "fmt"
+
+// ValueKind distinguishes SSA values, parameters, constants and global
+// addresses. Every operand in the IR is a *Value.
+type ValueKind uint8
+
+const (
+	VReg ValueKind = iota
+	VParam
+	VConstInt
+	VConstFloat
+	VConstNull
+	VGlobal
+)
+
+// Value is an SSA virtual register, a function parameter, a constant or the
+// address of a global. IDs are unique within a Function.
+type Value struct {
+	ID     int
+	Name   string
+	Kind   ValueKind
+	Type   *Type
+	Int    int64   // VConstInt
+	Float  float64 // VConstFloat (f32/f64; f128 needs later lowering)
+	Global *Global // VGlobal
+	Def    *Instr  // nil for params/constants/global values
+	Block  *Block  // defining block; entry for params, nil for constants
+	Owner  *Function
+}
+
+func (v *Value) String() string {
+	if v == nil {
+		return "<nil>"
+	}
+	if v.Name != "" {
+		return "%" + v.Name
+	}
+	if v.Kind == VParam {
+		return fmt.Sprintf("%%arg%d", v.ID)
+	}
+	return fmt.Sprintf("%%v%d", v.ID)
+}
+
+// Global is a module-level object. Init is nil for zero-initialized data.
+type Global struct {
+	Name  string
+	Type  *Type
+	Align int
+	Init  *Value // scalar initializer, or nil for zeroinitializer
+}
+
+// Module is one translation unit/IR module.
+type Module struct {
+	Name      string
+	Target    *TargetInfo
+	Globals   []*Global
+	Functions []*Function
+}
+
+// Function is one function in SSA form. Every Function owns an entry block.
+type Function struct {
+	Name   string
+	Type   *Type // FuncKind
+	Module *Module
+	Params []*Value
+	Blocks []*Block
+	Entry  *Block
+	Values []*Value // all values owned by this function, in ID order
+	NextID int
+}
+
+// Block is a basic block. Instrs includes exactly one terminator as its last
+// instruction; phis, when present, are the leading instructions.
+type Block struct {
+	Name   string
+	Parent *Function
+	Instrs []*Instr
+	Index  int
+}
+
+// CmpPred is an integer or floating comparison predicate.
+type CmpPred uint8
+
+const (
+	CmpEq CmpPred = iota
+	CmpNe
+	CmpSlt
+	CmpSle
+	CmpSgt
+	CmpSge
+	CmpUlt
+	CmpUle
+	CmpUgt
+	CmpUge
+	// Floating-point ordered predicates (used by FCmp).
+	CmpOeq
+	CmpOne
+	CmpOlt
+	CmpOle
+	CmpOgt
+	CmpOge
+)
+
+var cmpHidden = map[CmpPred]string{
+	CmpEq: "eq", CmpNe: "ne",
+	CmpSlt: "slt", CmpSle: "sle", CmpSgt: "sgt", CmpSge: "sge",
+	CmpUlt: "ult", CmpUle: "ule", CmpUgt: "ugt", CmpUge: "uge",
+	CmpOeq: "oeq", CmpOne: "one", CmpOlt: "olt", CmpOle: "ole",
+	CmpOgt: "ogt", CmpOge: "oge",
+}
+
+func (p CmpPred) String() string {
+	if s, ok := cmpHidden[p]; ok {
+		return s
+	}
+	return fmt.Sprintf("pred%d", p)
+}
+
+// Opcode is the typed SSA instruction opcode.
+type Opcode uint8
+
+const (
+	// Integer/pointer arithmetic.
+	OpAdd Opcode = iota
+	OpSub
+	OpMul
+	OpUDiv
+	OpSDiv
+	OpURem
+	OpSRem
+	OpShl
+	OpLShr
+	OpAShr
+	OpAnd
+	OpOr
+	OpXor
+
+	// Comparisons: result is i1.
+	OpICmp
+	OpFCmp
+
+	// Width/type conversions.
+	OpTrunc
+	OpZExt
+	OpSExt
+	OpPtrToInt
+	OpIntToPtr
+	OpBitCast
+	OpSIToFP
+	OpUIToFP
+	OpFPToSI
+	OpFPToUI
+
+	// Memory and address operations.
+	OpAlloca
+	OpLoad
+	OpStore
+	OpGEP
+
+	// SSA/control flow.
+	OpPhi
+	OpSelect
+	OpCall
+	OpBr
+	OpCondBr
+	OpSwitch
+	OpRet
+	OpUnreachable
+)
+
+var opNames = map[Opcode]string{
+	OpAdd: "add", OpSub: "sub", OpMul: "mul", OpUDiv: "udiv", OpSDiv: "sdiv",
+	OpURem: "urem", OpSRem: "srem", OpShl: "shl", OpLShr: "lshr", OpAShr: "ashr",
+	OpAnd: "and", OpOr: "or", OpXor: "xor",
+	OpICmp: "icmp", OpFCmp: "fcmp",
+	OpTrunc: "trunc", OpZExt: "zext", OpSExt: "sext",
+	OpPtrToInt: "ptrtoint", OpIntToPtr: "inttoptr", OpBitCast: "bitcast",
+	OpSIToFP: "sitofp", OpUIToFP: "uitofp", OpFPToSI: "fptosi", OpFPToUI: "fptoui",
+	OpAlloca: "alloca", OpLoad: "load", OpStore: "store", OpGEP: "gep",
+	OpPhi: "phi", OpSelect: "select", OpCall: "call",
+	OpBr: "br", OpCondBr: "condbr", OpSwitch: "switch", OpRet: "ret",
+	OpUnreachable: "unreachable",
+}
+
+func (op Opcode) String() string {
+	if s, ok := opNames[op]; ok {
+		return s
+	}
+	return fmt.Sprintf("op%d", op)
+}
+
+// SwitchCase is one constant case of a switch terminator.
+type SwitchCase struct {
+	Value int64
+	Dest  *Block
+}
+
+// PhiIncoming is one predecessor/value edge of a phi.
+type PhiIncoming struct {
+	Value *Value
+	Block *Block
+}
+
+// Instr is one instruction. Operand and destination types are explicit via
+// *Value.Type; opcode-specific payload lives in the fields below.
+type Instr struct {
+	Op     Opcode
+	Result *Value
+	Args   []*Value
+	Pred   CmpPred
+
+	// control flow
+	Target  *Block // br
+	True    *Block // condbr
+	False   *Block // condbr
+	Default *Block // switch
+	Cases   []SwitchCase
+
+	// phi
+	Incoming []PhiIncoming
+
+	// memory
+	AllocType *Type // alloca
+	Align     int
+	Volatile  bool
+
+	// call
+	Callee   *Function
+	Indirect *Value // indirect callee when Callee == nil
+
+	// optional source line / debug hint
+	Line int
+}
+
+func (in *Instr) IsTerminator() bool {
+	if in == nil {
+		return false
+	}
+	switch in.Op {
+	case OpBr, OpCondBr, OpSwitch, OpRet, OpUnreachable:
+		return true
+	}
+	return false
+}
+
+// Successors returns the destination blocks of an instruction in a stable
+// order (used by CFG construction).
+func (in *Instr) Successors() []*Block {
+	if in == nil {
+		return nil
+	}
+	switch in.Op {
+	case OpBr:
+		if in.Target != nil {
+			return []*Block{in.Target}
+		}
+	case OpCondBr:
+		var out []*Block
+		if in.True != nil {
+			out = append(out, in.True)
+		}
+		if in.False != nil {
+			out = append(out, in.False)
+		}
+		return out
+	case OpSwitch:
+		var out []*Block
+		if in.Default != nil {
+			out = append(out, in.Default)
+		}
+		for _, c := range in.Cases {
+			if c.Dest != nil {
+				out = append(out, c.Dest)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+// NewModule returns an empty module for target.
+func NewModule(name string, target *TargetInfo) *Module {
+	if target == nil {
+		target = X86_64Windows()
+	}
+	return &Module{Name: name, Target: target}
+}
+
+// NewGlobal adds a zero-initialized global object.
+func (m *Module) NewGlobal(name string, typ *Type, align int) *Global {
+	g := &Global{Name: name, Type: typ, Align: align}
+	m.Globals = append(m.Globals, g)
+	return g
+}
+
+// NewFunction creates a function with its entry block. paramNames may be
+// shorter than the parameter list; missing names use argN.
+func (m *Module) NewFunction(name string, typ *Type, paramNames []string) (*Function, error) {
+	if typ == nil || typ.Kind != FuncKind {
+		return nil, fmt.Errorf("function %q needs a function type", name)
+	}
+	fn := &Function{Name: name, Type: typ, Module: m}
+	if err := m.addFunction(fn); err != nil {
+		return nil, err
+	}
+	entry := fn.NewBlock("entry")
+	fn.Entry = entry
+	for i, pt := range typ.Params {
+		pname := ""
+		if i < len(paramNames) {
+			pname = paramNames[i]
+		}
+		v := fn.newValue(VParam, pt, pname)
+		v.Block = entry
+		fn.Params = append(fn.Params, v)
+	}
+	return fn, nil
+}
+
+func (m *Module) addFunction(fn *Function) error {
+	for _, old := range m.Functions {
+		if old.Name == fn.Name {
+			return fmt.Errorf("duplicate function %q", fn.Name)
+		}
+	}
+	m.Functions = append(m.Functions, fn)
+	return nil
+}
+
+// NewBlock appends a new block to fn.
+func (f *Function) NewBlock(name string) *Block {
+	if name == "" {
+		name = fmt.Sprintf("bb%d", len(f.Blocks))
+	}
+	b := &Block{Name: name, Parent: f, Index: len(f.Blocks)}
+	f.Blocks = append(f.Blocks, b)
+	return b
+}
+
+// BlockByName returns a block by its name, or nil.
+func (f *Function) BlockByName(name string) *Block {
+	for _, b := range f.Blocks {
+		if b.Name == name {
+			return b
+		}
+	}
+	return nil
+}
+
+// newValue allocates a function-owned value.
+func (f *Function) newValue(kind ValueKind, typ *Type, name string) *Value {
+	v := &Value{ID: f.NextID, Name: name, Kind: kind, Type: typ, Owner: f}
+	f.NextID++
+	f.Values = append(f.Values, v)
+	return v
+}
+
+// newResult creates a virtual-register result for an instruction.
+func (f *Function) newResult(typ *Type, name string) *Value {
+	v := f.newValue(VReg, typ, name)
+	v.Block = nil // set when instruction is appended
+	return v
+}
+
+// NewBlockName returns a unique default block name.
+func (f *Function) NewBlockName() string {
+	return fmt.Sprintf("bb%d", len(f.Blocks))
+}
+
+// NewTempName returns a unique readable name for a value.
+func (f *Function) NewTempName() string {
+	return fmt.Sprintf("t%d", f.NextID)
+}
+
+// Errorf formats an error prefixed with the instruction's optional line.
+func (in *Instr) Errorf(format string, args ...interface{}) error {
+	msg := fmt.Sprintf(format, args...)
+	if in != nil && in.Line > 0 {
+		return fmt.Errorf("line %d: %s", in.Line, msg)
+	}
+	return fmt.Errorf("%s", msg)
+}
