@@ -624,6 +624,26 @@ int main(int argc, char **argv) {
 	}
 }
 
+func TestCoreX64ArgcArgvEscapes(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Win32 command-line execution is Windows-only")
+	}
+	src := `
+int main(int argc, char **argv) {
+    char *s;
+    if (argc < 4) return 1;
+    s = argv[1];
+    if (s[0] != 'a' || s[1] != '"' || s[2] != 'b' || s[3] != 0) return 2;
+    s = argv[2];
+    if (s[0] != 'C' || s[1] != ':' || s[2] != '\\' || s[3] != 't' ||
+        s[7] != '\\' || s[8] != 'f' || s[12] != 0) return 3;
+    s = argv[3];
+    if (s[0] != 'd' || s[3] != ' ' || s[4] != 'w' || s[14] != '\\' || s[15] != 0) return 4;
+    return 7;
+}`
+	coreRunArgsExit(t, src, []string{`a"b`, `C:\temp\file`, `dir with space\`}, 7)
+}
+
 func TestCoreX64GlobalWin32FuncPtrInit(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Win32 import execution is Windows-only")

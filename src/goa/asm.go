@@ -1581,7 +1581,10 @@ func (a *Assembler) emitArithRex(width int, regIdx, rmIdx int) {
 	if rmIdx >= 8 {
 		v |= 0x01
 	}
-	if v != 0x40 {
+	// 8-bit spl/bpl/sil/dil (register codes 4..7) need a REX prefix or
+	// they decode as ah/ch/dh/bh; al/cl/dl/bl (0..3) must stay unprefixed.
+	must := width == 1 && ((regIdx >= 4 && regIdx <= 7) || (rmIdx >= 4 && rmIdx <= 7))
+	if v != 0x40 || must {
 		a.emitByte(v)
 	}
 }
@@ -1591,6 +1594,9 @@ func (a *Assembler) emitArithRex(width int, regIdx, rmIdx int) {
 // being 16-bit makes it 16-bit, otherwise it is 64-bit. Valid code pairs
 // same-width operands; the rule mirrors encodeMov's.
 func arithWidth(dst, src Operand) int {
+	if dst.isByte || src.isByte {
+		return 1
+	}
 	if dst.is32 || src.is32 {
 		return 4
 	}
@@ -2757,19 +2763,20 @@ func (a *Assembler) encodeMovMemImm(mem Operand, imm int64, width int, ln string
 
 var arithCode = map[string]struct {
 	reg   byte // opcode for r/m, r form (reg field = src)
+	reg8  byte // 8-bit r/m, r form (reg field = src)
 	dig   byte // /digit for imm form
 	load  byte // opcode for r, r/m form (reg field = dst, rm = [mem]; 16/32/64-bit)
 	load8 byte // 8-bit r, r/m form
 }{
-	"add":  {0x01, 0, 0x03, 0x02},
-	"sub":  {0x29, 5, 0x2B, 0x2A},
-	"adc":  {0x11, 2, 0x13, 0x12}, // with carry -- multi-precision add
-	"sbb":  {0x19, 3, 0x1B, 0x1A}, // with borrow -- multi-precision subtract
-	"and":  {0x21, 4, 0x23, 0x22},
-	"or":   {0x09, 1, 0x0B, 0x0A},
-	"xor":  {0x31, 6, 0x33, 0x32},
-	"cmp":  {0x39, 7, 0x3B, 0x3A},
-	"test": {0x85, 0, 0x85, 0x84}, // test r/m, r — symmetric, same opcode
+	"add":  {0x01, 0x00, 0, 0x03, 0x02},
+	"sub":  {0x29, 0x28, 5, 0x2B, 0x2A},
+	"adc":  {0x11, 0x10, 2, 0x13, 0x12}, // with carry -- multi-precision add
+	"sbb":  {0x19, 0x18, 3, 0x1B, 0x1A}, // with borrow -- multi-precision subtract
+	"and":  {0x21, 0x20, 4, 0x23, 0x22},
+	"or":   {0x09, 0x08, 1, 0x0B, 0x0A},
+	"xor":  {0x31, 0x30, 6, 0x33, 0x32},
+	"cmp":  {0x39, 0x38, 7, 0x3B, 0x3A},
+	"test": {0x85, 0x84, 0, 0x85, 0x84}, // test r/m, r — symmetric, same opcode
 }
 
 func (a *Assembler) encodeArith(mnem string, ops []Operand, ln string) error {
@@ -2795,8 +2802,13 @@ func (a *Assembler) encodeArith(mnem string, ops []Operand, ln string) error {
 		// REX.R extends the reg field (src), REX.B extends the rm field (dst).
 		// Width comes from the operands: `cmp r10d, eax` must encode as a
 		// 32-bit cmp (REX.W=0), not the 64-bit form rexW used to force.
-		a.emitArithRex(arithWidth(dst, src), src.reg, dst.reg)
-		a.emitByte(c.reg)
+		width := arithWidth(dst, src)
+		op := c.reg
+		if width == 1 {
+			op = c.reg8
+		}
+		a.emitArithRex(width, src.reg, dst.reg)
+		a.emitByte(op)
 		a.emitByte(modrmRegReg(src.reg, dst.reg)) // reg field = src, rm = dst
 		return nil
 	}

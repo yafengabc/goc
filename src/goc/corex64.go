@@ -290,12 +290,54 @@ func (g *x64Gen) emitEntryArgsHelper() {
 	add r11, 8
 	add r8d, 1
 	xor r10d, r10d
+	xor edx, edx
 .parse_char:
+	movzx eax, byte [rsi]
+	cmp eax, 92
+	je .backslash
+	cmp eax, 34
+	je .quote
+	jmp .other_char
+.backslash:
+	add rdx, 1
+	add rsi, 1
+	jmp .parse_char
+.quote:
+	mov eax, 92
+.half_bs:
+	cmp rdx, 2
+	jb .half_done
+	mov [rdi], al
+	add rdi, 1
+	sub rdx, 2
+	jmp .half_bs
+.half_done:
+	cmp rdx, 1
+	je .literal_quote
+	xor edx, edx
+	xor r10d, 1
+	add rsi, 1
+	jmp .parse_char
+.literal_quote:
+	mov eax, 34
+	mov [rdi], al
+	add rdi, 1
+	xor edx, edx
+	add rsi, 1
+	jmp .parse_char
+.other_char:
+	mov eax, 92
+.flush_bs:
+	cmp rdx, 0
+	je .flush_done
+	mov [rdi], al
+	add rdi, 1
+	sub rdx, 1
+	jmp .flush_bs
+.flush_done:
 	movzx eax, byte [rsi]
 	test eax, eax
 	jz .end_last
-	cmp eax, 34
-	je .toggle_quote
 	test r10d, r10d
 	jnz .store_char
 	cmp eax, 32
@@ -305,10 +347,6 @@ func (g *x64Gen) emitEntryArgsHelper() {
 .store_char:
 	mov [rdi], al
 	add rdi, 1
-	add rsi, 1
-	jmp .parse_char
-.toggle_quote:
-	xor r10d, 1
 	add rsi, 1
 	jmp .parse_char
 .end_sep:

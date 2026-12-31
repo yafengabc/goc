@@ -323,8 +323,12 @@ __goc_iat_thunk_GetCurrentProcessId:
   这样通过 COFF 对象链接出的程序同样获得 argc/argv，链接器按 `_start` 选择入口。
 - 测试：PE 可执行路径验证带引号多参数与无参数分支；COFF 对象链接路径运行同一
   程序；并调整对象测试以其入口符号 `_start` 或 `main` 为准。
-- 说明：当前解析覆盖空格/Tab 分隔和双引号分组，未完整实现 Windows
-  `CommandLineToArgvW` 的反斜杠转义规则。
+- 参数解析已实现 Windows 的反斜杠/引号规则：2n 个反斜杠后接引号生成 n 个反斜杠
+  并切换引号状态；2n+1 个反斜杠后接引号生成 n 个反斜杠加字面引号；反斜杠后接普通
+  字符按字面复制。测试覆盖 `a"b`、`C:\temp\file`、带空格且以反斜杠结尾的参数。
+- 同时修复 goa 8 位寄存器-寄存器算术/`test` 的宽度编码：`test al, al` 之前被错误
+  编码为 64 位 `test rax, rax`，现按字节操作码编码并为 spl/bpl/sil/dil 补 REX；
+  增加 `goa` 宽度回归测试。
 
 ## 9. 风险与控制
 

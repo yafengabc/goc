@@ -33,6 +33,10 @@ func TestArith32BitEncodings(t *testing.T) {
 		{"sub r10d, 2", []byte{0x41, 0x83, 0xEA, 0x02}},
 		// test eax, 1: imm8 fits, so the F6 /0 ib form (not F7 imm32).
 		{"test eax, 1", []byte{0xF6, 0xC0, 0x01}},
+		// 8-bit reg-reg arithmetic must use the byte opcodes, not REX.W.
+		{"test al, al", []byte{0x84, 0xC0}},
+		{"add al, cl", []byte{0x00, 0xC8}},
+		{"test sil, sil", []byte{0x40, 0x84, 0xF6}},
 		// imul eax, r10d: 0F AF /r, REX.B only.
 		{"imul eax, r10d", []byte{0x41, 0x0F, 0xAF, 0xC2}},
 		// imul r11d, 4: 6B /r ib, dst in both reg+rm fields => REX.R+REX.B (0x45).
