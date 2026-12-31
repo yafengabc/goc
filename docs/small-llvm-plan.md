@@ -674,26 +674,37 @@ __goc_iat_thunk_GetCurrentProcessId:
     `add dst, offset` 计算，省去 rax/rcx 中转与回写；单索引且结果与索引同
     寄存器时用一条 `lea dst, [base+index*scale]` 原地完成；`loadVal` 也支持
     全局值带 Offset 的符号地址
+  - 基本块内存优化（`src/core/memopt.go`）：store-to-load forwarding 与
+    store DSE。按地址键跟踪最近 store；同地址后续 load 直接替换为已存值，
+    中间无可见读的覆盖 store 标记删除。别名分析将不同具体 global/alloca
+    根视为不相交，参数/逃逸指针/Call/InlineAsm/volatile 保守失效；被转发的
+    load 不算观察旧 store，因此全局变量连续复合赋值链可折叠为单次 store。
+    同时修复 goa 的 `movzx/movsx` 8 位源寄存器（sil/dil/bl/bpl）在 32/16 位
+    目的寄存器上漏发 REX 前缀的问题
 - 测试：`TestCoreX64RegisterAllocationPressure` 在 PE 与 COFF 对象路径运行
   12 个整数和 12 个 double 的循环轮换 phi（强制 GPR/XMM 压力与 spill）、
   跨调用浮点值保活及 helper 调用，结果 42；`TestSimplifyConditionsGVNAndDCE`、
   `TestSimplifyAlgebraicAndConstants`、`TestSimplifyCFGConstantBranches`、
   `TestSimplifyLICM`、`TestInlineSimpleCalls`、`TestSimplifyGEPIndexExtension`、
   `TestSimplifyLSRPtrInduction`、`TestSimplifyLSROffset`、
-  `TestSimplifyLSRSkipsNarrowUnsignedIndex` 校验条件折叠、常量代数化简、
-  GEP 索引扩展折叠、CFG 常分支/phi 修剪、简单函数内联、LSR（含窄无符号回绕
-  跳过）、GVN、DCE 与循环不变量外提；x64 端到端
+  `TestSimplifyLSRSkipsNarrowUnsignedIndex`、`TestSimplifyStoreToLoadForwarding`、
+  `TestSimplifyMemoryDSEChain`、`TestSimplifyMemoryDSEConservativeAlias`、
+  `TestSimplifyMemoryDSEDisjointGlobals`、`TestSimplifyMemoryCallBarrier`
+  校验条件折叠、常量代数化简、GEP 索引扩展折叠、CFG 常分支/phi 修剪、简单
+  函数内联、LSR（含窄无符号回绕跳过）、存储转发/DSE（含别名与调用屏障）、
+  GVN、DCE 与循环不变量外提；x64 端到端
   `TestCoreX64LoopStrengthReductionUnsignedWrap` 验证无符号 32 位回绕循环
-  语义正确；全量 core/goc/frontend 测试通过。
+  语义正确，`TestCoreX64BitFields` 回归验证位域复合赋值；goa `isa_test.go`
+  校验 `movzx/movsx` 字节寄存器编码；全量 goa/core/goc/frontend 测试通过。
 - 基准对比（同一批无 libc 程序，预热后中位数）：
-  - 初始分配前 → 当前：`sieve 603→240ms`、`compute 145→110ms`、
+  - 初始分配前 → 当前：`sieve 603→243ms`、`compute 145→110ms`、
     `sort 366→79ms`、`fib 40→28ms`；`big` 体积 `31232→19456` 字节。
   - 对照老 goc 默认（305/112/156/33ms，big 24576B）：四项运行速度均已反超，
     `big` 体积也更小（19456 vs 24576）。
   - 对照老 `-O2`（207/110/58/27ms，big 19456B）：`compute 110 vs 110ms`
-    持平、`fib 28 vs 27ms` 接近，`sieve 240 vs 207ms`（1.16x）、
+    持平、`fib 28 vs 27ms` 接近，`sieve 243 vs 207ms`（1.17x）、
     `sort 79 vs 58ms`（1.36x）仍有差距；下一步继续补 move coalescing、
-    spill 槽复用、别名感知内存优化/DSE 与窥孔。
+    spill 槽复用、更激进的 CFG/分支布局与窥孔。
 
 ## toscc 标量 benchmark 对照（12 例）
 
@@ -702,25 +713,26 @@ __goc_iat_thunk_GetCurrentProcessId:
   参考值一致（12/12）。
 - **代码大小**按 PE `.text` 节 `VirtualSize` 比较（不用被 512B 对齐量化的总文件
   大小），单位字节：
-  - 逐例 old / oldO2 / core：arith 638/477/254、calls 745/701/524、
-    crc32 604/404/406、fib 294/184/233、globals 1019/765/580、
+  - 逐例 old / oldO2 / core：arith 638/477/254、calls 745/701/489、
+    crc32 604/404/406、fib 294/184/233、globals 1019/765/434、
     ifexpr 1006/934/551、loops 595/291/250、matmul 997/673/592、
     sieve 731/443/364、sort 944/558/486、spill 1882/1369/1299、
     unsigned 606/434/332。
-  - 总计：old **10061 B**、old `-O2` **7233 B**、core **5871 B**；core 比
-    老默认小 41.6%，比老 `-O2` 小 18.8%，并且每个用例都小于老默认。
+  - 总计：old **10061 B**、old `-O2` **7233 B**、core **5690 B**；core 比
+    老默认小 43.4%，比老 `-O2` 小 21.3%，并且每个用例都小于老默认。
     相对 oldO2 仅 crc32 大 2 B、fib 大 49 B，其余 10 例均更小。
 - **速度**用 `bench_main` 包装并按每例选定的重复次数扩展到每配置约
   300–650ms（预热后 3 次中位数，消除进程启动噪声；单位 ms，越短越快）：
-  - 逐例 old / oldO2 / core：arith 337/312/145、calls 519/313/220、
-    crc32 454/312/396、fib 377/345/355、globals 392/324/230、
-    ifexpr 434/300/398、loops 645/322/409、matmul 439/364/244、
-    sieve 609/317/447、sort 513/304/377、spill 508/317/212、
-    unsigned 431/301/312。
+  - 逐例 old / oldO2 / core：arith 337/312/145、calls 519/313/214、
+    crc32 454/312/397、fib 377/345/355、globals 392/324/221、
+    ifexpr 434/300/398、loops 645/322/411、matmul 439/364/245、
+    sieve 609/317/445、sort 513/304/377、spill 508/317/213、
+    unsigned 431/301/311。
   - 重复次数分别为 48M/40M/600k/1300/10M/60M/14M/300k/660k/550k/2.5M/72M；
     三配置的 scaled 退出码逐例一致，结果也与 toscc 参考一致。
-  - 内联与 LSR/GEP 直接寻址后，`arith/calls/globals/matmul/spill` 快于
-    oldO2，`fib/unsigned` 接近；`crc32/ifexpr/loops/sieve/sort` 仍落后，
+  - 局部内存优化后 `globals` 230→221ms、`calls` 220→214ms，体积
+    `globals` 580→434 B、`calls` 524→489 B；`arith/calls/globals/matmul/spill`
+    快于 oldO2，`fib/unsigned` 接近，`crc32/ifexpr/loops/sieve/sort` 仍落后，
     其中 `sort` 已从 463ms 降到 377ms（LSR + 直接 GEP 收益明显）。
 
 ## 9. 风险与控制

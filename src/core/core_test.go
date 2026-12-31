@@ -1044,6 +1044,146 @@ func TestSimplifyLSRSkipsNarrowUnsignedIndex(t *testing.T) {
 	}
 }
 
+func TestSimplifyStoreToLoadForwarding(t *testing.T) {
+	m := NewModule("memfwd", X86_64Windows())
+	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{PtrTo(I32)}, false), []string{"p"})
+	b := NewBuilder(fn)
+	p := fn.Params[0]
+	b.Store(p, b.ConstInt(42, I32), 0, false)
+	v := b.Load(p, 0, false)
+	b.Ret(v)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	if n := countOps(fn, OpLoad); n != 0 {
+		t.Fatalf("forwarded load survived: %d\n%s", n, fn.Dump())
+	}
+	ret := fn.Entry.Instrs[len(fn.Entry.Instrs)-1]
+	if ret == nil || ret.Op != OpRet || len(ret.Args) != 1 || ret.Args[0].Kind != VConstInt || ret.Args[0].Int != 42 {
+		t.Fatalf("return did not receive forwarded value: %v\n%s", ret, fn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
+func TestSimplifyMemoryDSEChain(t *testing.T) {
+	m := NewModule("memdse", X86_64Windows())
+	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{PtrTo(I32)}, false), []string{"p"})
+	b := NewBuilder(fn)
+	p := fn.Params[0]
+	b.Store(p, b.ConstInt(1, I32), 0, false)
+	v1 := b.Load(p, 0, false)
+	v2 := b.Add(v1, b.ConstInt(2, I32))
+	b.Store(p, v2, 0, false)
+	v3 := b.Load(p, 0, false)
+	b.Ret(v3)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	if n := countOps(fn, OpLoad); n != 0 {
+		t.Fatalf("forwarded loads survived: %d\n%s", n, fn.Dump())
+	}
+	if n := countOps(fn, OpStore); n != 1 {
+		t.Fatalf("expected one live store after forwarding+DSE, got %d\n%s", n, fn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
+func TestSimplifyMemoryDSEConservativeAlias(t *testing.T) {
+	m := NewModule("memalias", X86_64Windows())
+	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{PtrTo(I32), PtrTo(I32)}, false), []string{"p", "q"})
+	b := NewBuilder(fn)
+	p, q := fn.Params[0], fn.Params[1]
+	b.Store(p, b.ConstInt(1, I32), 0, false)
+	vq := b.Load(q, 0, false)
+	b.Store(p, b.ConstInt(2, I32), 0, false)
+	b.Ret(vq)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	if n := countOps(fn, OpStore); n != 2 {
+		t.Fatalf("may-alias load must keep both stores, got %d stores\n%s", n, fn.Dump())
+	}
+	if n := countOps(fn, OpLoad); n != 1 {
+		t.Fatalf("unknown-alias load must remain, got %d\n%s", n, fn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
+func TestSimplifyMemoryDSEDisjointGlobals(t *testing.T) {
+	m := NewModule("memglobals", X86_64Windows())
+	ga := m.NewGlobal("a", I32, 4)
+	gb := m.NewGlobal("b", I32, 4)
+	fn, _ := m.NewFunction("f", FuncOf(I32, nil, false), nil)
+	b := NewBuilder(fn)
+	pa := b.GlobalAddr(ga)
+	pb := b.GlobalAddr(gb)
+	b.Store(pa, b.ConstInt(1, I32), 0, false)
+	vb := b.Load(pb, 0, false)
+	b.Store(pa, b.ConstInt(2, I32), 0, false)
+	b.Ret(vb)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	if n := countOps(fn, OpStore); n != 1 {
+		t.Fatalf("disjoint global load should allow DSE, got %d stores\n%s", n, fn.Dump())
+	}
+	if n := countOps(fn, OpLoad); n != 1 {
+		t.Fatalf("disjoint global load should remain, got %d\n%s", n, fn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
+func TestSimplifyMemoryCallBarrier(t *testing.T) {
+	m := NewModule("memcall", X86_64Windows())
+	ext, err := m.NewDeclaration("ext", FuncOf(VoidType, nil, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{PtrTo(I32)}, false), []string{"p"})
+	b := NewBuilder(fn)
+	p := fn.Params[0]
+	b.Store(p, b.ConstInt(1, I32), 0, false)
+	b.Call(ext)
+	v := b.Load(p, 0, false)
+	b.Store(p, b.ConstInt(2, I32), 0, false)
+	b.Ret(v)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	if n := countOps(fn, OpStore); n != 2 {
+		t.Fatalf("call must keep both stores, got %d\n%s", n, fn.Dump())
+	}
+	if n := countOps(fn, OpLoad); n != 1 {
+		t.Fatalf("load after call must remain, got %d\n%s", n, fn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
 func TestPassManager(t *testing.T) {
 	m := buildSumModule(t)
 	pm := Pipeline(VerifyPass{})

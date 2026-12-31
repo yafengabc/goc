@@ -60,6 +60,11 @@ func TestMovExtend(t *testing.T) {
 	}{
 		// movzx eax, al -> 0F B6 C0 (32-bit dst: no REX at all)
 		{"movzx eax, al", []byte{0x0F, 0xB6, 0xC0}},
+		// sil/dil/bl/bpl require REX even when the destination is a legacy
+		// 32/16-bit register.
+		{"movzx esi, sil", []byte{0x40, 0x0F, 0xB6, 0xF6}},
+		{"movsx edi, dil", []byte{0x40, 0x0F, 0xBE, 0xFF}},
+		{"movzx ax, sil", []byte{0x66, 0x40, 0x0F, 0xB6, 0xC6}},
 		// movsx rax, al -> 0F BE with REX.W (64-bit dst)
 		{"movsx rax, al", []byte{0x48, 0x0F, 0xBE, 0xC0}},
 		// word source switches to the B7/BF opcode

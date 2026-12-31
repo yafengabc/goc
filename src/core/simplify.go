@@ -15,6 +15,8 @@ import (
 //   - folds integer constants and algebraic identities, strength-reduces
 //     multiply/unsigned divide/remainder by powers of two
 //   - folds redundant extension casts in GEP indices
+//   - basic-block store-to-load forwarding and dead store elimination with
+//     conservative global/alloca root alias analysis
 //   - dominator-scoped GVN for pure scalar/address expressions and
 //     non-volatile loads (loads are invalidated by stores, calls and asm)
 //   - natural-loop LICM for pure non-trapping instructions
@@ -479,6 +481,9 @@ func simplifyFunction(fn *Function) error {
 			}
 		}
 	}
+	applyRewrites()
+	foldGEPIndexExts(fn)
+	runMemoryOpt(fn, repl, resolve)
 	applyRewrites()
 	foldGEPIndexExts(fn)
 

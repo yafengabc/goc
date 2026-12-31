@@ -1684,7 +1684,14 @@ func (a *Assembler) emitOpRM(width int, prefixes []byte, twoByte bool, op byte, 
 	switch rm.kind {
 	case K_REG:
 		emitPre()
-		if v, ok := rexByte(width, regField, rm.reg, regField >= 8, false, rm.reg >= 8); ok {
+		v, ok := rexByte(width, regField, rm.reg, regField >= 8, false, rm.reg >= 8)
+		// A byte-register source (e.g. `movzx esi, sil`) still needs a REX
+		// prefix to select spl/bpl/sil/dil when the destination width did not
+		// already force REX.W or an extension bit.
+		if !ok && rm.isByte && rm.reg >= 4 && rm.reg <= 7 {
+			v, ok = 0x40, true
+		}
+		if ok {
 			a.emitByte(v)
 		}
 		if twoByte {
