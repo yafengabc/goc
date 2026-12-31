@@ -820,6 +820,11 @@ __goc_iat_thunk_GetCurrentProcessId:
     2-cycle 时用单条 `xchg r64, r64`（3 B）替代 scratch+3 条 mov（9 B）；
     `gcd` 循环回边 `calls` 171→165 B，总 `.text` 2463→2457 B（比 clang
     `-Os` 2720 B 小约 10%）
+  - 跳过冗余整数规范化：signed i32 的 `and` 常量 bit31=0 或 `lshr` 常量
+    >0 时高 32 位已由 32 位指令清零且符号位为 0，省去 `movsxd`；宽化
+    `zext`（无符号源）和 `sext`（有符号源到有符号目标）在 64 位规范表示下
+    是恒等变换，省去多余 `movzx/movsxd`。`crc32` 261→258、`spill` 110→107 B，
+    总 `.text` 2457→2451 B
 - 测试：`TestCoreX64RegisterAllocationPressure` 在 PE 与 COFF 对象路径运行
   12 个整数和 12 个 double 的循环轮换 phi（强制 GPR/XMM 压力与 spill）、
   跨调用浮点值保活及 helper 调用，结果 42；`TestSimplifyConditionsGVNAndDCE`、
@@ -885,11 +890,11 @@ __goc_iat_thunk_GetCurrentProcessId:
   -Wl,-e,_start` 和最小 freestanding `_start`；core 使用 `goc.exe -core-x64`。
 - **代码大小**按原始未缩放 `.c` 的 PE `.text` 节 `VirtualSize` 比较（不用被
   512B 对齐量化的总文件大小），单位字节：
-  - 逐例 clang/core：arith 64/39、calls 160/165、crc32 240/261、
+  - 逐例 clang/core：arith 64/39、calls 160/165、crc32 240/258、
     fib 128/158、globals 192/228、ifexpr 80/55、loops 96/220、
-    matmul 752/482、sieve 432/321、sort 400/379、spill 80/110、
+    matmul 752/482、sieve 432/321、sort 400/379、spill 80/107、
     unsigned 96/39。
-  - 总计：clang **2720 B**、core **2457 B**；core 总大小比 clang 小约 10%，
+  - 总计：clang **2720 B**、core **2451 B**；core 总大小比 clang 小约 10%，
     clang 在 6 例更小（calls/crc32/fib/globals/loops/spill），
     core 在 arith/ifexpr/matmul/sieve/sort/unsigned 更小（unsigned 由
     if-conversion 暴露内联+常量折叠，212→39 B；sort 由布尔 phi 穿透

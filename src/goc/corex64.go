@@ -1403,6 +1403,31 @@ func gprNameForWidth(r64 string, bits int) string {
 	return r64
 }
 
+// i32BinaryResultNonNegative reports whether a signed i32 binary result is
+// guaranteed to have bit 31 clear. The 32-bit instruction already zeroes the
+// upper half, so its canonical sign-extended form needs no movsxd.
+func i32BinaryResultNonNegative(in *core.Instr) bool {
+	if in == nil || in.Result == nil || in.Result.Type == nil ||
+		!in.Result.Type.IsInt() || in.Result.Type.Bits != 32 || !in.Result.Type.Signed ||
+		len(in.Args) != 2 {
+		return false
+	}
+	switch in.Op {
+	case core.OpAnd:
+		for _, a := range in.Args {
+			if a != nil && a.Kind == core.VConstInt && uint64(a.Int)&0x80000000 == 0 {
+				return true
+			}
+		}
+	case core.OpLShr:
+		k := in.Args[1]
+		if k != nil && k.Kind == core.VConstInt && k.Int > 0 && k.Int < 32 {
+			return true
+		}
+	}
+	return false
+}
+
 func (g *x64Gen) emitBinary(in *core.Instr) error {
 	if len(in.Args) != 2 || in.Result == nil {
 		return fmt.Errorf("binary %s malformed", in.Op)
@@ -1436,7 +1461,7 @@ func (g *x64Gen) emitBinary(in *core.Instr) error {
 					}
 					fmt.Fprintf(&g.out, "\t%s %s, cl\n", op, shiftDst)
 				}
-				if !(in.Result.Type.Bits == 32 && !in.Result.Type.Signed) {
+				if !(in.Result.Type.Bits == 32 && (!in.Result.Type.Signed || i32BinaryResultNonNegative(in))) {
 					g.canonReg(in.Result.Type, dst)
 				}
 				return nil
@@ -1540,7 +1565,7 @@ func (g *x64Gen) emitBinary(in *core.Instr) error {
 						fmt.Fprintf(&g.out, "\t%s %s, %s\n", alu, dstOp, raxOp)
 					}
 				}
-				if !(in.Result.Type.Bits == 32 && !in.Result.Type.Signed) {
+				if !(in.Result.Type.Bits == 32 && (!in.Result.Type.Signed || i32BinaryResultNonNegative(in))) {
 					g.canonReg(in.Result.Type, dst)
 				}
 				return nil
@@ -1586,7 +1611,10 @@ func (g *x64Gen) emitBinary(in *core.Instr) error {
 			reg = shiftReg
 		}
 		fmt.Fprintf(&g.out, "\t%s %s, %d\n", immOp, reg, imm)
-		g.canon(in.Result.Type)
+		if !(in.Result.Type.IsInt() && in.Result.Type.Bits == 32 && in.Result.Type.Signed &&
+			i32BinaryResultNonNegative(in)) {
+			g.canon(in.Result.Type)
+		}
 		return g.storeResult(in, "rax")
 	}
 	if err := g.loadVal(in.Args[0], "rax"); err != nil {
@@ -1625,7 +1653,10 @@ func (g *x64Gen) emitBinary(in *core.Instr) error {
 	case core.OpXor:
 		g.out.WriteString("\txor rax, rcx\n")
 	}
-	g.canon(in.Result.Type)
+	if !(in.Result.Type.IsInt() && in.Result.Type.Bits == 32 && in.Result.Type.Signed &&
+		i32BinaryResultNonNegative(in)) {
+		g.canon(in.Result.Type)
+	}
 	return g.storeResult(in, "rax")
 }
 
@@ -1768,6 +1799,30 @@ func (g *x64Gen) emitICmp(in *core.Instr) error {
 	return g.storeResult(in, "rax")
 }
 
+// extCastIsIdentity reports whether a widening integer cast needs no machine
+// canonicalization because the source's 64-bit canonical representation is
+// already the destination's canonical representation.
+func extCastIsIdentity(in *core.Instr) bool {
+	if in == nil || len(in.Args) != 1 || in.Args[0] == nil || in.Result == nil {
+		return false
+	}
+	src, dst := in.Args[0].Type, in.Result.Type
+	if src == nil || dst == nil || !src.IsInt() || !dst.IsInt() || dst.Bits <= src.Bits {
+		return false
+	}
+	switch in.Op {
+	case core.OpZExt:
+		// Unsigned source is zero-extended in 64 bits. Since dst is wider,
+		// its top bit is also zero, so both unsigned and signed dst match.
+		return !src.Signed
+	case core.OpSExt:
+		// Signed source is already sign-extended to 64 bits; a wider signed
+		// destination has the same representation.
+		return src.Signed && dst.Signed
+	}
+	return false
+}
+
 func (g *x64Gen) emitCast(in *core.Instr) error {
 	if len(in.Args) != 1 || in.Result == nil {
 		return fmt.Errorf("cast %s malformed", in.Op)
@@ -1845,22 +1900,31 @@ func (g *x64Gen) emitCast(in *core.Instr) error {
 					g.canonReg(dst, reg)
 				}
 			case core.OpZExt:
-				if src.Type != nil && src.Type.IsInt() {
-					u := *src.Type
-					u.Signed = false
-					g.canonReg(&u, reg)
-				}
-				if dst.IsInt() {
-					g.canonReg(dst, reg)
+				// Zero-extending an already canonical unsigned value to a
+				// wider type is the identity in the 64-bit representation:
+				// the destination's sign bit (if signed) is also clear.
+				if !extCastIsIdentity(in) {
+					if src.Type != nil && src.Type.IsInt() {
+						u := *src.Type
+						u.Signed = false
+						g.canonReg(&u, reg)
+					}
+					if dst.IsInt() {
+						g.canonReg(dst, reg)
+					}
 				}
 			case core.OpSExt:
-				if src.Type != nil && src.Type.IsInt() && !src.Type.Signed {
-					s := *src.Type
-					s.Signed = true
-					g.canonReg(&s, reg)
-				}
-				if dst.IsInt() {
-					g.canonReg(dst, reg)
+				// Sign-extending a canonical signed value to a wider signed
+				// type is likewise already represented identically in 64 bits.
+				if !extCastIsIdentity(in) {
+					if src.Type != nil && src.Type.IsInt() && !src.Type.Signed {
+						s := *src.Type
+						s.Signed = true
+						g.canonReg(&s, reg)
+					}
+					if dst.IsInt() {
+						g.canonReg(dst, reg)
+					}
 				}
 			case core.OpPtrToInt, core.OpIntToPtr, core.OpBitCast:
 				if dst.IsInt() {
@@ -1877,24 +1941,28 @@ func (g *x64Gen) emitCast(in *core.Instr) error {
 	case core.OpTrunc:
 		g.canon(dst)
 	case core.OpZExt:
-		// Zero-extend the source width first, then retain the destination bits.
-		if src.Type != nil && src.Type.IsInt() {
-			u := *src.Type
-			u.Signed = false
-			g.canon(&u)
+		if !extCastIsIdentity(in) {
+			// Zero-extend the source width first, then retain the destination bits.
+			if src.Type != nil && src.Type.IsInt() {
+				u := *src.Type
+				u.Signed = false
+				g.canon(&u)
+			}
+			g.canon(dst)
 		}
-		g.canon(dst)
 	case core.OpSExt:
-		if src.Type != nil && src.Type.IsInt() {
+		if !extCastIsIdentity(in) {
 			// Source values are canonical; if the source type is unsigned but
 			// SExt is requested, sign-extend from its bit width explicitly.
-			if !src.Type.Signed {
-				s := *src.Type
-				s.Signed = true
-				g.canon(&s)
+			if src.Type != nil && src.Type.IsInt() {
+				if !src.Type.Signed {
+					s := *src.Type
+					s.Signed = true
+					g.canon(&s)
+				}
 			}
+			g.canon(dst)
 		}
-		g.canon(dst)
 	case core.OpPtrToInt, core.OpIntToPtr, core.OpBitCast:
 		g.canon(dst)
 	}

@@ -39,7 +39,7 @@ because clang expands zeroing loops to `memset` calls at `-Os`.
 |---|---:|---:|
 | arith | 64 | **39** |
 | calls | **160** | 165 |
-| crc32 | **240** | 261 |
+| crc32 | **240** | 258 |
 | fib | **128** | 158 |
 | globals | **192** | 228 |
 | ifexpr | 80 | **55** |
@@ -47,11 +47,11 @@ because clang expands zeroing loops to `memset` calls at `-Os`.
 | matmul | 752 | **482** |
 | sieve | 432 | **321** |
 | sort | 400 | **379** |
-| spill | **80** | 110 |
+| spill | **80** | 107 |
 | unsigned | 96 | **39** |
-| **total** | **2720** | **2457** |
+| **total** | **2720** | **2451** |
 
-Core's total `.text` is 2457 B vs clang `-Os` 2720 B (core about 10% smaller),
+Core's total `.text` is 2451 B vs clang `-Os` 2720 B (core about 10% smaller),
 and each wins on 6 of 12 cases. Core is smaller on arith (39 vs 64 B), ifexpr
 (55 vs 80 B), matmul (482 vs 752 B), sieve (321 vs 432 B), sort (379 vs 400 B),
 and unsigned (39 vs 96 B); the gap is largest on loops, fib, and crc32.
