@@ -729,40 +729,39 @@ __goc_iat_thunk_GetCurrentProcessId:
 - 基准对比（同一批无 libc 程序，预热后中位数）：
   - 初始分配前 → 当前 core：`sieve 603→200ms`、`compute 145→109ms`、
     `sort 366→85ms`、`fib 40→28ms`；`big` 体积 `31232→19456` 字节。
-  - 对照 clang 23.1.4 `-O2`（同机，freestanding start stub；自定义 sort 使用
-    MinGW CRT 提供所需栈探测）：clang/core 为 `sieve 50/200ms`、
-    `compute 88/109ms`、`sort 21/85ms`、`fib 5/28ms`（clang 将 `fib(30)` 常量
-    折叠）；core 仍落后 clang 约 1.2x–5.6x，下一步继续补 move coalescing、
-    spill 槽复用与更激进的 CFG/分支块重排。
+  - 对照 clang 23.1.4 `-Os`（同机，freestanding start stub；自定义 sort 使用
+    MinGW CRT 提供所需栈探测）：clang/core 为 `sieve 59/200ms`、
+    `compute 109/109ms`、`sort 26/85ms`、`fib 6/28ms`（clang 将 `fib(30)` 常量
+    折叠）；除 compute 持平外 core 落后 clang 约 3.3x–4.7x，下一步继续补
+    move coalescing、spill 槽复用与更激进的 CFG/分支块重排。
 
 ## toscc 标量 benchmark 对照（12 例）
 
 - 将 `TinyOS/toscc/tests/cases/` 的 12 个标量基准复制到 `bench/toscc/` 作为
-  clang `-O2` 与 core x64 的对照语料；两者结果全部与 toscc 参考值一致
-  （12/12）。clang 使用 23.1.4 `--target=x86_64-w64-windows-gnu -O2 -nostdlib
+  clang `-Os` 与 core x64 的对照语料；两者结果全部与 toscc 参考值一致
+  （12/12）。clang 使用 23.1.4 `--target=x86_64-w64-windows-gnu -Os -nostdlib
   -Wl,-e,_start` 和最小 freestanding `_start`；core 使用 `goc.exe -core-x64`。
 - **代码大小**按原始未缩放 `.c` 的 PE `.text` 节 `VirtualSize` 比较（不用被
   512B 对齐量化的总文件大小），单位字节：
-  - 逐例 clang/core：arith 96/51、calls 224/416、crc32 384/308、
-    fib 160/228、globals 176/395、ifexpr 112/303、loops 96/235、
-    matmul 2384/543、sieve 624/338、sort 800/440、spill 112/1284、
-    unsigned 144/245。
-  - 总计：clang **5312 B**、core **4786 B**；core 总大小小 9.9%，但 clang 在
-    7 例更小（calls/fib/globals/ifexpr/loops/spill/unsigned），core 在
-    arith/crc32/matmul/sieve/sort 更小；matmul 的差距主要来自 clang 的展开/
-    向量化。
+  - 逐例 clang/core：arith 64/51、calls 160/416、crc32 240/308、
+    fib 128/228、globals 192/395、ifexpr 80/303、loops 96/235、
+    matmul 752/543、sieve 432/338、sort 400/440、spill 80/1284、
+    unsigned 96/245。
+  - 总计：clang **2720 B**、core **4786 B**；core 总大小比 clang 大 76%，
+    clang 在 9 例更小（calls/crc32/fib/globals/ifexpr/loops/sort/spill/
+    unsigned），core 仅在 arith/matmul/sieve 更小。
 - **速度**：每例把 `main` 改名为 `bench_main`，外层重复循环用
   `int (*volatile f)(void) = bench_main; ... acc += f();` 调用，避免 clang 把
   整个基准循环消除或外提；clang/core 使用同一份缩放源码。预热后 3 次中位数，
   单位 ms，越短越快；重复次数分别为
   48M/40M/600k/1300/10M/60M/14M/300k/660k/550k/2.5M/72M：
-  - 逐例 clang/core：arith 55/71、calls 156/192、crc32 60/266、
-    fib 109/348、globals 17/195、ifexpr 68/153、loops 19/370、
-    matmul 25/249、sieve 143/356、sort 79/312、spill 7/210、
-    unsigned 80/266。
-  - core/clang 比值：arith 1.29x、calls 1.23x、crc32 4.43x、fib 3.19x、
-    globals 11.5x、ifexpr 2.25x、loops 19.5x、matmul 9.96x、sieve 2.49x、
-    sort 3.95x、spill 30.0x、unsigned 3.33x；两者 scaled 退出码逐例一致。
+  - 逐例 clang/core：arith 56/71、calls 155/191、crc32 209/265、
+    fib 141/348、globals 47/195、ifexpr 68/151、loops 118/372、
+    matmul 48/247、sieve 191/356、sort 123/311、spill 7/211、
+    unsigned 80/264。
+  - core/clang 比值：arith 1.27x、calls 1.23x、crc32 1.27x、fib 2.47x、
+    globals 4.15x、ifexpr 2.22x、loops 3.15x、matmul 5.15x、sieve 1.86x、
+    sort 2.53x、spill 30.1x、unsigned 3.30x；两者 scaled 退出码逐例一致。
     volatile 调用阻止整循环消除，但 clang 仍会优化/常量折叠 `bench_main` 函数体
     （如 `fib(24)`、`spill`），这是真实优化差距的一部分。
 
