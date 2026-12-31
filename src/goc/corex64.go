@@ -698,17 +698,58 @@ func (g *x64Gen) storeResultFloat(in *core.Instr, xmm string) error {
 	return nil
 }
 
-func (g *x64Gen) storeFloatValueTo(in *core.Instr, addrReg, xmm string) error {
+func (g *x64Gen) storeFloatValueTo(in *core.Instr, mem, xmm string) error {
 	if len(in.Args) != 2 {
 		return fmt.Errorf("store malformed")
 	}
 	t := in.Args[1].Type
 	if t.Bits == 32 {
-		fmt.Fprintf(&g.out, "\tmovss [%s], %s\n", addrReg, xmm)
+		fmt.Fprintf(&g.out, "\tmovss %s, %s\n", mem, xmm)
 	} else {
-		fmt.Fprintf(&g.out, "\tmovsd [%s], %s\n", addrReg, xmm)
+		fmt.Fprintf(&g.out, "\tmovsd %s, %s\n", mem, xmm)
 	}
 	return nil
+}
+
+func (g *x64Gen) immOperand(v *core.Value) (int64, bool) {
+	if v == nil {
+		return 0, false
+	}
+	if v.Kind == core.VConstNull {
+		return 0, true
+	}
+	if v.Kind == core.VConstInt && v.Int >= math.MinInt32 && v.Int <= math.MaxInt32 {
+		return v.Int, true
+	}
+	return 0, false
+}
+
+// memAddress renders a memory operand for a pointer value directly when it is
+// a global symbol or an allocated GPR, avoiding a scratch copy into rcx.
+func (g *x64Gen) memAddress(v *core.Value, scratch string) (string, error) {
+	if v == nil {
+		return "", fmt.Errorf("nil memory address")
+	}
+	if v.Kind == core.VGlobal && v.Global != nil {
+		label := g.glbLabel(v.Global.Name)
+		if v.Offset != 0 {
+			if v.Offset > 0 {
+				label = fmt.Sprintf("%s+%d", label, v.Offset)
+			} else {
+				label = fmt.Sprintf("%s%d", label, v.Offset)
+			}
+		}
+		return "[rip+" + label + "]", nil
+	}
+	if loc, ok, err := g.valueLoc(v); err != nil {
+		return "", err
+	} else if ok && loc.kind == coreLocGPR {
+		return "[" + loc.name + "]", nil
+	}
+	if err := g.loadVal(v, scratch); err != nil {
+		return "", err
+	}
+	return "[" + scratch + "]", nil
 }
 
 // canon extends/truncates the low bits of rax to the canonical 64-bit
@@ -934,8 +975,11 @@ func (g *x64Gen) emitFusedICmpCondBr(fn *core.Function, b *core.Block, term, cmp
 	if err := g.loadVal(cmp.Args[0], "rax"); err != nil {
 		return err
 	}
-	if err := g.loadVal(cmp.Args[1], "rcx"); err != nil {
-		return err
+	imm, hasImm := g.immOperand(cmp.Args[1])
+	if !hasImm {
+		if err := g.loadVal(cmp.Args[1], "rcx"); err != nil {
+			return err
+		}
 	}
 	var jcc string
 	switch cmp.Pred {
@@ -962,7 +1006,11 @@ func (g *x64Gen) emitFusedICmpCondBr(fn *core.Function, b *core.Block, term, cmp
 	default:
 		return fmt.Errorf("unsupported integer predicate %s", cmp.Pred)
 	}
-	g.out.WriteString("\tcmp rax, rcx\n")
+	if hasImm {
+		fmt.Fprintf(&g.out, "\tcmp rax, %d\n", imm)
+	} else {
+		g.out.WriteString("\tcmp rax, rcx\n")
+	}
 	truePhi := g.blockStartsWithPhi(term.True)
 	falsePhi := g.blockStartsWithPhi(term.False)
 	trueLbl := g.blockLabel(fn, term.True)
@@ -1112,6 +1160,30 @@ func (g *x64Gen) emitBinary(in *core.Instr) error {
 	if len(in.Args) != 2 || in.Result == nil {
 		return fmt.Errorf("binary %s malformed", in.Op)
 	}
+	imm, hasImm := g.immOperand(in.Args[1])
+	var immOp string
+	if hasImm {
+		switch in.Op {
+		case core.OpAdd:
+			immOp = "add"
+		case core.OpSub:
+			immOp = "sub"
+		case core.OpAnd:
+			immOp = "and"
+		case core.OpOr:
+			immOp = "or"
+		case core.OpXor:
+			immOp = "xor"
+		}
+	}
+	if immOp != "" {
+		if err := g.loadVal(in.Args[0], "rax"); err != nil {
+			return err
+		}
+		fmt.Fprintf(&g.out, "\t%s rax, %d\n", immOp, imm)
+		g.canon(in.Result.Type)
+		return g.storeResult(in, "rax")
+	}
 	if err := g.loadVal(in.Args[0], "rax"); err != nil {
 		return err
 	}
@@ -1231,10 +1303,14 @@ func (g *x64Gen) emitICmp(in *core.Instr) error {
 	if err := g.loadVal(in.Args[0], "rax"); err != nil {
 		return err
 	}
-	if err := g.loadVal(in.Args[1], "rcx"); err != nil {
-		return err
+	if imm, ok := g.immOperand(in.Args[1]); ok {
+		fmt.Fprintf(&g.out, "\tcmp rax, %d\n", imm)
+	} else {
+		if err := g.loadVal(in.Args[1], "rcx"); err != nil {
+			return err
+		}
+		g.out.WriteString("\tcmp rax, rcx\n")
 	}
-	g.out.WriteString("\tcmp rax, rcx\n")
 	var setcc string
 	switch in.Pred {
 	case core.CmpEq:
@@ -1365,38 +1441,39 @@ func (g *x64Gen) emitLoad(in *core.Instr) error {
 	if len(in.Args) != 1 || in.Result == nil {
 		return fmt.Errorf("load malformed")
 	}
-	if err := g.loadVal(in.Args[0], "rcx"); err != nil {
+	mem, err := g.memAddress(in.Args[0], "rcx")
+	if err != nil {
 		return err
 	}
 	t := in.Result.Type
 	switch {
 	case t.IsPtr() || (t.IsInt() && t.Bits == 64):
-		g.out.WriteString("\tmov rax, [rcx]\n")
+		fmt.Fprintf(&g.out, "\tmov rax, %s\n", mem)
 	case t.IsInt() && t.Bits == 32:
 		if t.Signed {
-			g.out.WriteString("\tmovsxd rax, dword [rcx]\n")
+			fmt.Fprintf(&g.out, "\tmovsxd rax, dword %s\n", mem)
 		} else {
-			g.out.WriteString("\tmov eax, dword [rcx]\n")
+			fmt.Fprintf(&g.out, "\tmov eax, dword %s\n", mem)
 		}
 	case t.IsInt() && t.Bits == 16:
 		if t.Signed {
-			g.out.WriteString("\tmovsx rax, word [rcx]\n")
+			fmt.Fprintf(&g.out, "\tmovsx rax, word %s\n", mem)
 		} else {
-			g.out.WriteString("\tmovzx eax, word [rcx]\n")
+			fmt.Fprintf(&g.out, "\tmovzx eax, word %s\n", mem)
 		}
 	case t.IsInt() && t.Bits == 8:
 		if t.Signed {
-			g.out.WriteString("\tmovsx rax, byte [rcx]\n")
+			fmt.Fprintf(&g.out, "\tmovsx rax, byte %s\n", mem)
 		} else {
-			g.out.WriteString("\tmovzx eax, byte [rcx]\n")
+			fmt.Fprintf(&g.out, "\tmovzx eax, byte %s\n", mem)
 		}
 	case t.IsInt() && t.Bits == 1:
-		g.out.WriteString("\tmovzx eax, byte [rcx]\n\tand eax, 1\n")
+		fmt.Fprintf(&g.out, "\tmovzx eax, byte %s\n\tand eax, 1\n", mem)
 	case t.IsFloat() && t.Bits == 32:
-		g.out.WriteString("\tmovss xmm0, [rcx]\n")
+		fmt.Fprintf(&g.out, "\tmovss xmm0, %s\n", mem)
 		return g.storeResultFloat(in, "xmm0")
 	case t.IsFloat() && t.Bits == 64:
-		g.out.WriteString("\tmovsd xmm0, [rcx]\n")
+		fmt.Fprintf(&g.out, "\tmovsd xmm0, %s\n", mem)
 		return g.storeResultFloat(in, "xmm0")
 	default:
 		return fmt.Errorf("load of type %s is not supported in M2 initial backend", t)
@@ -1410,15 +1487,17 @@ func (g *x64Gen) emitStore(in *core.Instr) error {
 	}
 	t := in.Args[1].Type
 	if t != nil && t.IsFloat() {
-		if err := g.loadVal(in.Args[0], "rcx"); err != nil {
+		mem, err := g.memAddress(in.Args[0], "rcx")
+		if err != nil {
 			return err
 		}
 		if err := g.loadFloat(in.Args[1], "xmm0"); err != nil {
 			return err
 		}
-		return g.storeFloatValueTo(in, "rcx", "xmm0")
+		return g.storeFloatValueTo(in, mem, "xmm0")
 	}
-	if err := g.loadVal(in.Args[0], "rcx"); err != nil {
+	mem, err := g.memAddress(in.Args[0], "rcx")
+	if err != nil {
 		return err
 	}
 	if err := g.loadVal(in.Args[1], "rax"); err != nil {
@@ -1426,13 +1505,13 @@ func (g *x64Gen) emitStore(in *core.Instr) error {
 	}
 	switch {
 	case t.IsPtr() || (t.IsInt() && t.Bits == 64):
-		g.out.WriteString("\tmov [rcx], rax\n")
+		fmt.Fprintf(&g.out, "\tmov %s, rax\n", mem)
 	case t.IsInt() && t.Bits == 32:
-		g.out.WriteString("\tmov dword [rcx], eax\n")
+		fmt.Fprintf(&g.out, "\tmov dword %s, eax\n", mem)
 	case t.IsInt() && t.Bits == 16:
-		g.out.WriteString("\tmov word [rcx], ax\n")
+		fmt.Fprintf(&g.out, "\tmov word %s, ax\n", mem)
 	case t.IsInt() && (t.Bits == 8 || t.Bits == 1):
-		g.out.WriteString("\tmov byte [rcx], al\n")
+		fmt.Fprintf(&g.out, "\tmov byte %s, al\n", mem)
 	default:
 		return fmt.Errorf("store of type %s is not supported in M2 initial backend", t)
 	}

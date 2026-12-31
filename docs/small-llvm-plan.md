@@ -632,7 +632,8 @@ __goc_iat_thunk_GetCurrentProcessId:
   - 折叠 `icmp ne (zext i1 %x), 0` → `%x`（消除 C 条件经 i32 布尔中转的比较链）
     与常量条件 `select`
   - 支配树作用域 GVN：对纯算术/比较/转换/GEP/select 做全局值编号，复用支配位置
-    已有的相同表达式
+    已有的相同表达式；同时对非 volatile load 做 load CSE（store/call/inline asm 清除
+    可用 load 集合）
   - 传递删除无使用的纯指令并清理函数值表
   - 自然循环 LICM：`runLICM` 识别自然循环和唯一 preheader，按内到外顺序把纯、
     无陷阱且操作数在循环外定义的指令（算术/比较/转换/GEP/select）提升到 preheader，
@@ -641,19 +642,21 @@ __goc_iat_thunk_GetCurrentProcessId:
     `cmp` + 条件跳转（必要时在边上做 phi 并行复制），跳过 `setcc/movzx/test/jz`
   - GEP 寻址折叠：常量索引直接编码为 `add base, imm`；比例 2/4/8 的变址使用
     `lea base, [base+idx*scale]`，避免 `imul+add`
+  - 立即数操作与直接寻址：add/sub/and/or/xor/icmp/condbr 的 32 位立即数直接用
+    `op reg, imm`/`cmp reg, imm`；load/store 地址若已是全局符号或已分配 GPR，
+    直接使用 `[rip+label]`/`[reg]`，省去复制到 rcx 的 `mov`
 - 测试：`TestCoreX64RegisterAllocationPressure` 在 PE 与 COFF 对象路径运行
   12 个整数和 12 个 double 的循环轮换 phi（强制 GPR/XMM 压力与 spill）、
   跨调用浮点值保活及 helper 调用，结果 42；`TestSimplifyConditionsGVNAndDCE`、
   `TestSimplifyLICM` 校验条件折叠、GVN、DCE 与循环不变量外提；全量
   core/goc/frontend 测试通过。
 - 基准对比（同一批无 libc 程序，预热后中位数）：
-  - 初始分配前 → 当前：`sieve 603→286ms`、`compute 145→110ms`、
-    `sort 366→90ms`、`fib 40→28ms`；`big` 体积 `31232→24064` 字节。
-  - 对照老 goc 默认：`sieve 286 vs 305ms`、`compute 110 vs 112ms`、
-    `sort 90 vs 156ms`、`fib 28 vs 33ms` 均已反超（默认版）；体积 `big`
-    24064 vs 24576 字节也略小。
-  - 对照老 `-O2`：`compute 110 vs 110ms`、`fib 28 vs 27ms` 基本持平，
-    `sieve 286 vs 207ms`（1.38x）、`sort 90 vs 58ms`（1.55x）仍有差距；
+  - 初始分配前 → 当前：`sieve 603→283ms`、`compute 145→109ms`、
+    `sort 366→79ms`、`fib 40→27ms`；`big` 体积 `31232→19456` 字节。
+  - 对照老 goc 默认（305/112/156/33ms，big 24576B）：四项运行速度均已反超，
+    `big` 体积也更小（19456 vs 24576）。
+  - 对照老 `-O2`（207/110/58/27ms，big 19456B）：`compute`/`fib` 持平或略快，
+    `sieve 283 vs 207ms`（1.37x）、`sort 79 vs 58ms`（1.36x）仍有差距；
     下一步继续补真正 move coalescing、spill 槽复用、循环 LSR/强度削减与窥孔。
 
 ## 9. 风险与控制

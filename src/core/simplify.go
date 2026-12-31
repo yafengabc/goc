@@ -12,6 +12,9 @@ import (
 //   - folds boolean comparisons of the form `icmp ne (zext i1 %x), 0` to %x
 //     (the pattern produced by lowering C conditions through an i32 boolean)
 //   - folds selects with constant conditions
+//   - dominator-scoped GVN for pure scalar/address expressions and
+//     non-volatile loads (loads are invalidated by stores, calls and asm)
+//   - natural-loop LICM for pure non-trapping instructions
 //   - removes dead pure instructions transitively and drops their values
 //
 // The pass preserves types and the CFG; it is intended to run after
@@ -138,14 +141,42 @@ func simplifyFunction(fn *Function) error {
 			}
 			children[idom] = append(children[idom], b)
 		}
-		var visit func(b *Block, parent map[string]*Value)
-		visit = func(b *Block, parent map[string]*Value) {
-			avail := make(map[string]*Value, len(parent))
-			for k, v := range parent {
+		var visit func(b *Block, parentExpr, parentLoads map[string]*Value)
+		visit = func(b *Block, parentExpr, parentLoads map[string]*Value) {
+			avail := make(map[string]*Value, len(parentExpr))
+			for k, v := range parentExpr {
 				avail[k] = v
 			}
+			loads := make(map[string]*Value, len(parentLoads))
+			for k, v := range parentLoads {
+				loads[k] = v
+			}
 			for _, in := range b.Instrs {
-				if in == nil || in.Result == nil || repl[in.Result] != nil {
+				if in == nil {
+					continue
+				}
+				switch in.Op {
+				case OpLoad:
+					if in.Volatile {
+						loads = map[string]*Value{}
+						continue
+					}
+					if in.Result == nil || len(in.Args) != 1 || in.Args[0] == nil || repl[in.Result] != nil {
+						continue
+					}
+					key := "load|" + in.Result.Type.String() + "|" + simplifyValueKey(in.Args[0], resolve)
+					if prev := loads[key]; prev != nil && prev != in.Result {
+						repl[in.Result] = prev
+						continue
+					}
+					loads[key] = in.Result
+					continue
+				case OpStore, OpCall, OpInlineAsm:
+					// Any write/call/opaque asm may invalidate available loads.
+					loads = map[string]*Value{}
+					continue
+				}
+				if in.Result == nil || repl[in.Result] != nil {
 					continue
 				}
 				key, ok := gvnKey(in, resolve)
@@ -159,10 +190,10 @@ func simplifyFunction(fn *Function) error {
 				avail[key] = in.Result
 			}
 			for _, child := range children[b] {
-				visit(child, avail)
+				visit(child, avail, loads)
 			}
 		}
-		visit(fn.Entry, map[string]*Value{})
+		visit(fn.Entry, map[string]*Value{}, map[string]*Value{})
 	}
 	applyRewrites()
 	runLICM(fn, cfg, dt)
@@ -452,6 +483,8 @@ func isPureInstr(in *Instr) bool {
 		OpSIToFP, OpUIToFP, OpFPToSI, OpFPToUI, OpFPExt, OpFPTrunc,
 		OpAlloca, OpGEP, OpPhi, OpSelect:
 		return true
+	case OpLoad:
+		return !in.Volatile
 	}
 	return false
 }
