@@ -1,0 +1,1054 @@
+package compiler
+
+import (
+	"fmt"
+
+	"goc/core"
+	"goc/frontend"
+)
+
+func decayType(t *frontend.Type) *frontend.Type {
+	if t == nil {
+		return nil
+	}
+	if t.Kind == frontend.KArr {
+		return frontend.PtrType(t.Elem)
+	}
+	if t.Kind == frontend.KFunc {
+		return frontend.PtrType(t)
+	}
+	return t
+}
+
+func integerPromote(t *frontend.Type) *frontend.Type {
+	if t == nil {
+		return nil
+	}
+	if t.Kind == frontend.KBool || (t.Kind == frontend.KInt && t.Width < 4) {
+		return frontend.IntType()
+	}
+	return t
+}
+
+func commonFrontendInt(a, b *frontend.Type) (*frontend.Type, error) {
+	a = integerPromote(decayType(a))
+	b = integerPromote(decayType(b))
+	if a == nil || b == nil || a.Kind != frontend.KInt || b.Kind != frontend.KInt {
+		return nil, fmt.Errorf("arithmetic needs integer operands")
+	}
+	w := a.Width
+	if b.Width > w {
+		w = b.Width
+	}
+	signed := a.Signed && b.Signed
+	if a.Width == w && b.Width == w {
+		signed = a.Signed && b.Signed
+	} else if a.Width == w {
+		signed = a.Signed
+	} else {
+		signed = b.Signed
+	}
+	return &frontend.Type{Kind: frontend.KInt, Width: w, Signed: signed}, nil
+}
+
+func (fg *funcGen) typeOf(e frontend.Expr) (*frontend.Type, error) {
+	switch x := e.(type) {
+	case *frontend.NumLit:
+		return numLitType(x), nil
+	case *frontend.StrLit:
+		return frontend.PtrType(frontend.CharType()), nil
+	case *frontend.Ident:
+		if v := fg.lookupVar(x.Name); v != nil {
+			return v.typ, nil
+		}
+		if t, ok := fg.cg.globalTyp[x.Name]; ok {
+			return t, nil
+		}
+		if fn, ok := fg.cg.funcs[x.Name]; ok {
+			_ = fn
+			if p, ok := fg.cg.protos[x.Name]; ok {
+				return frontend.PtrType(frontend.FuncType(p.Ret, p.ParamTypes)), nil
+			}
+		}
+		return nil, fmt.Errorf("unknown identifier %q", x.Name)
+	case *frontend.Unary:
+		t, err := fg.typeOf(x.E)
+		if err != nil {
+			return nil, err
+		}
+		switch x.Op {
+		case "&":
+			return frontend.PtrType(t), nil
+		case "*":
+			d := decayType(t)
+			if d == nil || d.Kind != frontend.KPtr || d.Elem == nil {
+				return nil, fmt.Errorf("cannot dereference non-pointer")
+			}
+			return d.Elem, nil
+		case "!":
+			return frontend.IntType(), nil
+		case "+", "-", "~":
+			return integerPromote(decayType(t)), nil
+		}
+		return nil, fmt.Errorf("unsupported unary operator %q", x.Op)
+	case *frontend.Binary:
+		lt, err := fg.typeOf(x.L)
+		if err != nil {
+			return nil, err
+		}
+		rt, err := fg.typeOf(x.R)
+		if err != nil {
+			return nil, err
+		}
+		switch x.Op {
+		case "==", "!=", "<", ">", "<=", ">=", "&&", "||":
+			return frontend.IntType(), nil
+		case "+", "-":
+			ld, rd := decayType(lt), decayType(rt)
+			if ld.Kind == frontend.KPtr && rd.Kind == frontend.KInt {
+				return ld, nil
+			}
+			if ld.Kind == frontend.KInt && rd.Kind == frontend.KPtr && x.Op == "+" {
+				return rd, nil
+			}
+			if ld.Kind == frontend.KPtr && rd.Kind == frontend.KPtr && x.Op == "-" {
+				return &frontend.Type{Kind: frontend.KInt, Width: 8, Signed: true}, nil
+			}
+			return commonFrontendInt(ld, rd)
+		case "*", "/", "%", "&", "|", "^", "<<", ">>":
+			return commonFrontendInt(decayType(lt), decayType(rt))
+		}
+		return nil, fmt.Errorf("unsupported binary operator %q", x.Op)
+	case *frontend.AssignExpr:
+		return fg.typeOf(x.Lhs)
+	case *frontend.AssignStmt:
+		return fg.typeOf(x.Lhs)
+	case *frontend.CommaExpr:
+		return fg.typeOf(x.Right)
+	case *frontend.CondExpr:
+		tt, err := fg.typeOf(x.Then)
+		if err != nil {
+			return nil, err
+		}
+		et, err := fg.typeOf(x.Else)
+		if err != nil {
+			return nil, err
+		}
+		if decayType(tt).Kind == frontend.KPtr || decayType(et).Kind == frontend.KPtr {
+			return decayType(tt), nil
+		}
+		return commonFrontendInt(tt, et)
+	case *frontend.CastExpr:
+		return x.Typ, nil
+	case *frontend.Call:
+		return fg.lookupFuncReturnType(x.Name)
+	case *frontend.IndirectCall:
+		if x.UFCS != nil {
+			return fg.lookupFuncReturnType(x.UFCS.Name)
+		}
+		t, err := fg.typeOf(x.Fn)
+		if err != nil {
+			return nil, err
+		}
+		ft := decayType(t)
+		if ft.Kind != frontend.KPtr || ft.Elem == nil || ft.Elem.Kind != frontend.KFunc {
+			return nil, fmt.Errorf("indirect call target is not a function pointer")
+		}
+		return ft.Elem.Ret, nil
+	case *frontend.Index:
+		bt, err := fg.typeOf(x.Base)
+		if err != nil {
+			return nil, err
+		}
+		bt = decayType(bt)
+		if bt.Kind != frontend.KPtr || bt.Elem == nil {
+			return nil, fmt.Errorf("subscripted value is not an array or pointer")
+		}
+		return bt.Elem, nil
+	case *frontend.MemberExpr:
+		return nil, fmt.Errorf("struct/union member access is not implemented in M1")
+	case *frontend.IncDecExpr:
+		return fg.typeOf(x.E)
+	case *frontend.SizeofExpr:
+		return &frontend.Type{Kind: frontend.KInt, Width: 8, Signed: false}, nil
+	case *frontend.GenericExpr:
+		return fg.typeOf(x.Chosen)
+	case *frontend.CompoundLit:
+		return x.Typ, nil
+	case *frontend.TmpLoad:
+		return x.Typ, nil
+	case *frontend.VaArgExpr:
+		return x.Typ, nil
+	}
+	return nil, fmt.Errorf("unsupported expression %T", e)
+}
+
+func numLitType(x *frontend.NumLit) *frontend.Type {
+	if x.IsLongDouble {
+		return frontend.LongDoubleType()
+	}
+	if x.IsFloat || x.Kind == frontend.TDouble {
+		if x.IsFloat {
+			return frontend.FloatType()
+		}
+		return frontend.DoubleType()
+	}
+	if x.BigWords != nil {
+		return &frontend.Type{Kind: frontend.KBitInt, Bits: x.BigBits, Signed: x.BigSigned}
+	}
+	w := 4
+	if x.Long || x.LongLong {
+		w = 8
+	}
+	return &frontend.Type{Kind: frontend.KInt, Width: w, Signed: !x.Unsig}
+}
+
+func (fg *funcGen) lookupFuncReturnType(name string) (*frontend.Type, error) {
+	for _, fd := range fg.cg.prog.Funcs {
+		if fd != nil && fd.Name == name && fd.Body != nil {
+			return fd.Ret, nil
+		}
+	}
+	if p, ok := fg.cg.cfgPrototype(name); ok {
+		return p.Ret, nil
+	}
+	return nil, fmt.Errorf("call to undefined function %q", name)
+}
+
+func (cg *coreGen) cfgPrototype(name string) (*frontend.FuncDecl, bool) {
+	if p, ok := cg.protos[name]; ok {
+		return p, true
+	}
+	return nil, false
+}
+
+func (fg *funcGen) constZero(ct *core.Type) (*core.Value, error) {
+	switch {
+	case ct == nil:
+		return nil, fmt.Errorf("nil zero type")
+	case ct.IsInt():
+		return fg.b.ConstInt(0, ct), nil
+	case ct.IsPtr():
+		return fg.b.ConstNull(ct), nil
+	default:
+		return nil, fmt.Errorf("no zero constant for type %s in M1", ct)
+	}
+}
+
+func (fg *funcGen) convertValue(v *core.Value, dst *core.Type) (*core.Value, error) {
+	if v == nil || dst == nil {
+		return nil, fmt.Errorf("nil conversion operand")
+	}
+	if v.Type.Equal(dst) {
+		return v, nil
+	}
+	if v.Type == nil {
+		return nil, fmt.Errorf("value %s has no type", v)
+	}
+	if v.Type.IsInt() && dst.IsInt() {
+		if dst.Bits < v.Type.Bits {
+			return fg.b.Trunc(v, dst), nil
+		}
+		if dst.Bits > v.Type.Bits {
+			if v.Type.Signed {
+				return fg.b.SExt(v, dst), nil
+			}
+			return fg.b.ZExt(v, dst), nil
+		}
+		return fg.b.BitCast(v, dst), nil
+	}
+	if v.Type.IsPtr() && dst.IsInt() {
+		return fg.b.PtrToInt(v, dst), nil
+	}
+	if v.Type.IsInt() && dst.IsPtr() {
+		return fg.b.IntToPtr(v, dst), nil
+	}
+	if v.Type.IsPtr() && dst.IsPtr() {
+		return fg.b.BitCast(v, dst), nil
+	}
+	return nil, fmt.Errorf("cannot convert %s to %s", v.Type, dst)
+}
+
+func (fg *funcGen) convertForType(v *core.Value, from *frontend.Type, dst *core.Type) (*core.Value, error) {
+	// C assignment/argument conversion to a pointer from a null integer is
+	// represented as a null pointer constant.
+	if dst.IsPtr() && v != nil && v.Type.IsInt() && v.Kind == core.VConstInt && v.Int == 0 {
+		return fg.b.ConstNull(dst), nil
+	}
+	return fg.convertValue(v, dst)
+}
+
+func (fg *funcGen) toBool(v *core.Value) (*core.Value, error) {
+	if v == nil {
+		return nil, fmt.Errorf("nil condition")
+	}
+	if v.Type.Equal(core.I1) {
+		return v, nil
+	}
+	if v.Type.IsInt() {
+		return fg.b.ICmp(core.CmpNe, v, fg.b.ConstInt(0, v.Type)), nil
+	}
+	if v.Type.IsPtr() {
+		return fg.b.ICmp(core.CmpNe, v, fg.b.ConstNull(v.Type)), nil
+	}
+	return nil, fmt.Errorf("condition has unsupported type %s", v.Type)
+}
+
+func (fg *funcGen) evalLValue(e frontend.Expr) (*core.Value, *frontend.Type, error) {
+	switch x := e.(type) {
+	case *frontend.Ident:
+		if v := fg.lookupVar(x.Name); v != nil {
+			return v.addr, v.typ, nil
+		}
+		if g, ok := fg.cg.globals[x.Name]; ok {
+			return fg.b.GlobalAddr(g), fg.cg.globalTyp[x.Name], nil
+		}
+		return nil, nil, fmt.Errorf("unknown lvalue %q", x.Name)
+	case *frontend.Unary:
+		if x.Op != "*" {
+			return nil, nil, fmt.Errorf("unsupported lvalue unary %q", x.Op)
+		}
+		p, pt, err := fg.evalExpr(x.E)
+		if err != nil {
+			return nil, nil, err
+		}
+		pt = decayType(pt)
+		if pt == nil || pt.Kind != frontend.KPtr || pt.Elem == nil {
+			return nil, nil, fmt.Errorf("dereference of non-pointer %v", pt)
+		}
+		if !p.Type.IsPtr() {
+			return nil, nil, fmt.Errorf("dereference value is not a pointer")
+		}
+		return p, pt.Elem, nil
+	case *frontend.Index:
+		bt, err := fg.typeOf(x.Base)
+		if err != nil {
+			return nil, nil, err
+		}
+		idx, _, err := fg.evalExpr(x.Idx)
+		if err != nil {
+			return nil, nil, err
+		}
+		idx, err = fg.convertValue(idx, core.I64)
+		if err != nil {
+			return nil, nil, err
+		}
+		var basePtr *core.Value
+		var elemType *frontend.Type
+		switch bt.Kind {
+		case frontend.KArr:
+			addr, _, err := fg.evalLValue(x.Base)
+			if err != nil {
+				return nil, nil, err
+			}
+			zero := fg.b.ConstInt(0, core.I64)
+			basePtr = fg.b.GEP(addr, zero, idx)
+			elemType = bt.Elem
+		case frontend.KPtr:
+			p, _, err := fg.evalExpr(x.Base)
+			if err != nil {
+				return nil, nil, err
+			}
+			basePtr = fg.b.GEP(p, idx)
+			elemType = bt.Elem
+		default:
+			return nil, nil, fmt.Errorf("subscripted value is not array or pointer")
+		}
+		if basePtr == nil {
+			return nil, nil, fg.b.Err()
+		}
+		return basePtr, elemType, nil
+	case *frontend.MemberExpr:
+		return nil, nil, fmt.Errorf("struct/union member access is not implemented in M1")
+	case *frontend.CommaExpr:
+		// The right side must be an lvalue for (a, x) = v; evaluate left for side effects.
+		if _, _, err := fg.evalExpr(x.Left); err != nil {
+			return nil, nil, err
+		}
+		return fg.evalLValue(x.Right)
+	}
+	return nil, nil, fmt.Errorf("expression %T is not an lvalue in M1", e)
+}
+
+// loadLValue loads a scalar/pointer object; an array lvalue decays to a pointer
+// to its first element.
+func (fg *funcGen) loadLValue(addr *core.Value, typ *frontend.Type) (*core.Value, *frontend.Type, error) {
+	if typ == nil {
+		return nil, nil, fmt.Errorf("nil lvalue type")
+	}
+	if typ.Kind == frontend.KArr {
+		zero := fg.b.ConstInt(0, core.I64)
+		p := fg.b.GEP(addr, zero, zero)
+		return p, frontend.PtrType(typ.Elem), nil
+	}
+	if _, err := fg.cg.convertType(typ); err != nil {
+		return nil, nil, err
+	}
+	v := fg.b.Load(addr, 0, false)
+	return v, typ, nil
+}
+
+func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error) {
+	if e == nil {
+		return nil, nil, fmt.Errorf("nil expression")
+	}
+	switch x := e.(type) {
+	case *frontend.NumLit:
+		ft := numLitType(x)
+		ct, err := fg.cg.convertType(ft)
+		if err != nil {
+			return nil, ft, err
+		}
+		if !ct.IsInt() {
+			return nil, ft, fmt.Errorf("non-integer literal is not implemented in M1")
+		}
+		return fg.b.ConstInt(x.Val, ct), ft, nil
+	case *frontend.StrLit:
+		return nil, nil, fmt.Errorf("string literals are not implemented in M1")
+	case *frontend.Ident:
+		if v := fg.lookupVar(x.Name); v != nil {
+			val, typ, err := fg.loadLValue(v.addr, v.typ)
+			return val, typ, err
+		}
+		if g, ok := fg.cg.globals[x.Name]; ok {
+			addr := fg.b.GlobalAddr(g)
+			val, typ, err := fg.loadLValue(addr, fg.cg.globalTyp[x.Name])
+			return val, typ, err
+		}
+		if _, ok := fg.cg.funcs[x.Name]; ok {
+			return nil, nil, fmt.Errorf("function %q used as a value is not implemented in M1", x.Name)
+		}
+		return nil, nil, fmt.Errorf("unknown identifier %q", x.Name)
+	case *frontend.Unary:
+		switch x.Op {
+		case "&":
+			addr, typ, err := fg.evalLValue(x.E)
+			if err != nil {
+				return nil, nil, err
+			}
+			return addr, frontend.PtrType(typ), nil
+		case "*":
+			addr, typ, err := fg.evalLValue(x)
+			if err != nil {
+				return nil, nil, err
+			}
+			return fg.loadLValue(addr, typ)
+		case "+":
+			v, t, err := fg.evalExpr(x.E)
+			if err != nil {
+				return nil, nil, err
+			}
+			return v, t, nil
+		case "-":
+			v, t, err := fg.evalExpr(x.E)
+			if err != nil {
+				return nil, nil, err
+			}
+			pt := integerPromote(decayType(t))
+			ct, err := fg.cg.convertType(pt)
+			if err != nil {
+				return nil, nil, err
+			}
+			v, err = fg.convertValue(v, ct)
+			if err != nil {
+				return nil, nil, err
+			}
+			return fg.b.Sub(fg.b.ConstInt(0, ct), v), pt, nil
+		case "!":
+			v, _, err := fg.evalExpr(x.E)
+			if err != nil {
+				return nil, nil, err
+			}
+			bv, err := fg.toBool(v)
+			if err != nil {
+				return nil, nil, err
+			}
+			inv := fg.b.ICmp(core.CmpEq, bv, fg.b.ConstInt(0, core.I1))
+			res := fg.b.ZExt(inv, core.I32)
+			return res, frontend.IntType(), nil
+		case "~":
+			v, t, err := fg.evalExpr(x.E)
+			if err != nil {
+				return nil, nil, err
+			}
+			t = integerPromote(decayType(t))
+			ct, err := fg.cg.convertType(t)
+			if err != nil {
+				return nil, nil, err
+			}
+			v, err = fg.convertValue(v, ct)
+			if err != nil {
+				return nil, nil, err
+			}
+			return fg.b.Xor(v, fg.b.ConstInt(-1, ct)), t, nil
+		}
+		return nil, nil, fmt.Errorf("unsupported unary operator %q", x.Op)
+	case *frontend.Binary:
+		return fg.evalBinary(x)
+	case *frontend.AssignStmt:
+		return fg.evalAssign(x.Lhs, x.Rhs, "", true)
+	case *frontend.AssignExpr:
+		return fg.evalAssign(x.Lhs, x.Rhs, x.Op, true)
+	case *frontend.CommaExpr:
+		if _, _, err := fg.evalExpr(x.Left); err != nil {
+			return nil, nil, err
+		}
+		return fg.evalExpr(x.Right)
+	case *frontend.CastExpr:
+		v, _, err := fg.evalExpr(x.E)
+		if err != nil {
+			return nil, nil, err
+		}
+		ct, err := fg.cg.convertType(x.Typ)
+		if err != nil {
+			return nil, nil, err
+		}
+		out, err := fg.convertValue(v, ct)
+		if err != nil {
+			return nil, nil, err
+		}
+		return out, x.Typ, nil
+	case *frontend.IncDecExpr:
+		addr, lt, err := fg.evalLValue(x.E)
+		if err != nil {
+			return nil, nil, err
+		}
+		old, typ, err := fg.loadLValue(addr, lt)
+		if err != nil {
+			return nil, nil, err
+		}
+		ct, err := fg.cg.convertType(typ)
+		if err != nil {
+			return nil, nil, err
+		}
+		var delta *core.Value
+		if ct.IsPtr() {
+			sz, err := fg.cg.ti.SizeOf(ct.Elem)
+			if err != nil || sz == 0 {
+				return nil, nil, fmt.Errorf("cannot increment/decrement pointer to %s", ct.Elem)
+			}
+			delta = fg.b.ConstInt(sz, core.I64)
+			old, err = fg.convertValue(old, ct)
+			if err != nil {
+				return nil, nil, err
+			}
+			idx, err := fg.convertValue(delta, core.I64)
+			if err != nil {
+				return nil, nil, err
+			}
+			var nv *core.Value
+			if x.Op == "++" {
+				nv = fg.b.GEP(old, idx)
+			} else {
+				nv = fg.b.GEP(old, fg.b.Sub(fg.b.ConstInt(0, core.I64), idx))
+			}
+			fg.b.Store(addr, nv, 0, false)
+			if x.Prefix {
+				return nv, typ, nil
+			}
+			return old, typ, nil
+		}
+		one := fg.b.ConstInt(1, ct)
+		old, err = fg.convertValue(old, ct)
+		if err != nil {
+			return nil, nil, err
+		}
+		var nv *core.Value
+		if x.Op == "++" {
+			nv = fg.b.Add(old, one)
+		} else {
+			nv = fg.b.Sub(old, one)
+		}
+		fg.b.Store(addr, nv, 0, false)
+		if x.Prefix {
+			return nv, typ, nil
+		}
+		return old, typ, nil
+	case *frontend.Call:
+		return fg.evalCall(x)
+	case *frontend.IndirectCall:
+		if x.UFCS != nil {
+			return fg.evalCall(x.UFCS)
+		}
+		return nil, nil, fmt.Errorf("indirect calls are not implemented in M1")
+	case *frontend.Index:
+		addr, lt, err := fg.evalLValue(x)
+		if err != nil {
+			return nil, nil, err
+		}
+		return fg.loadLValue(addr, lt)
+	case *frontend.MemberExpr:
+		return nil, nil, fmt.Errorf("struct/union member access is not implemented in M1")
+	case *frontend.CondExpr:
+		return fg.evalCondExpr(x)
+	case *frontend.SizeofExpr:
+		var n int
+		if x.Typ != nil {
+			n = frontend.Sizeof(x.Typ)
+		} else {
+			t, err := fg.typeOf(x.E)
+			if err != nil {
+				return nil, nil, err
+			}
+			n = frontend.Sizeof(t)
+		}
+		ft := &frontend.Type{Kind: frontend.KInt, Width: 8, Signed: false}
+		return fg.b.ConstInt(int64(n), core.U64), ft, nil
+	case *frontend.GenericExpr:
+		return fg.evalExpr(x.Chosen)
+	case *frontend.TmpLoad, *frontend.CompoundLit, *frontend.VaArgExpr:
+		return nil, nil, fmt.Errorf("expression %T is not implemented in M1", e)
+	}
+	return nil, nil, fmt.Errorf("unsupported expression %T", e)
+}
+
+func (fg *funcGen) evalAssign(lhs, rhs frontend.Expr, op string, wantValue bool) (*core.Value, *frontend.Type, error) {
+	addr, lt, err := fg.evalLValue(lhs)
+	if err != nil {
+		return nil, nil, err
+	}
+	if lt.Kind == frontend.KArr {
+		return nil, nil, fmt.Errorf("assignment to array is not supported")
+	}
+	dct, err := fg.cg.convertType(lt)
+	if err != nil {
+		return nil, nil, err
+	}
+	if op == "" {
+		rv, rt, err := fg.evalExpr(rhs)
+		if err != nil {
+			return nil, nil, err
+		}
+		rv, err = fg.convertForType(rv, rt, dct)
+		if err != nil {
+			return nil, nil, err
+		}
+		fg.b.Store(addr, rv, 0, false)
+		return rv, lt, nil
+	}
+	// Compound assignment evaluates the lvalue once.
+	old, typ, err := fg.loadLValue(addr, lt)
+	if err != nil {
+		return nil, nil, err
+	}
+	old, _ = fg.convertValue(old, dct)
+	rv, rt, err := fg.evalExpr(rhs)
+	if err != nil {
+		return nil, nil, err
+	}
+	nv, nt, err := fg.applyCompound(op, old, lt, rv, rt)
+	if err != nil {
+		return nil, nil, err
+	}
+	_ = typ
+	nv, err = fg.convertForType(nv, nt, dct)
+	if err != nil {
+		return nil, nil, err
+	}
+	fg.b.Store(addr, nv, 0, false)
+	return nv, lt, nil
+}
+
+func (fg *funcGen) applyCompound(op string, lv *core.Value, lt *frontend.Type, rv *core.Value, rt *frontend.Type) (*core.Value, *frontend.Type, error) {
+	switch op {
+	case "+", "-":
+		ld, rd := decayType(lt), decayType(rt)
+		if ld.Kind == frontend.KPtr && rd.Kind == frontend.KInt {
+			idx, err := fg.convertValue(rv, core.I64)
+			if err != nil {
+				return nil, nil, err
+			}
+			if op == "-" {
+				idx = fg.b.Sub(fg.b.ConstInt(0, core.I64), idx)
+			}
+			return fg.b.GEP(lv, idx), ld, nil
+		}
+		if ld.Kind == frontend.KInt && rd.Kind == frontend.KPtr && op == "+" {
+			idx, err := fg.convertValue(lv, core.I64)
+			if err != nil {
+				return nil, nil, err
+			}
+			return fg.b.GEP(rv, idx), rd, nil
+		}
+	}
+	return fg.evalBinaryValues(op, lv, lt, rv, rt)
+}
+
+func (fg *funcGen) evalBinary(x *frontend.Binary) (*core.Value, *frontend.Type, error) {
+	if x.Op == "&&" || x.Op == "||" {
+		return fg.evalLogical(x)
+	}
+	lv, lt, err := fg.evalExpr(x.L)
+	if err != nil {
+		return nil, nil, err
+	}
+	rv, rt, err := fg.evalExpr(x.R)
+	if err != nil {
+		return nil, nil, err
+	}
+	return fg.evalBinaryValues(x.Op, lv, lt, rv, rt)
+}
+
+func (fg *funcGen) evalBinaryValues(op string, lv *core.Value, lt *frontend.Type, rv *core.Value, rt *frontend.Type) (*core.Value, *frontend.Type, error) {
+	ldt, rdt := decayType(lt), decayType(rt)
+	switch op {
+	case "==", "!=", "<", ">", "<=", ">=":
+		return fg.evalCompare(op, lv, ldt, rv, rdt)
+	case "+", "-":
+		if ldt.Kind == frontend.KPtr && rdt.Kind == frontend.KInt {
+			idx, err := fg.convertValue(rv, core.I64)
+			if err != nil {
+				return nil, nil, err
+			}
+			if op == "-" {
+				idx = fg.b.Sub(fg.b.ConstInt(0, core.I64), idx)
+			}
+			return fg.b.GEP(lv, idx), ldt, nil
+		}
+		if ldt.Kind == frontend.KInt && rdt.Kind == frontend.KPtr && op == "+" {
+			idx, err := fg.convertValue(lv, core.I64)
+			if err != nil {
+				return nil, nil, err
+			}
+			return fg.b.GEP(rv, idx), rdt, nil
+		}
+		if ldt.Kind == frontend.KPtr && rdt.Kind == frontend.KPtr && op == "-" {
+			if ldt.Elem == nil {
+				return nil, nil, fmt.Errorf("pointer subtraction needs a sized pointee")
+			}
+			ct, err := fg.cg.convertType(ldt)
+			if err != nil {
+				return nil, nil, err
+			}
+			sz, err := fg.cg.ti.SizeOf(ct.Elem)
+			if err != nil || sz == 0 {
+				return nil, nil, fmt.Errorf("pointer subtraction needs a sized pointee")
+			}
+			lp, err := fg.convertValue(lv, core.U64)
+			if err != nil {
+				return nil, nil, err
+			}
+			rp, err := fg.convertValue(rv, core.U64)
+			if err != nil {
+				return nil, nil, err
+			}
+			diff := fg.b.Sub(lp, rp)
+			res := fg.b.SDiv(fg.b.BitCast(diff, core.I64), fg.b.ConstInt(int64(sz), core.I64))
+			return res, &frontend.Type{Kind: frontend.KInt, Width: 8, Signed: true}, nil
+		}
+	case "*", "/", "%", "&", "|", "^", "<<", ">>":
+		// fall through to integer path below
+	default:
+		return nil, nil, fmt.Errorf("unsupported binary operator %q", op)
+	}
+	common, err := commonFrontendInt(ldt, rdt)
+	if err != nil {
+		return nil, nil, err
+	}
+	ct, err := fg.cg.convertType(common)
+	if err != nil {
+		return nil, nil, err
+	}
+	lv, err = fg.convertValue(lv, ct)
+	if err != nil {
+		return nil, nil, err
+	}
+	rv, err = fg.convertValue(rv, ct)
+	if err != nil {
+		return nil, nil, err
+	}
+	var out *core.Value
+	switch op {
+	case "+":
+		out = fg.b.Add(lv, rv)
+	case "-":
+		out = fg.b.Sub(lv, rv)
+	case "*":
+		out = fg.b.Mul(lv, rv)
+	case "/":
+		if common.Signed {
+			out = fg.b.SDiv(lv, rv)
+		} else {
+			out = fg.b.UDiv(lv, rv)
+		}
+	case "%":
+		if common.Signed {
+			out = fg.b.SRem(lv, rv)
+		} else {
+			out = fg.b.URem(lv, rv)
+		}
+	case "&":
+		out = fg.b.And(lv, rv)
+	case "|":
+		out = fg.b.Or(lv, rv)
+	case "^":
+		out = fg.b.Xor(lv, rv)
+	case "<<":
+		out = fg.b.Shl(lv, rv)
+	case ">>":
+		if common.Signed {
+			out = fg.b.AShr(lv, rv)
+		} else {
+			out = fg.b.LShr(lv, rv)
+		}
+	}
+	return out, common, nil
+}
+
+func (fg *funcGen) evalCompare(op string, lv *core.Value, lt *frontend.Type, rv *core.Value, rt *frontend.Type) (*core.Value, *frontend.Type, error) {
+	var pred core.CmpPred
+	var ct *core.Type
+	if lt.Kind == frontend.KPtr || rt.Kind == frontend.KPtr {
+		if lt.Kind != frontend.KPtr || rt.Kind != frontend.KPtr {
+			// Allow comparing a pointer with a null integer constant.
+			if lt.Kind == frontend.KPtr && rv.Kind == core.VConstInt && rv.Int == 0 {
+				cct, err := fg.cg.convertType(lt)
+				if err != nil {
+					return nil, nil, err
+				}
+				rv = fg.b.ConstNull(cct)
+				rt = lt
+			} else if rt.Kind == frontend.KPtr && lv.Kind == core.VConstInt && lv.Int == 0 {
+				cct, err := fg.cg.convertType(rt)
+				if err != nil {
+					return nil, nil, err
+				}
+				lv = fg.b.ConstNull(cct)
+				lt = rt
+			} else {
+				return nil, nil, fmt.Errorf("comparison between pointer and incompatible operand")
+			}
+		}
+		ldct, err := fg.cg.convertType(lt)
+		if err != nil {
+			return nil, nil, err
+		}
+		rdct, err := fg.cg.convertType(rt)
+		if err != nil {
+			return nil, nil, err
+		}
+		ct = ldct
+		if !rdct.Equal(ldct) {
+			rv, err = fg.convertValue(rv, ldct) // pointer bitcast
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		lv, err = fg.convertValue(lv, ldct)
+		if err != nil {
+			return nil, nil, err
+		}
+		switch op {
+		case "==":
+			pred = core.CmpEq
+		case "!=":
+			pred = core.CmpNe
+		case "<":
+			pred = core.CmpUlt
+		case "<=":
+			pred = core.CmpUle
+		case ">":
+			pred = core.CmpUgt
+		case ">=":
+			pred = core.CmpUge
+		}
+	} else {
+		common, err := commonFrontendInt(lt, rt)
+		if err != nil {
+			return nil, nil, err
+		}
+		ct, err = fg.cg.convertType(common)
+		if err != nil {
+			return nil, nil, err
+		}
+		lv, err = fg.convertValue(lv, ct)
+		if err != nil {
+			return nil, nil, err
+		}
+		rv, err = fg.convertValue(rv, ct)
+		if err != nil {
+			return nil, nil, err
+		}
+		unsigned := common.Kind == frontend.KInt && !common.Signed
+		switch op {
+		case "==":
+			pred = core.CmpEq
+		case "!=":
+			pred = core.CmpNe
+		case "<":
+			if unsigned {
+				pred = core.CmpUlt
+			} else {
+				pred = core.CmpSlt
+			}
+		case "<=":
+			if unsigned {
+				pred = core.CmpUle
+			} else {
+				pred = core.CmpSle
+			}
+		case ">":
+			if unsigned {
+				pred = core.CmpUgt
+			} else {
+				pred = core.CmpSgt
+			}
+		case ">=":
+			if unsigned {
+				pred = core.CmpUge
+			} else {
+				pred = core.CmpSge
+			}
+		}
+	}
+	cmp := fg.b.ICmp(pred, lv, rv)
+	res := fg.b.ZExt(cmp, core.I32)
+	return res, frontend.IntType(), nil
+}
+
+func (fg *funcGen) evalLogical(x *frontend.Binary) (*core.Value, *frontend.Type, error) {
+	lv, _, err := fg.evalExpr(x.L)
+	if err != nil {
+		return nil, nil, err
+	}
+	lb, err := fg.toBool(lv)
+	if err != nil {
+		return nil, nil, err
+	}
+	leftBlock := fg.cur
+	rhsBlock := fg.newBlock("logic_rhs")
+	merge := fg.newBlock("logic_merge")
+	fg.b.SetBlock(leftBlock)
+	if x.Op == "&&" {
+		fg.b.CondBr(lb, rhsBlock, merge)
+	} else {
+		fg.b.CondBr(lb, merge, rhsBlock)
+	}
+	fg.useBlock(rhsBlock)
+	rv, _, err := fg.evalExpr(x.R)
+	if err != nil {
+		return nil, nil, err
+	}
+	rb, err := fg.toBool(rv)
+	if err != nil {
+		return nil, nil, err
+	}
+	fg.b.Br(merge)
+	// Left-edge result is the short-circuit constant.
+	leftVal := fg.b.ConstInt(0, core.I1)
+	if x.Op == "||" {
+		leftVal = fg.b.ConstInt(1, core.I1)
+	}
+	fg.useBlock(merge)
+	phi := fg.b.Phi(core.I1)
+	fg.b.AddIncoming(phi, leftBlock, leftVal)
+	fg.b.AddIncoming(phi, rhsBlock, rb)
+	res := fg.b.ZExt(phi.Result, core.I32)
+	return res, frontend.IntType(), nil
+}
+
+func (fg *funcGen) evalCondExpr(x *frontend.CondExpr) (*core.Value, *frontend.Type, error) {
+	cond, _, err := fg.evalExpr(x.Cond)
+	if err != nil {
+		return nil, nil, err
+	}
+	cb, err := fg.toBool(cond)
+	if err != nil {
+		return nil, nil, err
+	}
+	tt, err := fg.typeOf(x.Then)
+	if err != nil {
+		return nil, nil, err
+	}
+	et, err := fg.typeOf(x.Else)
+	if err != nil {
+		return nil, nil, err
+	}
+	var ft *frontend.Type
+	if decayType(tt).Kind == frontend.KPtr || decayType(et).Kind == frontend.KPtr {
+		ft = decayType(tt)
+	} else {
+		ft, err = commonFrontendInt(tt, et)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	ct, err := fg.cg.convertType(ft)
+	if err != nil {
+		return nil, nil, err
+	}
+	thenBlock := fg.newBlock("cond_then")
+	elseBlock := fg.newBlock("cond_else")
+	merge := fg.newBlock("cond_merge")
+	fg.b.CondBr(cb, thenBlock, elseBlock)
+
+	fg.useBlock(thenBlock)
+	tv, rt, err := fg.evalExpr(x.Then)
+	if err != nil {
+		return nil, nil, err
+	}
+	tv, err = fg.convertForType(tv, rt, ct)
+	if err != nil {
+		return nil, nil, err
+	}
+	fg.b.Br(merge)
+	thenEnd := fg.cur
+
+	fg.useBlock(elseBlock)
+	ev, re, err := fg.evalExpr(x.Else)
+	if err != nil {
+		return nil, nil, err
+	}
+	ev, err = fg.convertForType(ev, re, ct)
+	if err != nil {
+		return nil, nil, err
+	}
+	fg.b.Br(merge)
+	elseEnd := fg.cur
+
+	fg.useBlock(merge)
+	phi := fg.b.Phi(ct)
+	fg.b.AddIncoming(phi, thenEnd, tv)
+	fg.b.AddIncoming(phi, elseEnd, ev)
+	return phi.Result, ft, nil
+}
+
+func (fg *funcGen) evalCall(x *frontend.Call) (*core.Value, *frontend.Type, error) {
+	fn, err := fg.lookupFunction(x.Name)
+	if err != nil {
+		return nil, nil, err
+	}
+	ft := fn.Type
+	if len(x.Args) < len(ft.Params) || (!ft.Variadic && len(x.Args) != len(ft.Params)) {
+		return nil, nil, fmt.Errorf("call to %s: got %d args, want %d", x.Name, len(x.Args), len(ft.Params))
+	}
+	args := make([]*core.Value, 0, len(x.Args))
+	for i, ae := range x.Args {
+		v, at, err := fg.evalExpr(ae)
+		if err != nil {
+			return nil, nil, err
+		}
+		if i < len(ft.Params) {
+			v, err = fg.convertForType(v, at, ft.Params[i])
+			if err != nil {
+				return nil, nil, fmt.Errorf("call to %s arg %d: %w", x.Name, i, err)
+			}
+		}
+		args = append(args, v)
+	}
+	res := fg.b.Call(fn, args...)
+	retType := frontend.VoidType()
+	// Resolve the C return type from the declaration.
+	for _, fd := range fg.cg.prog.Funcs {
+		if fd != nil && fd.Name == x.Name && fd.Body != nil {
+			retType = fd.Ret
+			break
+		}
+	}
+	if retType.Kind == frontend.KVoid {
+		if p, ok := fg.cg.protos[x.Name]; ok && p.Ret != nil {
+			retType = p.Ret
+		}
+	}
+	return res, retType, nil
+}

@@ -422,7 +422,7 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 	// An object file is one translation unit of several, so it is checked as
 	// one: main may live in a sibling, and the link is what settles the entry.
 	check := frontend.Check
-	if cfg.mode == "object" {
+	if cfg.mode == "object" || cfg.coreIR {
 		check = frontend.CheckUnit
 	}
 	if errs := check(prog); len(errs) > 0 {
@@ -432,6 +432,21 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 			fmt.Fprintf(&b, "\n  %s", e.Error())
 		}
 		return "", errors.New(b.String())
+	}
+	if cfg.coreIR {
+		mod, err := GenCoreModule(prog, cfg.linux)
+		if err != nil {
+			return "", fmt.Errorf("core IR: %w", err)
+		}
+		text := mod.String()
+		if cfg.outFile != "" && !isDir(cfg.outFile) {
+			if err := os.WriteFile(cfg.outFile, []byte(text), 0644); err != nil {
+				return "", err
+			}
+		} else {
+			os.Stdout.WriteString(text)
+		}
+		return "", nil
 	}
 	asm, cg, err := genOptsCG(prog, genConfig{
 		linux:       cfg.linux,
@@ -664,6 +679,7 @@ type buildCfg struct {
 	// successful build.
 	llvm    bool
 	dumpIR  bool // -dump-ir: keep the LLVM IR (and object) beside the output
+	coreIR  bool // -emit-core-ir: dump the new typed SSA core IR instead of codegen
 	rtdiag  bool // -rtdiag: compile-time diagnostic runtime (memory tracker)
 	outFile string
 	defines []string
@@ -743,6 +759,8 @@ func parseArgs(args []string) (buildCfg, bool) {
 			case body == "help":
 				printHelp()
 				os.Exit(0)
+			case body == "emit-core-ir":
+				cfg.coreIR = true
 			default:
 				// Unknown long option: accept and ignore.
 			}
@@ -779,6 +797,10 @@ func parseArgs(args []string) (buildCfg, bool) {
 		// back end has no equivalent, so the flag is accepted only with -fllvm.
 		if arg == "-dump-ir" || arg == "--dump-ir" {
 			cfg.dumpIR = true
+			continue
+		}
+		if arg == "-emit-core-ir" || arg == "--emit-core-ir" {
+			cfg.coreIR = true
 			continue
 		}
 		if len(arg) > 2 {

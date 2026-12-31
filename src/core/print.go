@@ -49,6 +49,27 @@ func formatGlobal(g *Global) string {
 
 func formatFunction(f *Function) string {
 	var sb strings.Builder
+	if f.External {
+		fmt.Fprintf(&sb, "declare func @%s(", f.Name)
+		for i, pt := range f.Type.Params {
+			if i > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteString(pt.String())
+		}
+		if f.Type.Variadic {
+			if len(f.Type.Params) > 0 {
+				sb.WriteString(", ")
+			}
+			sb.WriteString("...")
+		}
+		ret := VoidType
+		if f.Type.Ret != nil {
+			ret = f.Type.Ret
+		}
+		fmt.Fprintf(&sb, ") -> %s", ret)
+		return sb.String()
+	}
 	fmt.Fprintf(&sb, "func @%s(", f.Name)
 	for i, p := range f.Params {
 		if i > 0 {

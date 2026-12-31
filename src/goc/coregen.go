@@ -1,0 +1,387 @@
+package compiler
+
+import (
+	"fmt"
+	"strings"
+
+	"goc/core"
+	"goc/frontend"
+)
+
+// CoreGen lowers the goc frontend AST to the new typed SSA core IR. M1 covers
+// the integer/pointer subset: locals, arrays, globals, arithmetic, comparisons,
+// casts, assignments, control flow, direct/extern calls and returns. Floats,
+// structs/unions, varargs, inline asm and goto are reported as unsupported
+// rather than miscompiled.
+
+type coreVar struct {
+	typ     *frontend.Type
+	ct      *core.Type
+	addr    *core.Value
+	isArray bool
+}
+
+type coreLoop struct {
+	breakBlk *core.Block
+	contBlk  *core.Block
+}
+
+type coreGen struct {
+	prog      *frontend.Program
+	mod       *core.Module
+	ti        *core.TargetInfo
+	funcs     map[string]*core.Function
+	protos    map[string]*frontend.FuncDecl
+	globals   map[string]*core.Global
+	globalTyp map[string]*frontend.Type
+}
+
+type funcGen struct {
+	cg     *coreGen
+	fn     *core.Function
+	fd     *frontend.FuncDecl
+	b      *core.Builder
+	cur    *core.Block
+	scopes []map[string]*coreVar
+	loops  []coreLoop
+}
+
+// GenCoreModule lowers a checked frontend.Program to a core module.
+func GenCoreModule(prog *frontend.Program, linux bool) (*core.Module, error) {
+	if prog == nil {
+		return nil, fmt.Errorf("nil program")
+	}
+	ti := core.X86_64Windows()
+	if linux {
+		ti = core.X86_64Linux()
+	}
+	cg := &coreGen{
+		prog:      prog,
+		mod:       core.NewModule("goc", ti),
+		ti:        ti,
+		funcs:     map[string]*core.Function{},
+		protos:    map[string]*frontend.FuncDecl{},
+		globals:   map[string]*core.Global{},
+		globalTyp: map[string]*frontend.Type{},
+	}
+	for _, p := range prog.Prototypes {
+		if p != nil && p.Name != "" {
+			cg.protos[p.Name] = p
+		}
+	}
+	// Register all defined functions first so forward/recursive calls work.
+	for _, fd := range prog.Funcs {
+		if fd == nil || fd.Body == nil {
+			continue
+		}
+		if _, dup := cg.funcs[fd.Name]; dup {
+			return nil, fmt.Errorf("duplicate function @%s", fd.Name)
+		}
+		ft, err := cg.convertFuncType(fd)
+		if err != nil {
+			return nil, fmt.Errorf("function @%s: %w", fd.Name, err)
+		}
+		cf, err := cg.mod.NewFunction(fd.Name, ft, fd.Params)
+		if err != nil {
+			return nil, err
+		}
+		cg.funcs[fd.Name] = cf
+	}
+	// Globals.
+	for _, g := range prog.Globals {
+		if g == nil {
+			continue
+		}
+		if g.Storage == "extern" {
+			continue
+		}
+		if err := cg.addGlobal(g); err != nil {
+			return nil, err
+		}
+	}
+	// Function bodies.
+	for _, fd := range prog.Funcs {
+		if fd == nil || fd.Body == nil {
+			continue
+		}
+		fg := &funcGen{
+			cg:  cg,
+			fn:  cg.funcs[fd.Name],
+			fd:  fd,
+			b:   core.NewBuilder(cg.funcs[fd.Name]),
+			cur: cg.funcs[fd.Name].Entry,
+		}
+		fg.pushScope()
+		// Materialize parameters into stack slots (the simple, address-safe M1
+		// lowering; mem2reg can optimize them later).
+		for i, pname := range fd.Params {
+			if i >= len(cg.funcs[fd.Name].Params) {
+				break
+			}
+			pt := fd.ParamTypes[i]
+			ct, err := cg.convertType(pt)
+			if err != nil {
+				return nil, fmt.Errorf("function @%s param %s: %w", fd.Name, pname, err)
+			}
+			addr := fg.b.Alloca(ct, 0)
+			fg.b.Store(addr, cg.funcs[fd.Name].Params[i], 0, false)
+			fg.bindVar(pname, &coreVar{typ: pt, ct: ct, addr: addr})
+		}
+		if err := fg.emitBlockStmts(fd.Body.Stmts, false); err != nil {
+			return nil, fmt.Errorf("function @%s: %w", fd.Name, err)
+		}
+		if err := fg.finishFunction(); err != nil {
+			return nil, fmt.Errorf("function @%s: %w", fd.Name, err)
+		}
+		if err := fg.b.Err(); err != nil {
+			return nil, fmt.Errorf("function @%s: %w", fd.Name, err)
+		}
+	}
+	if err := cg.mod.Verify(); err != nil {
+		return nil, fmt.Errorf("core IR verification failed: %w", err)
+	}
+	return cg.mod, nil
+}
+
+func (cg *coreGen) convertFuncType(fd *frontend.FuncDecl) (*core.Type, error) {
+	ret, err := cg.convertType(fd.Ret)
+	if err != nil {
+		return nil, err
+	}
+	params := make([]*core.Type, len(fd.ParamTypes))
+	for i, pt := range fd.ParamTypes {
+		ct, err := cg.convertType(pt)
+		if err != nil {
+			return nil, fmt.Errorf("parameter %d: %w", i, err)
+		}
+		params[i] = ct
+	}
+	return core.FuncOf(ret, params, fd.Variadic), nil
+}
+
+// convertType maps the M1 C subset onto core scalar/pointer/array/function
+// types. Unsupported C features fail explicitly.
+func (cg *coreGen) convertType(t *frontend.Type) (*core.Type, error) {
+	if t == nil {
+		return nil, fmt.Errorf("nil type")
+	}
+	switch t.Kind {
+	case frontend.KVoid:
+		return core.VoidType, nil
+	case frontend.KBool:
+		return core.I1, nil
+	case frontend.KInt:
+		switch t.Width {
+		case 1:
+			return core.IntType(8, t.Signed), nil
+		case 2:
+			return core.IntType(16, t.Signed), nil
+		case 4:
+			return core.IntType(32, t.Signed), nil
+		case 8:
+			return core.IntType(64, t.Signed), nil
+		}
+		return nil, fmt.Errorf("unsupported integer width %d", t.Width)
+	case frontend.KPtr:
+		elem, err := cg.convertType(t.Elem)
+		if err != nil {
+			return nil, err
+		}
+		return core.PtrTo(elem), nil
+	case frontend.KArr:
+		if t.Len <= 0 || t.VLALen != nil {
+			return nil, fmt.Errorf("unsupported incomplete/VLA array type")
+		}
+		elem, err := cg.convertType(t.Elem)
+		if err != nil {
+			return nil, err
+		}
+		return core.ArrayOf(elem, int64(t.Len)), nil
+	case frontend.KFunc:
+		// Function types are normally handled via convertFuncType; support a
+		// nested function pointer type when it has no variadic marker.
+		ret, err := cg.convertType(t.Ret)
+		if err != nil {
+			return nil, err
+		}
+		params := make([]*core.Type, len(t.Params))
+		for i, p := range t.Params {
+			pt, err := cg.convertType(p)
+			if err != nil {
+				return nil, err
+			}
+			params[i] = pt
+		}
+		return core.FuncOf(ret, params, t.Variadic), nil
+	case frontend.KStruct, frontend.KUnion:
+		return nil, fmt.Errorf("struct/union lowering is not implemented in M1")
+	case frontend.KFloat, frontend.KDouble, frontend.KLongDouble:
+		return nil, fmt.Errorf("floating-point lowering is not implemented in M1")
+	case frontend.KBitInt:
+		return nil, fmt.Errorf("_BitInt lowering is not implemented in M1")
+	}
+	return nil, fmt.Errorf("unsupported C type kind %d", t.Kind)
+}
+
+func (cg *coreGen) addGlobal(g *frontend.DeclStmt) error {
+	if g.Name == "" {
+		return fmt.Errorf("global with empty name")
+	}
+	if _, dup := cg.globals[g.Name]; dup {
+		return fmt.Errorf("duplicate global @%s", g.Name)
+	}
+	ct, err := cg.convertType(g.Typ)
+	if err != nil {
+		return fmt.Errorf("global @%s: %w", g.Name, err)
+	}
+	if ct.IsVoid() || ct.Kind == core.FuncKind {
+		return fmt.Errorf("global @%s has invalid type %s", g.Name, ct)
+	}
+	cg.globals[g.Name] = cg.mod.NewGlobal(g.Name, ct, 0)
+	cg.globalTyp[g.Name] = g.Typ
+	if g.Init != nil {
+		if g.Typ.Kind == frontend.KArr {
+			return fmt.Errorf("global @%s: non-zero array initializer is not implemented in M1", g.Name)
+		}
+		v, err := cg.constInit(g.Init, ct)
+		if err != nil {
+			return fmt.Errorf("global @%s initializer: %w", g.Name, err)
+		}
+		cg.globals[g.Name].Init = v
+	}
+	return nil
+}
+
+// constInit evaluates the small constant forms accepted for global scalar
+// initializers in M1.
+func (cg *coreGen) constInit(e frontend.Expr, ct *core.Type) (*core.Value, error) {
+	if e == nil {
+		return nil, nil
+	}
+	switch x := e.(type) {
+	case *frontend.NumLit:
+		if ct.IsPtr() {
+			if x.Val == 0 {
+				return &core.Value{Kind: core.VConstNull, Type: ct}, nil
+			}
+			return nil, fmt.Errorf("non-null pointer initializer not supported")
+		}
+		if !ct.IsInt() {
+			return nil, fmt.Errorf("integer constant for non-integer type %s", ct)
+		}
+		return &core.Value{Kind: core.VConstInt, Type: ct, Int: x.Val}, nil
+	case *frontend.Unary:
+		if x.Op == "-" {
+			n, ok := x.E.(*frontend.NumLit)
+			if !ok || ct.IsPtr() {
+				return nil, fmt.Errorf("unsupported unary constant initializer")
+			}
+			return &core.Value{Kind: core.VConstInt, Type: ct, Int: -n.Val}, nil
+		}
+	case *frontend.CastExpr:
+		// Convert the inner constant only if it is an integer literal.
+		if ct.IsPtr() && isZeroLit(x.E) {
+			return &core.Value{Kind: core.VConstNull, Type: ct}, nil
+		}
+		inner, err := cg.constInit(x.E, ct)
+		return inner, err
+	case *frontend.SizeofExpr:
+		n := 0
+		if x.Typ != nil {
+			n = frontend.Sizeof(x.Typ)
+		} else {
+			return nil, fmt.Errorf("sizeof(expr) initializer not supported")
+		}
+		return &core.Value{Kind: core.VConstInt, Type: ct, Int: int64(n)}, nil
+	case *frontend.Ident:
+		if cg.globals[x.Name] != nil && ct.IsPtr() {
+			return nil, fmt.Errorf("address-of-global initializer not supported")
+		}
+	}
+	return nil, fmt.Errorf("unsupported constant initializer %T", e)
+}
+
+func isZeroLit(e frontend.Expr) bool {
+	if n, ok := e.(*frontend.NumLit); ok {
+		return n.Val == 0
+	}
+	return false
+}
+
+// finishFunction terminates a reachable fallthrough and removes the builder's
+// entry-only terminator requirement.
+func (fg *funcGen) finishFunction() error {
+	if fg.cur == nil {
+		return nil
+	}
+	if len(fg.cur.Instrs) > 0 && fg.cur.Instrs[len(fg.cur.Instrs)-1].IsTerminator() {
+		return nil
+	}
+	if fg.fd.Ret != nil && fg.fd.Ret.Kind == frontend.KVoid {
+		fg.b.SetBlock(fg.cur)
+		fg.b.Ret(nil)
+		return nil
+	}
+	return fmt.Errorf("control reaches end of non-void function")
+}
+
+func (fg *funcGen) pushScope() {
+	fg.scopes = append(fg.scopes, map[string]*coreVar{})
+}
+func (fg *funcGen) popScope() {
+	fg.scopes = fg.scopes[:len(fg.scopes)-1]
+}
+func (fg *funcGen) bindVar(name string, v *coreVar) {
+	if name == "" {
+		return
+	}
+	fg.scopes[len(fg.scopes)-1][name] = v
+}
+func (fg *funcGen) lookupVar(name string) *coreVar {
+	for i := len(fg.scopes) - 1; i >= 0; i-- {
+		if v, ok := fg.scopes[i][name]; ok {
+			return v
+		}
+	}
+	return nil
+}
+
+func (fg *funcGen) lookupFunction(name string) (*core.Function, error) {
+	if fn, ok := fg.cg.funcs[name]; ok {
+		return fn, nil
+	}
+	if p, ok := fg.cg.protos[name]; ok {
+		ft, err := fg.cg.convertFuncType(p)
+		if err != nil {
+			return nil, err
+		}
+		fn, err := fg.cg.mod.NewDeclaration(name, ft)
+		if err != nil {
+			return nil, err
+		}
+		fg.cg.funcs[name] = fn
+		return fn, nil
+	}
+	return nil, fmt.Errorf("call to undeclared/undefined function %q", name)
+}
+
+func (fg *funcGen) terminated() bool {
+	return fg.cur == nil || (len(fg.cur.Instrs) > 0 && fg.cur.Instrs[len(fg.cur.Instrs)-1].IsTerminator())
+}
+
+func (fg *funcGen) useBlock(blk *core.Block) {
+	fg.cur = blk
+	fg.b.SetBlock(blk)
+}
+
+func (fg *funcGen) newBlock(name string) *core.Block {
+	return fg.fn.NewBlock(name)
+}
+
+// typeName is used in diagnostics.
+func typeName(t *frontend.Type) string {
+	if t == nil {
+		return "<nil>"
+	}
+	return strings.TrimSpace(fmt.Sprintf("%v", t.Kind))
+}

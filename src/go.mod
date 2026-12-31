@@ -28,6 +28,7 @@ require github.com/ebitengine/purego v0.11.2 // indirect
 
 require (
 	goa v0.0.0 // indirect
+	goc/core v0.0.0
 	goc/common v0.0.0
 	goc/frontend v0.0.0
 	gocld v0.0.0 // indirect; indirect: goa reaches the linker
@@ -40,6 +41,8 @@ require (
 replace goc => ./goc
 
 replace gocl => ./gocl
+
+replace goc/core => ./core
 
 replace goc/common => ./common
 

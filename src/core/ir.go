@@ -61,14 +61,15 @@ type Module struct {
 
 // Function is one function in SSA form. Every Function owns an entry block.
 type Function struct {
-	Name   string
-	Type   *Type // FuncKind
-	Module *Module
-	Params []*Value
-	Blocks []*Block
-	Entry  *Block
-	Values []*Value // all values owned by this function, in ID order
-	NextID int
+	Name     string
+	Type     *Type // FuncKind
+	Module   *Module
+	External bool // declaration only: no blocks/entry
+	Params   []*Value
+	Blocks   []*Block
+	Entry    *Block
+	Values   []*Value // all values owned by this function, in ID order
+	NextID   int
 }
 
 // Block is a basic block. Instrs includes exactly one terminator as its last
@@ -297,6 +298,18 @@ func (m *Module) NewGlobal(name string, typ *Type, align int) *Global {
 
 // NewFunction creates a function with its entry block. paramNames may be
 // shorter than the parameter list; missing names use argN.
+// NewDeclaration adds an external function declaration (prototype only).
+func (m *Module) NewDeclaration(name string, typ *Type) (*Function, error) {
+	if typ == nil || typ.Kind != FuncKind {
+		return nil, fmt.Errorf("declaration %q needs a function type", name)
+	}
+	fn := &Function{Name: name, Type: typ, Module: m, External: true}
+	if err := m.addFunction(fn); err != nil {
+		return nil, err
+	}
+	return fn, nil
+}
+
 func (m *Module) NewFunction(name string, typ *Type, paramNames []string) (*Function, error) {
 	if typ == nil || typ.Kind != FuncKind {
 		return nil, fmt.Errorf("function %q needs a function type", name)

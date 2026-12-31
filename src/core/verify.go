@@ -57,6 +57,18 @@ func (m *Module) Verify() error {
 		globals[g.Name] = g
 	}
 	for _, fn := range m.Functions {
+		if fn.External {
+			if fn.Entry != nil || len(fn.Blocks) != 0 || len(fn.Params) != 0 || len(fn.Values) != 0 {
+				return fmt.Errorf("func @%s: external declaration must not have a body/params/values", fn.Name)
+			}
+			if fn.Type == nil || fn.Type.Kind != FuncKind {
+				return fmt.Errorf("func @%s: declaration needs a function type", fn.Name)
+			}
+			if err := fn.Type.Validate(); err != nil {
+				return fmt.Errorf("func @%s: %v", fn.Name, err)
+			}
+			continue
+		}
 		if err := verifyFunction(m, fn, fnSet, globals); err != nil {
 			return fmt.Errorf("func @%s: %v", fn.Name, err)
 		}

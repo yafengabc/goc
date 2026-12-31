@@ -90,6 +90,25 @@ C AST (goc/frontend)
 - 32 位目标上的 i64 在进入寄存器分配前拆成两个 i32 vreg；64 位目标上原生 i64。
 - 不接受“两个 IR”或“每个 pass 里写两套 32/64 分支”；只按 value bitwidth/type 驱动。
 
+## 进展记录
+
+- **M0 已完成（提交 196cde1）**：`src/core` 模块、类型系统、TargetInfo/DataLayout、
+  typed SSA IR、builder、printer、CFG/dominator、verifier、GEP、PassManager 和测试。
+  `cd src/core && go test ./...` 通过。
+- **M1 初始子集已完成**：`src/goc/coregen*.go` 把 goc 前端 AST 降到 `goc/core` IR，
+  当前支持：
+  - 整数（KInt/KBool）与指针、局部/全局变量、局部数组、alloca/load/store/GEP
+  - 算术/位运算/比较/逻辑短路/三目/复合赋值/自增自减/显式 cast
+  - if/while/for/do-while、break/continue、return、直接函数调用（含递归）
+  - 外部函数原型自动转为 core `declare func`
+  - `GenCoreModule(prog, linux)` + `goc -emit-core-ir`（/`--emit-core-ir`）文本输出
+  - M1 明确拒绝：浮点、struct/union、字符串字面量、switch/goto/label、内联汇编、
+    间接调用、varargs、static 局部变量、数组初始化器
+  - `src/goc/coregen_test.go` 覆盖简单调用/if、循环/数组/指针、globals/外部声明/
+    递归、逻辑短路/三目、零初始化指针，并验证旧 goc 路径仍可工作。
+- **M1 之后的下一步**：把 `coregen` 接入新的 x64 后端（M2），在此之前可先扩展
+  mem2reg / IR 文本/打印测试和数组初始化器支持；旧 goc 继续作为回归 oracle。
+
 ## 9. 风险与控制
 
 - 最大风险是范围膨胀：每加一种 C 扩展/目标前先评估是否必须进入核心，优先做 goc/TinyOS
