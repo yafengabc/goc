@@ -37,25 +37,23 @@ because clang expands zeroing loops to `memset` calls at `-Os`.
 
 | case | clang `-Os` | core |
 |---|---:|---:|
-| arith | 64 | **36** |
-| calls | 160 | **149** |
-| crc32 | 240 | **231** |
-| fib | **128** | 129 |
-| globals | **192** | 210 |
-| ifexpr | 80 | **52** |
-| loops | 96 | **36** |
-| matmul | 752 | **430** |
-| sieve | 432 | **333** |
-| sort | 400 | **312** |
-| spill | 80 | **36** |
-| unsigned | 96 | **36** |
-| **total** | **2720** | **1990** |
+| arith | 64 | **31** |
+| calls | 160 | **120** |
+| crc32 | 240 | **188** |
+| fib | 128 | **105** |
+| globals | 192 | **159** |
+| ifexpr | 80 | **41** |
+| loops | 96 | **31** |
+| matmul | 752 | **360** |
+| sieve | 432 | **277** |
+| sort | 400 | **244** |
+| spill | 80 | **31** |
+| unsigned | 96 | **31** |
+| **total** | **2720** | **1618** |
 
-Core's total `.text` is 1990 B vs clang `-Os` 2720 B (core about 27% smaller),
-and core wins on 10 of 12 cases. Only fib (129 vs 128 B) and globals
-(210 vs 192 B) remain larger than clang. Sieve's 200-iteration zeroing loop is
-vectorized with SSE2 (+48 B in `.text`); short constant-bound loops (<128)
-stay scalar.
+Core's total `.text` is 1618 B vs clang `-Os` 2720 B (40.5% smaller), and core
+wins on all 12 cases. Sieve's 200-iteration zeroing loop is vectorized with
+SSE2; short constant-bound loops (<128) stay scalar.
 
 ## Speed
 

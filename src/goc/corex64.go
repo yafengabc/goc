@@ -50,6 +50,11 @@ type x64Gen struct {
 	hasMain      bool
 	needArgs     bool
 	entryActive  bool
+	// flagsLive is true while materialising select arms between the flag
+	// producer (cmp/test) and the cmov that consumes the flags. Operand loads
+	// in that window must not clobber flags (so zero constants use mov r32, 0
+	// instead of xor r32, r32).
+	flagsLive bool
 }
 
 // CoreX64Options controls Windows x64 output. Relocatable omits the _start
@@ -221,7 +226,7 @@ func EmitCoreX64WithOptions(m *core.Module, opts CoreX64Options) (string, error)
 	if err := g.emitGlobals(); err != nil {
 		return "", err
 	}
-	return g.out.String(), nil
+	return peepholeCoreX64(g.out.String(), m), nil
 }
 
 // collectIATThunks finds imported DLL functions whose address is needed by a
@@ -560,6 +565,65 @@ func (g *x64Gen) slotOf(v *core.Value) (int, error) {
 	return off, nil
 }
 
+// emitLoadImm materialises a 64-bit integer constant in reg using the
+// shortest x86-64 encoding available: xor r32,r32 for zero (when flags are not
+// live), mov r32,imm32 for values whose upper 32 bits are zero, and movabs
+// otherwise. Writing a 32-bit register zero-extends into the full 64-bit
+// register, so the result is identical for all non-negative <= 0xffffffff
+// values (including the low-word-only representation of 32-bit integers).
+func (g *x64Gen) emitLoadImm(reg string, val uint64) {
+	if strings.HasPrefix(reg, "xmm") {
+		fmt.Fprintf(&g.out, "\tmov %s, %d\n", reg, int64(val))
+		return
+	}
+	r32 := gpr32Name(reg)
+	if val == 0 {
+		if g.flagsLive {
+			fmt.Fprintf(&g.out, "\tmov %s, 0\n", r32)
+		} else {
+			fmt.Fprintf(&g.out, "\txor %s, %s\n", r32, r32)
+		}
+		return
+	}
+	if val <= math.MaxUint32 {
+		fmt.Fprintf(&g.out, "\tmov %s, %d\n", r32, val)
+		return
+	}
+	fmt.Fprintf(&g.out, "\tmov %s, %d\n", reg, int64(val))
+}
+
+// coreIntConstBits returns the canonical 64-bit register value for an integer
+// constant: 32-bit integers keep only their low 32 bits (the backend's
+// low-word-only representation, zero-extended here), narrower signed values
+// are sign-extended and narrower unsigned values zero-extended, matching
+// canon().
+func coreIntConstBits(v *core.Value) uint64 {
+	bits := 64
+	signed := true
+	if v.Type != nil && v.Type.IsInt() {
+		bits = v.Type.Bits
+		signed = v.Type.Signed
+	}
+	raw := uint64(v.Int)
+	switch bits {
+	case 1:
+		return raw & 1
+	case 8:
+		if signed {
+			return uint64(int64(int8(raw)))
+		}
+		return raw & 0xff
+	case 16:
+		if signed {
+			return uint64(int64(int16(raw)))
+		}
+		return raw & 0xffff
+	case 32:
+		return uint64(uint32(raw))
+	}
+	return raw
+}
+
 func (g *x64Gen) loadVal(v *core.Value, reg string) error {
 	if v == nil {
 		return fmt.Errorf("nil operand")
@@ -586,15 +650,15 @@ func (g *x64Gen) loadVal(v *core.Value, reg string) error {
 		}
 		fmt.Fprintf(&g.out, "\tmov %s, [rbp%d]\n", reg, off)
 	case core.VConstInt:
-		fmt.Fprintf(&g.out, "\tmov %s, %d\n", reg, v.Int)
+		g.emitLoadImm(reg, coreIntConstBits(v))
 	case core.VConstFloat:
 		if v.Type != nil && v.Type.Bits == 32 {
-			fmt.Fprintf(&g.out, "\tmov %s, %d\n", reg, int64(math.Float32bits(float32(v.Float))))
+			g.emitLoadImm(reg, uint64(math.Float32bits(float32(v.Float))))
 		} else {
-			fmt.Fprintf(&g.out, "\tmov %s, %d\n", reg, int64(math.Float64bits(v.Float)))
+			g.emitLoadImm(reg, math.Float64bits(v.Float))
 		}
 	case core.VConstNull:
-		fmt.Fprintf(&g.out, "\tmov %s, 0\n", reg)
+		g.emitLoadImm(reg, 0)
 	case core.VGlobal:
 		if v.Global == nil {
 			return fmt.Errorf("global value without global")
@@ -2603,10 +2667,14 @@ func (g *x64Gen) emitSelect(b *core.Block, in *core.Instr) error {
 	}
 	// mov/lea operand loads preserve the flags; load true first in case it
 	// shares the destination register with the final false value.
-	if err := g.loadVal(in.Args[1], "rcx"); err != nil {
-		return err
+	prevFlagsLive := g.flagsLive
+	g.flagsLive = true
+	err := g.loadVal(in.Args[1], "rcx")
+	if err == nil {
+		err = g.loadVal(in.Args[2], dst)
 	}
-	if err := g.loadVal(in.Args[2], dst); err != nil {
+	g.flagsLive = prevFlagsLive
+	if err != nil {
 		return err
 	}
 	fmt.Fprintf(&g.out, "\tcmov%s %s, rcx\n", cc, dst)
