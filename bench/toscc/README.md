@@ -23,6 +23,51 @@ legacy backend and the new core x64 backend. Expected program results (full
 All three goc configurations (legacy default, legacy `-O2`, and `-core-x64`)
 produce these results on Windows x64.
 
-For native speed measurements the small `main` functions are too short to time
-directly, so the benchmark harness wraps each `main` as `bench_main` and calls
-it a fixed number of times inside a loop.
+## Code size
+
+Measured as PE `.text` section `VirtualSize` (not total file size; PE file size
+is quantized by section/raw alignment). Values are bytes:
+
+| case | old default | old `-O2` | core |
+|---|---:|---:|---:|
+| arith | 638 | 477 | 458 |
+| calls | 745 | 701 | 680 |
+| crc32 | 604 | 404 | 495 |
+| fib | 294 | 184 | 250 |
+| globals | 1019 | 765 | 742 |
+| ifexpr | 1006 | 934 | 1004 |
+| loops | 595 | 291 | 330 |
+| matmul | 997 | 673 | 819 |
+| sieve | 731 | 443 | 487 |
+| sort | 944 | 558 | 650 |
+| spill | 1882 | 1369 | 1177 |
+| unsigned | 606 | 434 | 405 |
+| **total** | **10061** | **7233** | **7497** |
+
+## Speed
+
+Each benchmark `main` is renamed to `bench_main` and called in a repeat loop so
+each configuration runs for several hundred milliseconds to ~1 second, avoiding
+Windows process-startup noise. Timings below are the median of three warm runs
+in milliseconds (smaller is faster). Repeat counts were selected per case from
+rough work estimates so every configuration stays in the 300-650 ms range.
+
+| case | repeat count | old default | old `-O2` | core |
+|---|---:|---:|---:|---:|
+| arith | 48,000,000 | 333 | 311 | 370 |
+| calls | 40,000,000 | 522 | 312 | 426 |
+| crc32 | 600,000 | 459 | 334 | 454 |
+| fib | 1,300 | 375 | 346 | 350 |
+| globals | 10,000,000 | 392 | 326 | 307 |
+| ifexpr | 60,000,000 | 435 | 305 | 629 |
+| loops | 14,000,000 | 645 | 321 | 616 |
+| matmul | 300,000 | 438 | 365 | 339 |
+| sieve | 660,000 | 610 | 311 | 498 |
+| sort | 550,000 | 512 | 304 | 471 |
+| spill | 2,500,000 | 511 | 318 | 307 |
+| unsigned | 72,000,000 | 432 | 304 | 371 |
+
+All three configurations also produced identical scaled exit codes for every
+case. For the scaled wrapper, `main` accumulates `int` return values; on
+`ifexpr`/`loops`/`unsigned` this intentionally wraps on overflow in the same
+way across all three compilers.

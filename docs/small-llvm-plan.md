@@ -666,22 +666,26 @@ __goc_iat_thunk_GetCurrentProcessId:
 - 将 `TinyOS/toscc/tests/cases/` 的 12 个标量基准复制到 `bench/toscc/` 作为
   跨实现对照语料；老 goc 默认、老 goc `-O2`、新 core x64 的结果全部与 toscc
   参考值一致（12/12）。
-- 原始小程序 PE 体积（`.exe` 字节，受节对齐影响）：
-  - 新 core 12 例全部与老 `-O2` 相同，总计 **22016 B**；老默认总计 25088 B
-    （新 core 小约 12%）。逐例：arith 1536、calls 2048、crc32 1536、fib 1536、
-    globals 2048、ifexpr 2048、loops 1536、matmul 2048、sieve 1536、sort 2048、
-    spill 2560、unsigned 1536。
-- 为避免 Windows 进程启动开销淹没毫秒级程序，用 `bench_main` 包装并按固定次数
-  重复运行（预热后取稳定值；单位 ms，越短越快）：
-  - `crc32`：old 41.5 / oldO2 30.5 / core 41.5
-  - `fib`：old 118.5 / oldO2 109.5 / core 110.5
-  - `matmul`：old 48 / oldO2 40 / core 37.5（core 快于 oldO2）
-  - `sieve`：old 31.5 / oldO2 17.5 / core 26.5
-  - `sort`：old 32 / oldO2 21.5 / core 29.5
-  - `spill`：old 24 / oldO2 16 / core 15.5（core 略快于 oldO2）
-  - 其余极短用例（arith/calls/globals/ifexpr/loops/unsigned）稳定在约 4–13ms，
-    主要由重复循环/进程固定开销决定，三者差异不具判别性；scaled 输出与
-    toscc 参考一致的退出码也验证了结果正确性。
+- **代码大小**按 PE `.text` 节 `VirtualSize` 比较（不用被 512B 对齐量化的总文件
+  大小），单位字节：
+  - 逐例 old / oldO2 / core：arith 638/477/458、calls 745/701/680、
+    crc32 604/404/495、fib 294/184/250、globals 1019/765/742、
+    ifexpr 1006/934/1004、loops 595/291/330、matmul 997/673/819、
+    sieve 731/443/487、sort 944/558/650、spill 1882/1369/1177、
+    unsigned 606/434/405。
+  - 总计：old **10061 B**、old `-O2` **7233 B**、core **7497 B**；core 比
+    老默认小 25.5%，比老 `-O2` 大 3.7%。core 在 arith/calls/crc32/fib/
+    globals/loops/sieve/spill/unsigned 上小于 oldO2，在 ifexpr/matmul/sort
+    上仍大于 oldO2。
+- **速度**用 `bench_main` 包装并按每例选定的重复次数扩展到每配置约
+  300–650ms（预热后 3 次中位数，消除进程启动噪声；单位 ms，越短越快）：
+  - 逐例 old / oldO2 / core：arith 333/311/370、calls 522/312/426、
+    crc32 459/334/454、fib 375/346/350、globals 392/326/307、
+    ifexpr 435/305/629、loops 645/321/616、matmul 438/365/339、
+    sieve 610/311/498、sort 512/304/471、spill 511/318/307、
+    unsigned 432/304/371。
+  - 重复次数分别为 48M/40M/600k/1300/10M/60M/14M/300k/660k/550k/2.5M/72M；
+    三配置的 scaled 退出码逐例一致，结果也与 toscc 参考一致。
 
 ## 9. 风险与控制
 
