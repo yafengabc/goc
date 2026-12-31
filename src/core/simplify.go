@@ -1183,6 +1183,25 @@ func foldTrivialPhis(fn *Function, repl map[*Value]*Value, resolve func(*Value) 
 // and the mirrored form where the false edge goes directly to M. It removes
 // conditional branches, phi nodes and the now-empty arm block, reducing code
 // size and enabling a branchless backend select.
+// isDiamondArmInstr reports whether an instruction in a small diamond arm is
+// safe and cheap enough to speculate into the predecessor before selecting the
+// phi result. Trapping/side-effecting operations (loads, stores, calls, div/rem,
+// allocas, volatile) are excluded.
+func isDiamondArmInstr(in *Instr) bool {
+	if in == nil || in.Result == nil || in.Volatile {
+		return false
+	}
+	switch in.Op {
+	case OpAdd, OpSub, OpMul, OpShl, OpLShr, OpAShr, OpAnd, OpOr, OpXor,
+		OpFAdd, OpFSub, OpFMul, OpICmp, OpFCmp,
+		OpTrunc, OpZExt, OpSExt, OpPtrToInt, OpIntToPtr, OpBitCast,
+		OpSIToFP, OpUIToFP, OpFPToSI, OpFPToUI, OpFPExt, OpFPTrunc,
+		OpGEP, OpSelect:
+		return true
+	}
+	return false
+}
+
 func foldDiamondSelect(fn *Function, repl map[*Value]*Value) bool {
 	if fn == nil || len(fn.Blocks) < 3 {
 		return false
@@ -1294,6 +1313,139 @@ func foldDiamondSelect(fn *Function, repl map[*Value]*Value) bool {
 				}
 				fn.Values = kept
 			}
+			return true
+		}
+		// Both arms compute small pure expressions and jump to a common
+		// merge block with phis. Speculate both arms and select the merged
+		// values so later GVN/CSE can factor shared work and the block layout
+		// becomes branchless.
+		tryBoth := func() bool {
+			T, F := term.True, term.False
+			if T == nil || F == nil || T == F || T == b || F == b || T == fn.Entry || F == fn.Entry {
+				return false
+			}
+			fail := false
+			armInstrs := func(arm *Block) []*Instr {
+				if fail || arm == nil || len(arm.Instrs) == 0 {
+					fail = true
+					return nil
+				}
+				if len(cfg.Preds[arm]) != 1 || cfg.Preds[arm][0] != b {
+					fail = true
+					return nil
+				}
+				n := len(arm.Instrs)
+				at := arm.Instrs[n-1]
+				if at == nil || at.Op != OpBr || at.Target == nil || n-1 > 3 {
+					fail = true
+					return nil
+				}
+				for _, in := range arm.Instrs[:n-1] {
+					if !isDiamondArmInstr(in) {
+						fail = true
+						return nil
+					}
+				}
+				return arm.Instrs[:n-1]
+			}
+			rt := armInstrs(T)
+			rf := armInstrs(F)
+			// Both arms must do real work. Converting a one-sided if (empty
+			// else) to a select does not expose shared work and tends to
+			// increase loop code/register pressure.
+			if fail || len(rt) == 0 || len(rf) == 0 || len(rt)+len(rf) > 4 {
+				return false
+			}
+			M := T.Instrs[len(T.Instrs)-1].Target
+			if F.Instrs[len(F.Instrs)-1].Target != M {
+				return false
+			}
+			if M == nil || M == b || M == T || M == F || M == fn.Entry {
+				return false
+			}
+			pm := cfg.Preds[M]
+			if len(pm) != 2 || !((pm[0] == T && pm[1] == F) || (pm[0] == F && pm[1] == T)) {
+				return false
+			}
+			if dt != nil && (!dt.Dominates(b, M) || dt.Dominates(M, b)) {
+				return false
+			}
+			var phis []*Instr
+			for _, in := range M.Instrs {
+				if in == nil || in.Op != OpPhi {
+					break
+				}
+				phis = append(phis, in)
+			}
+			if len(phis) == 0 || len(phis) > 2 {
+				return false
+			}
+			type selInfo struct {
+				phi    *Instr
+				tv, fv *Value
+			}
+			infos := make([]selInfo, 0, len(phis))
+			for _, phi := range phis {
+				if len(phi.Incoming) != 2 {
+					return false
+				}
+				var tv, fv *Value
+				for _, inc := range phi.Incoming {
+					if inc.Block == T {
+						tv = inc.Value
+					} else if inc.Block == F {
+						fv = inc.Value
+					}
+				}
+				if tv == nil || fv == nil {
+					return false
+				}
+				infos = append(infos, selInfo{phi: phi, tv: tv, fv: fv})
+			}
+			selInstrs := make([]*Instr, 0, len(infos))
+			for _, si := range infos {
+				res := fn.newValue(VReg, si.phi.Result.Type, "")
+				sel := &Instr{Op: OpSelect, Args: []*Value{cond, si.tv, si.fv}, Result: res}
+				res.Def = sel
+				res.Block = b
+				repl[si.phi.Result] = res
+				dropped[si.phi.Result] = true
+				selInstrs = append(selInstrs, sel)
+			}
+			termIdx := len(b.Instrs) - 1
+			tail := make([]*Instr, 0, len(rt)+len(rf)+len(selInstrs)+1)
+			for _, in := range rt {
+				in.Result.Block = b
+				tail = append(tail, in)
+			}
+			for _, in := range rf {
+				in.Result.Block = b
+				tail = append(tail, in)
+			}
+			tail = append(tail, selInstrs...)
+			tail = append(tail, term)
+			b.Instrs = append(b.Instrs[:termIdx], tail...)
+			// Arms become unreachable single-terminator blocks; CFG cleanup
+			// removes them.
+			T.Instrs = T.Instrs[len(rt):]
+			F.Instrs = F.Instrs[len(rf):]
+			M.Instrs = M.Instrs[len(phis):]
+			term.Op = OpBr
+			term.Args = nil
+			term.Target = M
+			term.True, term.False = nil, nil
+			if len(dropped) > 0 {
+				kept := fn.Values[:0]
+				for _, v := range fn.Values {
+					if v != nil && !dropped[v] {
+						kept = append(kept, v)
+					}
+				}
+				fn.Values = kept
+			}
+			return true
+		}
+		if tryBoth() {
 			return true
 		}
 		// False arm is an empty block jumping to the direct true target M.

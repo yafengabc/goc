@@ -721,15 +721,23 @@ func TestSimplifyConditionsGVNAndDCE(t *testing.T) {
 	if got := countOps(fn, OpAdd); got != 1 {
 		t.Errorf("duplicate add survived GVN: %d\n%s", got, fn.Dump())
 	}
-	// condbr must now branch directly on the original i1 comparison.
-	var condbr *Instr
+	// The condition must now use the original i1 comparison, either directly
+	// in a condbr or in a select after diamond if-conversion.
+	var condbr, sel *Instr
 	for _, in := range fn.Entry.Instrs {
 		if in.Op == OpCondBr {
 			condbr = in
 		}
+		if in.Op == OpSelect {
+			sel = in
+		}
 	}
-	if condbr == nil || len(condbr.Args) != 1 || condbr.Args[0] != cmp {
-		t.Errorf("condbr did not fold to original i1 comparison: %v\n%s", condbr, fn.Dump())
+	if condbr != nil {
+		if len(condbr.Args) != 1 || condbr.Args[0] != cmp {
+			t.Errorf("condbr did not fold to original i1 comparison: %v\n%s", condbr, fn.Dump())
+		}
+	} else if sel == nil || len(sel.Args) != 3 || sel.Args[0] != cmp {
+		t.Errorf("neither condbr nor select uses original i1 comparison: %v\n%s", sel, fn.Dump())
 	}
 	if err := m.Verify(); err != nil {
 		t.Fatalf("post-verify: %v", err)
@@ -1320,6 +1328,49 @@ func TestSimplifyDiamondSelect(t *testing.T) {
 	}
 	if fn.BlockByName("arm") != nil {
 		t.Fatalf("empty arm block survived:\n%s", fn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
+func TestSimplifyDiamondBothArmsIfConvert(t *testing.T) {
+	m := NewModule("diamond2", X86_64Windows())
+	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{I32, I1}, false), []string{"x", "c"})
+	x, c := fn.Params[0], fn.Params[1]
+	thenB := fn.NewBlock("then")
+	elseB := fn.NewBlock("else")
+	merge := fn.NewBlock("merge")
+	b := NewBuilder(fn)
+	b.CondBr(c, thenB, elseB)
+	b.SetBlock(thenB)
+	tv := b.Add(x, b.ConstInt(1, I32))
+	b.Br(merge)
+	b.SetBlock(elseB)
+	fv := b.Sub(x, b.ConstInt(1, I32))
+	b.Br(merge)
+	b.SetBlock(merge)
+	phi := b.Phi(I32)
+	b.AddIncoming(phi, thenB, tv)
+	b.AddIncoming(phi, elseB, fv)
+	b.Ret(phi.Result)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	if n := countOps(fn, OpPhi); n != 0 {
+		t.Fatalf("merge phi survived: %d\n%s", n, fn.Dump())
+	}
+	if n := countOps(fn, OpSelect); n != 1 {
+		t.Fatalf("expected one select, got %d\n%s", n, fn.Dump())
+	}
+	if n := countOps(fn, OpCondBr); n != 0 {
+		t.Fatalf("diamond branch survived: %d\n%s", n, fn.Dump())
+	}
+	if fn.BlockByName("then") != nil || fn.BlockByName("else") != nil {
+		t.Fatalf("empty diamond arms survived:\n%s", fn.Dump())
 	}
 	if err := m.Verify(); err != nil {
 		t.Fatalf("post-verify: %v", err)
