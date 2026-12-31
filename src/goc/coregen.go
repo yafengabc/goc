@@ -271,6 +271,9 @@ func (cg *coreGen) convertType(t *frontend.Type) (*core.Type, error) {
 			if m == nil {
 				return nil, fmt.Errorf("nil aggregate member")
 			}
+			if m.AnonBase != nil {
+				continue // promoted alias; storage lives in the anonymous shell
+			}
 			ft, err := cg.convertType(m.Type)
 			if err != nil {
 				return nil, fmt.Errorf("aggregate member %s: %w", m.Name, err)
@@ -571,6 +574,23 @@ func (cg *coreGen) constAggregateInit(typ *frontend.Type, bi *frontend.BraceInit
 	return raw, relocs, nil
 }
 
+func (cg *coreGen) coreFieldOffsetPath(ct *core.Type, path []int) (int64, *core.Type, error) {
+	var off int64
+	cur := ct
+	for _, idx := range path {
+		if cur == nil || cur.Kind != core.StructKind || idx < 0 || idx >= len(cur.Fields) {
+			return 0, nil, fmt.Errorf("core member path index %d out of range", idx)
+		}
+		lay, err := cg.ti.LayoutStruct(cur)
+		if err != nil {
+			return 0, nil, err
+		}
+		off += lay.Offsets[idx]
+		cur = cur.Fields[idx].Type
+	}
+	return off, cur, nil
+}
+
 func (cg *coreGen) writeConstObjectBytes(ct *core.Type, ft *frontend.Type, e frontend.Expr, raw []byte, off int64, relocs *[]core.GlobalReloc) error {
 	if bi, ok := e.(*frontend.BraceInit); ok {
 		switch ft.Kind {
@@ -611,25 +631,37 @@ func (cg *coreGen) writeConstObjectBytes(ct *core.Type, ft *frontend.Type, e fro
 			}
 			return nil
 		case frontend.KStruct:
-			lay, err := cg.ti.LayoutStruct(ct)
-			if err != nil {
-				return err
-			}
+			visible := visibleMembers(ft)
 			for i, el := range bi.Elems {
 				if el.DesigIdx >= 0 {
 					return fmt.Errorf("array designator \"[%d] =\" is only valid in an array initializer", el.DesigIdx)
 				}
-				idx := i
+				var m *frontend.Member
+				var path []int
+				var err error
 				if el.Desig != "" {
-					idx = frontend.MemberIndex(ft, el.Desig)
-					if idx < 0 {
+					path, m, err = memberPath(ft, el.Desig)
+					if err != nil {
 						return fmt.Errorf("struct has no member %q", el.Desig)
 					}
+				} else {
+					if i >= len(visible) {
+						continue
+					}
+					m = visible[i]
+					path, err = memberPathForDecl(ft, m)
+					if err != nil {
+						return err
+					}
 				}
-				if idx < 0 || idx >= len(ft.Members) {
-					continue
+				if m.BitWidth > 0 {
+					return fmt.Errorf("bit-field in global aggregate initializer is not implemented")
 				}
-				if err := cg.writeConstObjectBytes(ct.Fields[idx].Type, ft.Members[idx].Type, el.E, raw, off+lay.Offsets[idx], relocs); err != nil {
+				fieldOff, fct, err := cg.coreFieldOffsetPath(ct, path)
+				if err != nil {
+					return err
+				}
+				if err := cg.writeConstObjectBytes(fct, m.Type, el.E, raw, off+fieldOff, relocs); err != nil {
 					return err
 				}
 			}
@@ -645,17 +677,33 @@ func (cg *coreGen) writeConstObjectBytes(ct *core.Type, ft *frontend.Type, e fro
 			if el.DesigIdx >= 0 {
 				return fmt.Errorf("array designator \"[%d] =\" is only valid in an array initializer", el.DesigIdx)
 			}
-			idx := 0
+			var m *frontend.Member
+			var path []int
+			var err error
 			if el.Desig != "" {
-				idx = frontend.MemberIndex(ft, el.Desig)
-				if idx < 0 {
+				path, m, err = memberPath(ft, el.Desig)
+				if err != nil {
 					return fmt.Errorf("union has no member %q", el.Desig)
 				}
+			} else {
+				visible := visibleMembers(ft)
+				if len(visible) == 0 {
+					return nil
+				}
+				m = visible[0]
+				path, err = memberPathForDecl(ft, m)
+				if err != nil {
+					return err
+				}
 			}
-			if idx >= len(ft.Members) {
-				return nil
+			if m.BitWidth > 0 {
+				return fmt.Errorf("bit-field in global aggregate initializer is not implemented")
 			}
-			return cg.writeConstObjectBytes(ct.Fields[idx].Type, ft.Members[idx].Type, el.E, raw, off, relocs)
+			fieldOff, fct, err := cg.coreFieldOffsetPath(ct, path)
+			if err != nil {
+				return err
+			}
+			return cg.writeConstObjectBytes(fct, m.Type, el.E, raw, off+fieldOff, relocs)
 		default:
 			return fmt.Errorf("braced initializer for scalar type %s", ft)
 		}

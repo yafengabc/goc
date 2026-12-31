@@ -751,6 +751,32 @@ int main(void) {
 	}
 }
 
+func TestCoreGenAnonymousMembers(t *testing.T) {
+	src := `
+struct Outer {
+    int tag;
+    struct { int x; int y; };
+    union { int u; double d; };
+};
+struct Outer go = {.tag = 1, .x = 2, .y = 3, .u = 42};
+int main(void) {
+    struct Outer o = {.tag = 7, .x = 10, .y = 20, .u = 5};
+    o.x += 1;
+    struct Outer copy = o;
+    return go.x + go.y + o.tag + o.x + o.y + o.u + copy.x;
+}`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`global @go : @Outer`,
+		`alloca @Outer`,
+		`gep `,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+}
+
 func TestCoreGenExternalImportLibrary(t *testing.T) {
 	src := `
 extern int GetCurrentProcessId(void), kernel32;

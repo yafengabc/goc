@@ -590,15 +590,13 @@ func (fg *funcGen) evalLValue(e frontend.Expr) (*core.Value, *frontend.Type, err
 		if err != nil {
 			return nil, nil, err
 		}
-		idx := frontend.MemberIndex(st, x.Name)
-		if idx < 0 {
-			return nil, nil, fmt.Errorf("struct has no member %q", x.Name)
+		addr, m, err := fg.memberFieldAddr(baseAddr, st, x.Name)
+		if err != nil {
+			return nil, nil, err
 		}
-		m := st.Members[idx]
 		if m.BitWidth > 0 {
 			return nil, nil, fmt.Errorf("cannot take the address of bit-field %q", x.Name)
 		}
-		addr := fg.structFieldAddr(baseAddr, idx)
 		if addr == nil {
 			return nil, nil, fg.b.Err()
 		}
@@ -827,8 +825,10 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 				if err != nil {
 					return nil, nil, err
 				}
-				idx := frontend.MemberIndex(st, me.Name)
-				faddr := fg.structFieldAddr(baseAddr, idx)
+				faddr, _, err := fg.memberFieldAddr(baseAddr, st, me.Name)
+				if err != nil {
+					return nil, nil, err
+				}
 				old, ot, err := fg.readBitField(faddr, m)
 				if err != nil {
 					return nil, nil, err
@@ -945,12 +945,10 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 		if err != nil {
 			return nil, nil, err
 		}
-		idx := frontend.MemberIndex(st, x.Name)
-		if idx < 0 {
-			return nil, nil, fmt.Errorf("struct has no member %q", x.Name)
+		faddr, m, err := fg.memberFieldAddr(baseAddr, st, x.Name)
+		if err != nil {
+			return nil, nil, err
 		}
-		m := st.Members[idx]
-		faddr := fg.structFieldAddr(baseAddr, idx)
 		if m.BitWidth > 0 {
 			return fg.readBitField(faddr, m)
 		}
@@ -990,8 +988,10 @@ func (fg *funcGen) evalAssign(lhs, rhs frontend.Expr, op string, wantValue bool)
 			if err != nil {
 				return nil, nil, err
 			}
-			idx := frontend.MemberIndex(st, me.Name)
-			faddr := fg.structFieldAddr(baseAddr, idx)
+			faddr, _, err := fg.memberFieldAddr(baseAddr, st, me.Name)
+			if err != nil {
+				return nil, nil, err
+			}
 			if op == "" {
 				rv, rt, err := fg.evalExpr(rhs)
 				if err != nil {

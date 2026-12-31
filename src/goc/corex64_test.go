@@ -859,6 +859,28 @@ int main(void) {
 	}
 }
 
+func TestCoreX64AnonymousMembers(t *testing.T) {
+	src := `
+struct Outer {
+    int tag;
+    struct { int x; int y; };
+    union { int u; double d; };
+};
+struct Outer go = {.tag = 1, .x = 2, .y = 3, .u = 42};
+int main(void) {
+    struct Outer o = {.tag = 7, .x = 10, .y = 20, .u = 5};
+    o.x += 1;
+    struct Outer copy = o;
+    return go.x + go.y + o.tag + o.x + o.y + o.u + copy.x;
+}`
+	coreRunExit(t, src, 59)
+	if runtime.GOOS == "windows" {
+		if got := linkCoreObjectsAndExit(t, src); got != 59 {
+			t.Fatalf("object anonymous-member exit = %d, want 59", got)
+		}
+	}
+}
+
 func TestCoreX64WideStrings(t *testing.T) {
 	src := `
 unsigned short *wp = L"hi";

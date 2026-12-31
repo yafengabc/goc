@@ -388,8 +388,8 @@ __goc_iat_thunk_GetCurrentProcessId:
   （支持第一个成员默认、`.member =` 指定成员）、union 内嵌 struct/数组/浮点字段；
   零初始化全局/static union 进入 `.bss`；union 字节位型在不同成员间按原始字节读写
   （`a.f = 1.0f; a.u == 0x3f800000` 验证通过）。
-- 仍明确限制：匿名成员提升仍不支持；全局 union 花括号常量初始化、union 整体拷贝
-  赋值和按值参数/返回见后续章节。
+- 匿名成员提升见后续章节；全局 union 花括号常量初始化、union 整体拷贝赋值和按值
+  参数/返回也见后续章节。
 - 测试：core union 布局/打印/类型区分；coregen IR 全局 union 和 struct 内嵌 union；
   x64 在 PE 可执行与 COFF 对象路径运行 union 成员重解释、局部/全局/指针访问及
   struct 内嵌 union 初始化。
@@ -466,6 +466,17 @@ __goc_iat_thunk_GetCurrentProcessId:
 - 测试：coregen 校验 `*u16` 指针、`[N x u16]` 字节序列（如 `L"hi"` ->
   `[104, 0, 105, 0, 0, 0]`）、struct 内宽字符串；x64 在 PE 可执行与 COFF 对象路径
   实际运行全局/static/局部宽字符串与 NUL 终止，退出码 850。
+
+## M2 C 语言特性：匿名 struct/union 成员提升
+
+- `coregen.convertType` 跳过前端 `AnonBase != nil` 的提升别名，只把匿名 shell 本身
+  作为实际字段纳入 core 结构体布局；core `TargetInfo` 布局与前端匿名 shell 对齐。
+- `memberPath` / `memberPathForDecl` 把提升成员名解析为“匿名 shell 字段索引 + 内部
+  字段路径”，核心字段索引压缩掉前端交错的提升别名；成员访问、位域访问、零初始化、
+  局部/全局花括号初始化及常量聚合字节展开都通过该路径定位。
+- 测试：匿名 struct + 匿名 union 嵌套结构，使用 `.x/.y/.u` 指定初始化、局部/全局
+  初值、整体拷贝和字段修改；coregen 校验 IR，x64 在 PE 可执行与 COFF 对象路径运行
+  并得到 59。
 
 ## 9. 风险与控制
 

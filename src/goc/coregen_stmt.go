@@ -233,6 +233,69 @@ func (fg *funcGen) structFieldAddr(addr *core.Value, idx int) *core.Value {
 	return fg.b.GEP(addr, zero, fi)
 }
 
+// coreMemberIndex maps a frontend member-list index to its compressed core
+// field index (coregen omits promoted AnonBase aliases, while the frontend
+// interleaves them after each anonymous shell).
+func coreMemberIndex(st *frontend.Type, frontendIdx int) int {
+	n := 0
+	for i := 0; i < frontendIdx && i < len(st.Members); i++ {
+		if st.Members[i] != nil && st.Members[i].AnonBase == nil {
+			n++
+		}
+	}
+	return n
+}
+
+// memberPath resolves a member name to the sequence of actual core field
+// indices, descending through anonymous struct/union shells for promoted
+// members. Direct members produce a one-element path.
+func memberPath(st *frontend.Type, name string) ([]int, *frontend.Member, error) {
+	if st == nil || (st.Kind != frontend.KStruct && st.Kind != frontend.KUnion) {
+		return nil, nil, fmt.Errorf("member lookup on non-struct/union")
+	}
+	for i, m := range st.Members {
+		if m != nil && m.AnonBase == nil && m.Name == name {
+			return []int{coreMemberIndex(st, i)}, m, nil
+		}
+	}
+	idx := frontend.MemberIndex(st, name)
+	if idx < 0 {
+		return nil, nil, fmt.Errorf("struct/union has no member %q", name)
+	}
+	target := st.Members[idx]
+	if target.AnonBase == nil {
+		return []int{coreMemberIndex(st, idx)}, target, nil
+	}
+	// Promoted member: find the anonymous shell member it belongs to, then
+	// resolve the same name inside that shell type.
+	for i, shell := range st.Members {
+		if shell == target.AnonBase {
+			sub, subM, err := memberPath(shell.Type, name)
+			if err != nil {
+				return nil, nil, err
+			}
+			return append([]int{coreMemberIndex(st, i)}, sub...), subM, nil
+		}
+	}
+	return nil, nil, fmt.Errorf("internal: promoted member %q has no shell", name)
+}
+
+func (fg *funcGen) structFieldAddrPath(addr *core.Value, path []int) *core.Value {
+	cur := addr
+	for _, idx := range path {
+		cur = fg.structFieldAddr(cur, idx)
+	}
+	return cur
+}
+
+func (fg *funcGen) memberFieldAddr(base *core.Value, st *frontend.Type, name string) (*core.Value, *frontend.Member, error) {
+	path, m, err := memberPath(st, name)
+	if err != nil {
+		return nil, nil, err
+	}
+	return fg.structFieldAddrPath(base, path), m, nil
+}
+
 // zeroTypedObject zeroes a local object of scalar, array, or struct type by
 // issuing stores to every scalar leaf.
 // emitAggregateCopy copies ct's object bytes from srcAddr to dstAddr. The
@@ -304,18 +367,24 @@ func (fg *funcGen) zeroTypedObject(addr *core.Value, typ *frontend.Type) error {
 	case frontend.KArr:
 		return fg.zeroArray(addr, typ)
 	case frontend.KStruct, frontend.KUnion:
-		for i, m := range typ.Members {
+		coreIdx := 0
+		for _, m := range typ.Members {
 			if m == nil {
 				return fmt.Errorf("nil aggregate member")
 			}
+			if m.AnonBase != nil {
+				continue // promoted alias: storage is the anonymous shell
+			}
 			// Zero-width unnamed bit-field is only an alignment marker and has
-			// no storage of its own.
+			// no storage of its own (but still occupies a core Field slot).
 			if m.BitWidth == 0 && m.Name == "" && m.Type != nil && m.Type.Kind != frontend.KStruct && m.Type.Kind != frontend.KUnion {
+				coreIdx++
 				continue
 			}
-			if err := fg.zeroTypedObject(fg.structFieldAddr(addr, i), m.Type); err != nil {
+			if err := fg.zeroTypedObject(fg.structFieldAddr(addr, coreIdx), m.Type); err != nil {
 				return err
 			}
+			coreIdx++
 		}
 		return nil
 	default:
@@ -342,10 +411,43 @@ func (fg *funcGen) emitStructBraceInit(addr *core.Value, typ *frontend.Type, bi 
 	return fg.writeStructBraceElems(addr, typ, bi)
 }
 
+// visibleMembers lists the members that consume positional brace initializers:
+// anonymous aggregate shells are skipped, while their promoted members remain.
+func visibleMembers(t *frontend.Type) []*frontend.Member {
+	out := make([]*frontend.Member, 0, len(t.Members))
+	for _, m := range t.Members {
+		if m == nil {
+			continue
+		}
+		if m.Name == "" && m.Type != nil && (m.Type.Kind == frontend.KStruct || m.Type.Kind == frontend.KUnion) {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
+}
+
+func memberPathForDecl(st *frontend.Type, m *frontend.Member) ([]int, error) {
+	if m == nil {
+		return nil, fmt.Errorf("nil member")
+	}
+	if m.AnonBase == nil {
+		for i, x := range st.Members {
+			if x == m {
+				return []int{coreMemberIndex(st, i)}, nil
+			}
+		}
+		return nil, fmt.Errorf("member %q not found in aggregate", m.Name)
+	}
+	path, _, err := memberPath(st, m.Name)
+	return path, err
+}
+
 func (fg *funcGen) writeStructBraceElems(addr *core.Value, typ *frontend.Type, bi *frontend.BraceInit) error {
 	if bi == nil {
 		return nil
 	}
+	visible := visibleMembers(typ)
 	if typ.Kind == frontend.KUnion {
 		if len(bi.Elems) == 0 {
 			return nil
@@ -357,41 +459,55 @@ func (fg *funcGen) writeStructBraceElems(addr *core.Value, typ *frontend.Type, b
 		if el.DesigIdx >= 0 {
 			return fmt.Errorf("array designator \"[%d] =\" is only valid in an array initializer", el.DesigIdx)
 		}
-		idx := 0
+		var m *frontend.Member
+		var path []int
+		var err error
 		if el.Desig != "" {
-			idx = frontend.MemberIndex(typ, el.Desig)
-			if idx < 0 {
+			path, m, err = memberPath(typ, el.Desig)
+			if err != nil {
 				return fmt.Errorf("union has no member %q", el.Desig)
 			}
+		} else {
+			if len(visible) == 0 {
+				return nil
+			}
+			m = visible[0]
+			path, err = memberPathForDecl(typ, m)
+			if err != nil {
+				return err
+			}
 		}
-		if idx >= len(typ.Members) {
-			return nil
-		}
-		m := typ.Members[idx]
-		if m == nil || m.BitWidth > 0 {
+		if m.BitWidth > 0 {
 			return fmt.Errorf("bit-field aggregate members are not implemented in M1")
 		}
-		return fg.writeAggregateFieldInit(fg.structFieldAddr(addr, idx), m.Type, el.E)
+		return fg.writeAggregateFieldInit(fg.structFieldAddrPath(addr, path), m.Type, el.E)
 	}
 	for i, el := range bi.Elems {
 		if el.DesigIdx >= 0 {
 			return fmt.Errorf("array designator \"[%d] =\" is only valid in an array initializer", el.DesigIdx)
 		}
-		idx := i
+		var m *frontend.Member
+		var path []int
+		var err error
 		if el.Desig != "" {
-			idx = frontend.MemberIndex(typ, el.Desig)
-			if idx < 0 {
+			path, m, err = memberPath(typ, el.Desig)
+			if err != nil {
 				return fmt.Errorf("struct has no member %q", el.Desig)
 			}
+		} else {
+			if i >= len(visible) {
+				continue
+			}
+			m = visible[i]
+			path, err = memberPathForDecl(typ, m)
+			if err != nil {
+				return err
+			}
 		}
-		if idx < 0 || idx >= len(typ.Members) {
-			continue
-		}
-		m := typ.Members[idx]
-		if m == nil || m.BitWidth > 0 {
+		if m.BitWidth > 0 {
 			return fmt.Errorf("bit-field aggregate members are not implemented in M1")
 		}
-		if err := fg.writeAggregateFieldInit(fg.structFieldAddr(addr, idx), m.Type, el.E); err != nil {
+		if err := fg.writeAggregateFieldInit(fg.structFieldAddrPath(addr, path), m.Type, el.E); err != nil {
 			return err
 		}
 	}
