@@ -1599,6 +1599,38 @@ int main(void) { return sum_pair(9); }`)
 	}
 }
 
+func TestCoreX64FusedSelectCompareLiveness(t *testing.T) {
+	m := core.NewModule("fusedsel", core.X86_64Windows())
+	id, _ := m.NewFunction("id", core.FuncOf(core.I32, []*core.Type{core.I32}, false), []string{"v"})
+	bi := core.NewBuilder(id)
+	bi.Ret(id.Params[0])
+
+	f, _ := m.NewFunction("f", core.FuncOf(core.I32, []*core.Type{core.I32, core.I32, core.I32}, false), []string{"x", "y", "z"})
+	bf := core.NewBuilder(f)
+	x, y, z := f.Params[0], f.Params[1], f.Params[2]
+	bit := bf.And(x, bf.ConstInt(1, core.I32))
+	cond := bf.ICmp(core.CmpNe, bit, bf.ConstInt(0, core.I32))
+	h := bf.Call(id, y)
+	p := bf.Add(h, z)
+	q := bf.Sub(h, bf.ConstInt(1, core.I32))
+	sel := bf.Select(cond, p, q)
+	bf.Ret(sel)
+
+	mainFn, _ := m.NewFunction("main", core.FuncOf(core.I32, nil, false), nil)
+	bm := core.NewBuilder(mainFn)
+	bm.Ret(bm.Call(f, bm.ConstInt(5, core.I32), bm.ConstInt(10, core.I32), bm.ConstInt(3, core.I32)))
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	asm, err := EmitCoreX64(m)
+	if err != nil {
+		t.Fatalf("EmitCoreX64: %v", err)
+	}
+	if got := assembleAndExitCode(t, asm); got != 13 {
+		t.Fatalf("exit = %d, want 13\n%s", got, asm)
+	}
+}
+
 func TestCoreX64ExternalImportCall(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Win32 import execution is Windows-only")

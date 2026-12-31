@@ -132,6 +132,48 @@ func allocateCoreRegisters(fn *core.Function) *coreRegAllocResult {
 	}
 	fnVariadic := fn.Type != nil && fn.Type.Variadic
 
+	// The x64 backend fuses an i1 comparison that is used only by a select
+	// into the select's cmov (see icmpForSelect). The compare instruction is
+	// not emitted, so its operands must stay live until the select itself.
+	// Mirror the backend's use-count/fusion criteria exactly here so liveness,
+	// call crossing, interference and spill costs all account for those late
+	// uses.
+	useCount := map[*core.Value]int{}
+	for _, b := range fn.Blocks {
+		for _, in := range b.Instrs {
+			if in == nil {
+				continue
+			}
+			for _, a := range in.Args {
+				if a != nil {
+					useCount[a]++
+				}
+			}
+			if in.Indirect != nil {
+				useCount[in.Indirect]++
+			}
+			for _, inc := range in.Incoming {
+				if inc.Value != nil {
+					useCount[inc.Value]++
+				}
+			}
+		}
+	}
+	fusedCmp := map[*core.Instr]*core.Instr{}
+	for _, b := range fn.Blocks {
+		for _, in := range b.Instrs {
+			if in == nil || in.Op != core.OpSelect || len(in.Args) != 3 || in.Args[0] == nil {
+				continue
+			}
+			cond := in.Args[0]
+			if cond.Def == nil || cond.Def.Op != core.OpICmp || cond.Block != b ||
+				len(cond.Def.Args) != 2 || useCount[cond] != 1 {
+				continue
+			}
+			fusedCmp[in] = cond.Def
+		}
+	}
+
 	operandIDs := func(in *core.Instr) []int {
 		if in == nil {
 			return nil
@@ -148,6 +190,16 @@ func allocateCoreRegisters(fn *core.Function) *coreRegAllocResult {
 		if in.Indirect != nil {
 			if id, ok := idx[in.Indirect]; ok {
 				out = append(out, id)
+			}
+		}
+		if cmp := fusedCmp[in]; cmp != nil {
+			for _, a := range cmp.Args {
+				if a == nil {
+					continue
+				}
+				if id, ok := idx[a]; ok {
+					out = append(out, id)
+				}
 			}
 		}
 		return out
