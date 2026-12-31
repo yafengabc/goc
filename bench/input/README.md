@@ -25,9 +25,9 @@ whole benchmark:
 
 | case | .text clang | .text core | speed clang | speed core | core/clang speed |
 |---|---:|---:|---:|---:|---:|
-| array_sum | 160 | 239 | 188 ms | 328 ms | 1.74x |
-| sort_input | 608 | 369 | 162 ms | 236 ms | 1.46x |
-| calls_input | 128 | 182 | 239 ms | 371 ms | 1.55x |
+| array_sum | 160 | 219 | 187 ms | 239 ms | 1.28x |
+| sort_input | 608 | 351 | 161 ms | 188 ms | 1.17x |
+| calls_input | 128 | 159 | 239 ms | 370 ms | 1.55x |
 
 `sort_input` is smaller in core already, but still slower in speed (clang
 vectorizes/optimizes the initialization and final sum loops). These cases are a

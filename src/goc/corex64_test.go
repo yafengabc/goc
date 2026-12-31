@@ -1602,6 +1602,53 @@ int main(void) { return sum_pair(9); }`)
 	}
 }
 
+func TestCoreX64I32LowWordRepresentation(t *testing.T) {
+	coreRunExit(t, `
+int neg_value(void) { return -7; }
+int main(void) {
+    int a;
+    int b;
+    int s1;
+    int s2;
+    int s3;
+    int q;
+    int r;
+    unsigned int ua;
+    unsigned int ub;
+    unsigned int ur;
+    unsigned long long z;
+    long long e;
+    int sw;
+    int arr[4];
+    int negidx;
+    int ok;
+    a = neg_value();
+    b = 3;
+    s1 = a < b;
+    s2 = a > b;
+    ua = (unsigned int)a;
+    ub = (unsigned int)b;
+    s3 = ua > ub;
+    q = a / b;
+    r = a % b;
+    ur = ua % ub;
+    e = (long long)a;
+    z = (unsigned long long)ua;
+    sw = 0;
+    switch (a) {
+    case -7: sw = 10; break;
+    case 7: sw = 20; break;
+    default: sw = 30; break;
+    }
+    arr[0] = 10; arr[1] = 20; arr[2] = 30; arr[3] = 40;
+    negidx = (arr + 2)[-1];
+    ok = (s1 == 1) && (s2 == 0) && (s3 == 1) && (q == -2) && (r == -1) &&
+         (ur == 0) && (e == -7) && (z == 4294967289ULL) && (sw == 10) &&
+         (negidx == 20);
+    return ok ? 42 : 1;
+}`, 42)
+}
+
 func TestCoreX64FixedCallArea(t *testing.T) {
 	asm := coreAsmFor(t, `
 int f(int n) {
@@ -1640,13 +1687,13 @@ func TestCoreX64DirectALUReusesSecondOperand(t *testing.T) {
 		t.Fatalf("u32 add reuse emitted %q", got)
 	}
 
-	// i32 subtraction with dst holding the subtrahend uses neg+add and a
-	// single sign-extension, with no capture moves through rax.
+	// i32 subtraction with dst holding the subtrahend uses neg+add and no
+	// capture moves through rax; 32-bit representation needs no movsxd.
 	i0 := &core.Value{Kind: core.VReg, Type: core.I32}
 	i1 := &core.Value{Kind: core.VReg, Type: core.I32}
 	got = emit(core.OpSub, core.I32, []*core.Value{i0, i1}, map[*core.Value]string{i0: "r9", i1: "r8"})
 	if !strings.Contains(got, "\tneg r8d\n") || !strings.Contains(got, "\tadd r8d, r9d\n") ||
-		!strings.Contains(got, "\tmovsxd r8, r8d\n") || strings.Contains(got, "rax") {
+		strings.Contains(got, "movsxd") || strings.Contains(got, "rax") {
 		t.Fatalf("i32 reversed sub emitted %q", got)
 	}
 

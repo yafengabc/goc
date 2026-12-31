@@ -793,8 +793,10 @@ func (g *x64Gen) memAddress(v *core.Value, scratch string) (string, error) {
 }
 
 // canon extends/truncates the low bits of rax to the canonical 64-bit
-// representation of integer type t: signed values sign-extended, unsigned
-// values zero-extended. This is what keeps casts/comparisons/division simple.
+// representation of narrow (<32-bit) integers: signed values sign-extended,
+// unsigned values zero-extended. 32-bit integers use a low-word-only
+// representation (high 32 bits ignored) and 64-bit values are already full
+// width, so this is only needed for narrower integer types.
 func (g *x64Gen) canon(t *core.Type) {
 	if t == nil || !t.IsInt() {
 		return
@@ -1017,22 +1019,42 @@ func (g *x64Gen) blockLabel(fn *core.Function, b *core.Block) string {
 	return fmt.Sprintf(".L%s_b%d", g.fnPrefix, b.Index)
 }
 
-// cmpRegImmLine returns the instruction that sets flags for comparing reg
-// against imm. Comparing against zero is encoded as test reg,reg, which sets
-// the same ZF/SF/CF/OF flags on x86-64 in one byte less.
-func cmpRegImmLine(reg string, imm int64) string {
-	if imm == 0 {
-		return fmt.Sprintf("\ttest %s, %s\n", reg, reg)
+// gpr32Name maps a 64-bit GPR name to its 32-bit low-word name, including the
+// fixed scratch registers rax/rcx/rdx that are not in gpr32Names.
+func gpr32Name(r64 string) string {
+	switch r64 {
+	case "rax":
+		return "eax"
+	case "rcx":
+		return "ecx"
+	case "rdx":
+		return "edx"
+	case "rsp":
+		return "esp"
+	case "rbp":
+		return "ebp"
 	}
-	return fmt.Sprintf("\tcmp %s, %d\n", reg, imm)
+	if r, ok := gpr32Names[r64]; ok {
+		return r
+	}
+	return r64
 }
 
+// emitCmpRegImm compares reg against imm; zero is encoded as test reg,reg,
+// which sets the same ZF/SF/CF/OF flags in one byte less.
 func (g *x64Gen) emitCmpRegImm(reg string, imm int64) {
 	if imm == 0 {
 		fmt.Fprintf(&g.out, "\ttest %s, %s\n", reg, reg)
 		return
 	}
 	fmt.Fprintf(&g.out, "\tcmp %s, %d\n", reg, imm)
+}
+
+func (g *x64Gen) emitCmpRegImmW(reg string, imm int64, width32 bool) {
+	if width32 {
+		reg = gpr32Name(reg)
+	}
+	g.emitCmpRegImm(reg, imm)
 }
 
 func (g *x64Gen) fusedICmpForTerm(b *core.Block, in *core.Instr) *core.Instr {
@@ -1094,33 +1116,8 @@ func (g *x64Gen) blockStartsWithPhi(b *core.Block) bool {
 }
 
 func (g *x64Gen) emitFusedICmpCondBr(fn *core.Function, b *core.Block, term, cmp *core.Instr) error {
-	r0 := g.gprOf(cmp.Args[0])
-	r1 := g.gprOf(cmp.Args[1])
-	imm, hasImm := g.immOperand(cmp.Args[1])
-	var cmpLine string
-	switch {
-	case r0 != "" && hasImm:
-		cmpLine = cmpRegImmLine(r0, imm)
-	case r0 != "" && r1 != "":
-		cmpLine = fmt.Sprintf("\tcmp %s, %s\n", r0, r1)
-	case r0 != "":
-		if err := g.loadVal(cmp.Args[1], "rcx"); err != nil {
-			return err
-		}
-		cmpLine = fmt.Sprintf("\tcmp %s, rcx\n", r0)
-	case hasImm:
-		if err := g.loadVal(cmp.Args[0], "rax"); err != nil {
-			return err
-		}
-		cmpLine = cmpRegImmLine("rax", imm)
-	default:
-		if err := g.loadVal(cmp.Args[0], "rax"); err != nil {
-			return err
-		}
-		if err := g.loadVal(cmp.Args[1], "rcx"); err != nil {
-			return err
-		}
-		cmpLine = "\tcmp rax, rcx\n"
+	if err := g.emitCmpFlags(cmp.Args[0], cmp.Args[1]); err != nil {
+		return err
 	}
 	var jcc string
 	switch cmp.Pred {
@@ -1147,7 +1144,6 @@ func (g *x64Gen) emitFusedICmpCondBr(fn *core.Function, b *core.Block, term, cmp
 	default:
 		return fmt.Errorf("unsupported integer predicate %s", cmp.Pred)
 	}
-	g.out.WriteString(cmpLine)
 	truePhi := g.blockStartsWithPhi(term.True)
 	falsePhi := g.blockStartsWithPhi(term.False)
 	trueNext := g.isNextBlock(term.True)
@@ -1422,31 +1418,6 @@ func gprNameForWidth(r64 string, bits int) string {
 	return r64
 }
 
-// i32BinaryResultNonNegative reports whether a signed i32 binary result is
-// guaranteed to have bit 31 clear. The 32-bit instruction already zeroes the
-// upper half, so its canonical sign-extended form needs no movsxd.
-func i32BinaryResultNonNegative(in *core.Instr) bool {
-	if in == nil || in.Result == nil || in.Result.Type == nil ||
-		!in.Result.Type.IsInt() || in.Result.Type.Bits != 32 || !in.Result.Type.Signed ||
-		len(in.Args) != 2 {
-		return false
-	}
-	switch in.Op {
-	case core.OpAnd:
-		for _, a := range in.Args {
-			if a != nil && a.Kind == core.VConstInt && uint64(a.Int)&0x80000000 == 0 {
-				return true
-			}
-		}
-	case core.OpLShr:
-		k := in.Args[1]
-		if k != nil && k.Kind == core.VConstInt && k.Int > 0 && k.Int < 32 {
-			return true
-		}
-	}
-	return false
-}
-
 func (g *x64Gen) emitBinary(in *core.Instr) error {
 	if len(in.Args) != 2 || in.Result == nil {
 		return fmt.Errorf("binary %s malformed", in.Op)
@@ -1480,7 +1451,7 @@ func (g *x64Gen) emitBinary(in *core.Instr) error {
 					}
 					fmt.Fprintf(&g.out, "\t%s %s, cl\n", op, shiftDst)
 				}
-				if !(in.Result.Type.Bits == 32 && (!in.Result.Type.Signed || i32BinaryResultNonNegative(in))) {
+				if in.Result.Type.Bits != 32 {
 					g.canonReg(in.Result.Type, dst)
 				}
 				return nil
@@ -1584,7 +1555,7 @@ func (g *x64Gen) emitBinary(in *core.Instr) error {
 						fmt.Fprintf(&g.out, "\t%s %s, %s\n", alu, dstOp, raxOp)
 					}
 				}
-				if !(in.Result.Type.Bits == 32 && (!in.Result.Type.Signed || i32BinaryResultNonNegative(in))) {
+				if in.Result.Type.Bits != 32 {
 					g.canonReg(in.Result.Type, dst)
 				}
 				return nil
@@ -1630,8 +1601,7 @@ func (g *x64Gen) emitBinary(in *core.Instr) error {
 			reg = shiftReg
 		}
 		fmt.Fprintf(&g.out, "\t%s %s, %d\n", immOp, reg, imm)
-		if !(in.Result.Type.IsInt() && in.Result.Type.Bits == 32 && in.Result.Type.Signed &&
-			i32BinaryResultNonNegative(in)) {
+		if !(in.Result.Type.IsInt() && in.Result.Type.Bits == 32) {
 			g.canon(in.Result.Type)
 		}
 		return g.storeResult(in, "rax")
@@ -1642,6 +1612,7 @@ func (g *x64Gen) emitBinary(in *core.Instr) error {
 	if err := g.loadVal(in.Args[1], "rcx"); err != nil {
 		return err
 	}
+	width32 := in.Result.Type.IsInt() && in.Result.Type.Bits == 32
 	switch in.Op {
 	case core.OpAdd:
 		g.out.WriteString("\tadd rax, rcx\n")
@@ -1650,14 +1621,28 @@ func (g *x64Gen) emitBinary(in *core.Instr) error {
 	case core.OpMul:
 		g.out.WriteString("\timul rax, rcx\n")
 	case core.OpUDiv, core.OpURem:
-		g.out.WriteString("\txor edx, edx\n\tdiv rcx\n")
-		if in.Op == core.OpURem {
-			g.out.WriteString("\tmov rax, rdx\n")
+		if width32 {
+			g.out.WriteString("\txor edx, edx\n\tdiv ecx\n")
+			if in.Op == core.OpURem {
+				g.out.WriteString("\tmov eax, edx\n")
+			}
+		} else {
+			g.out.WriteString("\txor edx, edx\n\tdiv rcx\n")
+			if in.Op == core.OpURem {
+				g.out.WriteString("\tmov rax, rdx\n")
+			}
 		}
 	case core.OpSDiv, core.OpSRem:
-		g.out.WriteString("\tcqo\n\tidiv rcx\n")
-		if in.Op == core.OpSRem {
-			g.out.WriteString("\tmov rax, rdx\n")
+		if width32 {
+			g.out.WriteString("\tcdq\n\tidiv ecx\n")
+			if in.Op == core.OpSRem {
+				g.out.WriteString("\tmov eax, edx\n")
+			}
+		} else {
+			g.out.WriteString("\tcqo\n\tidiv rcx\n")
+			if in.Op == core.OpSRem {
+				g.out.WriteString("\tmov rax, rdx\n")
+			}
 		}
 	case core.OpShl:
 		fmt.Fprintf(&g.out, "\tshl %s, cl\n", shiftReg)
@@ -1672,8 +1657,7 @@ func (g *x64Gen) emitBinary(in *core.Instr) error {
 	case core.OpXor:
 		g.out.WriteString("\txor rax, rcx\n")
 	}
-	if !(in.Result.Type.IsInt() && in.Result.Type.Bits == 32 && in.Result.Type.Signed &&
-		i32BinaryResultNonNegative(in)) {
+	if !width32 {
 		g.canon(in.Result.Type)
 	}
 	return g.storeResult(in, "rax")
@@ -1762,32 +1746,8 @@ func (g *x64Gen) emitICmp(in *core.Instr) error {
 	if len(in.Args) != 2 || in.Result == nil {
 		return fmt.Errorf("icmp malformed")
 	}
-	r0 := g.gprOf(in.Args[0])
-	r1 := g.gprOf(in.Args[1])
-	imm, hasImm := g.immOperand(in.Args[1])
-	switch {
-	case r0 != "" && hasImm:
-		g.emitCmpRegImm(r0, imm)
-	case r0 != "" && r1 != "":
-		fmt.Fprintf(&g.out, "\tcmp %s, %s\n", r0, r1)
-	case r0 != "":
-		if err := g.loadVal(in.Args[1], "rcx"); err != nil {
-			return err
-		}
-		fmt.Fprintf(&g.out, "\tcmp %s, rcx\n", r0)
-	case hasImm:
-		if err := g.loadVal(in.Args[0], "rax"); err != nil {
-			return err
-		}
-		g.emitCmpRegImm("rax", imm)
-	default:
-		if err := g.loadVal(in.Args[0], "rax"); err != nil {
-			return err
-		}
-		if err := g.loadVal(in.Args[1], "rcx"); err != nil {
-			return err
-		}
-		g.out.WriteString("\tcmp rax, rcx\n")
+	if err := g.emitCmpFlags(in.Args[0], in.Args[1]); err != nil {
+		return err
 	}
 	var setcc string
 	switch in.Pred {
@@ -1818,28 +1778,144 @@ func (g *x64Gen) emitICmp(in *core.Instr) error {
 	return g.storeResult(in, "rax")
 }
 
-// extCastIsIdentity reports whether a widening integer cast needs no machine
-// canonicalization because the source's 64-bit canonical representation is
-// already the destination's canonical representation.
-func extCastIsIdentity(in *core.Instr) bool {
-	if in == nil || len(in.Args) != 1 || in.Args[0] == nil || in.Result == nil {
-		return false
-	}
-	src, dst := in.Args[0].Type, in.Result.Type
-	if src == nil || dst == nil || !src.IsInt() || !dst.IsInt() || dst.Bits <= src.Bits {
-		return false
-	}
-	switch in.Op {
-	case core.OpZExt:
-		// Unsigned source is zero-extended in 64 bits. Since dst is wider,
-		// its top bit is also zero, so both unsigned and signed dst match.
-		return !src.Signed
-	case core.OpSExt:
-		// Signed source is already sign-extended to 64 bits; a wider signed
-		// destination has the same representation.
-		return src.Signed && dst.Signed
+// zeroExtendLow zero-extends the low srcBits of reg into a full 64-bit value
+// (32-bit destination writes also clear the upper 32 bits).
+func (g *x64Gen) zeroExtendLow(reg string, srcBits int) bool {
+	r32 := gpr32Name(reg)
+	switch srcBits {
+	case 1:
+		fmt.Fprintf(&g.out, "\tand %s, 1\n", r32)
+		return true
+	case 8:
+		fmt.Fprintf(&g.out, "\tmovzx %s, %s\n", r32, gprNameForWidth(reg, 8))
+		return true
+	case 16:
+		fmt.Fprintf(&g.out, "\tmovzx %s, %s\n", r32, gprNameForWidth(reg, 16))
+		return true
+	case 32:
+		fmt.Fprintf(&g.out, "\tmov %s, %s\n", r32, r32)
+		return true
 	}
 	return false
+}
+
+// signExtendLow sign-extends the low srcBits of reg to dstBits (32 or 64).
+func (g *x64Gen) signExtendLow(reg string, srcBits, dstBits int) bool {
+	r32 := gpr32Name(reg)
+	switch dstBits {
+	case 32:
+		switch srcBits {
+		case 1:
+			fmt.Fprintf(&g.out, "\tshl %s, 31\n\tsar %s, 31\n", r32, r32)
+			return true
+		case 8:
+			fmt.Fprintf(&g.out, "\tmovsx %s, %s\n", r32, gprNameForWidth(reg, 8))
+			return true
+		case 16:
+			fmt.Fprintf(&g.out, "\tmovsx %s, %s\n", r32, gprNameForWidth(reg, 16))
+			return true
+		case 32:
+			return true
+		}
+	case 64:
+		switch srcBits {
+		case 1:
+			fmt.Fprintf(&g.out, "\tshl %s, 63\n\tsar %s, 63\n", reg, reg)
+			return true
+		case 8:
+			fmt.Fprintf(&g.out, "\tmovsx %s, %s\n", reg, gprNameForWidth(reg, 8))
+			return true
+		case 16:
+			fmt.Fprintf(&g.out, "\tmovsx %s, %s\n", reg, gprNameForWidth(reg, 16))
+			return true
+		case 32:
+			fmt.Fprintf(&g.out, "\tmovsxd %s, %s\n", reg, r32)
+			return true
+		}
+	}
+	return false
+}
+
+// applyIntCast performs an integer/pointer cast in reg under the backend's
+// representation rule: 32-bit integer values carry only meaningful low 32
+// bits (high bits are ignored/unspecified), while narrower integers and
+// 64-bit/pointer values remain fully extended in 64 bits.
+func (g *x64Gen) applyIntCast(in *core.Instr, reg string) error {
+	if in == nil || len(in.Args) != 1 || in.Args[0] == nil || in.Result == nil || in.Result.Type == nil {
+		return fmt.Errorf("cast malformed")
+	}
+	srcT := in.Args[0].Type
+	dst := in.Result.Type
+	switch in.Op {
+	case core.OpTrunc:
+		if dst.IsInt() && dst.Bits >= 32 {
+			return nil
+		}
+		if dst.IsInt() {
+			g.canonReg(dst, reg)
+		}
+		return nil
+	case core.OpZExt:
+		if srcT == nil || !srcT.IsInt() {
+			return fmt.Errorf("zext source is not an integer")
+		}
+		// Narrow unsigned values are already zero-extended in their canonical
+		// 64-bit form; widening them is the identity.
+		if !srcT.Signed && srcT.Bits < 32 {
+			return nil
+		}
+		if !g.zeroExtendLow(reg, srcT.Bits) {
+			return fmt.Errorf("zext from width %d is not supported", srcT.Bits)
+		}
+		return nil
+	case core.OpSExt:
+		if srcT == nil || !srcT.IsInt() {
+			return fmt.Errorf("sext source is not an integer")
+		}
+		// A signed narrow value is already sign-extended to 64 bits in its
+		// canonical form; a wider signed destination has the same value.
+		if srcT.Signed && srcT.Bits < 32 && dst.IsInt() && dst.Signed {
+			return nil
+		}
+		switch {
+		case dst.IsInt() && dst.Bits == 64:
+			if !g.signExtendLow(reg, srcT.Bits, 64) {
+				return fmt.Errorf("sext from width %d to 64 is not supported", srcT.Bits)
+			}
+		case dst.IsInt() && dst.Bits == 32:
+			if !g.signExtendLow(reg, srcT.Bits, 32) {
+				return fmt.Errorf("sext from width %d to 32 is not supported", srcT.Bits)
+			}
+		case dst.IsInt() && dst.Bits < 32:
+			if !g.signExtendLow(reg, srcT.Bits, 32) {
+				return fmt.Errorf("sext from width %d is not supported", srcT.Bits)
+			}
+			g.canonReg(dst, reg)
+		default:
+			return fmt.Errorf("sext destination %s is not supported", dst)
+		}
+		return nil
+	case core.OpPtrToInt:
+		if dst.IsInt() && dst.Bits < 32 {
+			g.canonReg(dst, reg)
+		}
+		return nil
+	case core.OpIntToPtr:
+		if srcT != nil && srcT.IsInt() && srcT.Bits == 32 {
+			if srcT.Signed {
+				fmt.Fprintf(&g.out, "\tmovsxd %s, %s\n", reg, gpr32Name(reg))
+			} else {
+				fmt.Fprintf(&g.out, "\tmov %s, %s\n", gpr32Name(reg), gpr32Name(reg))
+			}
+		}
+		return nil
+	case core.OpBitCast:
+		if dst.IsInt() && dst.Bits < 32 {
+			g.canonReg(dst, reg)
+		}
+		return nil
+	}
+	return fmt.Errorf("unsupported integer cast %s", in.Op)
 }
 
 func (g *x64Gen) emitCast(in *core.Instr) error {
@@ -1854,7 +1930,11 @@ func (g *x64Gen) emitCast(in *core.Instr) error {
 			return err
 		}
 		if in.Op == core.OpSIToFP {
-			g.canon(src.Type)
+			if src.Type != nil && src.Type.IsInt() && src.Type.Bits == 32 {
+				g.out.WriteString("\tmovsxd rax, eax\n")
+			} else {
+				g.canon(src.Type)
+			}
 			suf := "sd"
 			if dst.Bits == 32 {
 				suf = "ss"
@@ -1876,7 +1956,11 @@ func (g *x64Gen) emitCast(in *core.Instr) error {
 			}
 		} else {
 			// Unsigned widths <= 32 zero-extend into a non-negative int64.
-			g.canon(src.Type)
+			if src.Type != nil && src.Type.IsInt() && src.Type.Bits == 32 {
+				g.out.WriteString("\tmov eax, eax\n")
+			} else {
+				g.canon(src.Type)
+			}
 			suf := "sd"
 			if dst.Bits == 32 {
 				suf = "ss"
@@ -1893,7 +1977,9 @@ func (g *x64Gen) emitCast(in *core.Instr) error {
 		} else {
 			g.out.WriteString("\tcvttsd2si rax, xmm0\n")
 		}
-		g.canon(dst)
+		if !(dst != nil && dst.IsInt() && dst.Bits == 32) {
+			g.canon(dst)
+		}
 		return g.storeResult(in, "rax")
 	case core.OpFPExt:
 		if err := g.loadFloat(src, "xmm0"); err != nil {
@@ -1913,42 +1999,8 @@ func (g *x64Gen) emitCast(in *core.Instr) error {
 			if err := g.loadVal(src, reg); err != nil {
 				return err
 			}
-			switch in.Op {
-			case core.OpTrunc:
-				if dst.IsInt() {
-					g.canonReg(dst, reg)
-				}
-			case core.OpZExt:
-				// Zero-extending an already canonical unsigned value to a
-				// wider type is the identity in the 64-bit representation:
-				// the destination's sign bit (if signed) is also clear.
-				if !extCastIsIdentity(in) {
-					if src.Type != nil && src.Type.IsInt() {
-						u := *src.Type
-						u.Signed = false
-						g.canonReg(&u, reg)
-					}
-					if dst.IsInt() {
-						g.canonReg(dst, reg)
-					}
-				}
-			case core.OpSExt:
-				// Sign-extending a canonical signed value to a wider signed
-				// type is likewise already represented identically in 64 bits.
-				if !extCastIsIdentity(in) {
-					if src.Type != nil && src.Type.IsInt() && !src.Type.Signed {
-						s := *src.Type
-						s.Signed = true
-						g.canonReg(&s, reg)
-					}
-					if dst.IsInt() {
-						g.canonReg(dst, reg)
-					}
-				}
-			case core.OpPtrToInt, core.OpIntToPtr, core.OpBitCast:
-				if dst.IsInt() {
-					g.canonReg(dst, reg)
-				}
+			if err := g.applyIntCast(in, reg); err != nil {
+				return err
 			}
 			return nil
 		}
@@ -1956,34 +2008,8 @@ func (g *x64Gen) emitCast(in *core.Instr) error {
 	if err := g.loadVal(src, "rax"); err != nil {
 		return err
 	}
-	switch in.Op {
-	case core.OpTrunc:
-		g.canon(dst)
-	case core.OpZExt:
-		if !extCastIsIdentity(in) {
-			// Zero-extend the source width first, then retain the destination bits.
-			if src.Type != nil && src.Type.IsInt() {
-				u := *src.Type
-				u.Signed = false
-				g.canon(&u)
-			}
-			g.canon(dst)
-		}
-	case core.OpSExt:
-		if !extCastIsIdentity(in) {
-			// Source values are canonical; if the source type is unsigned but
-			// SExt is requested, sign-extend from its bit width explicitly.
-			if src.Type != nil && src.Type.IsInt() {
-				if !src.Type.Signed {
-					s := *src.Type
-					s.Signed = true
-					g.canon(&s)
-				}
-			}
-			g.canon(dst)
-		}
-	case core.OpPtrToInt, core.OpIntToPtr, core.OpBitCast:
-		g.canon(dst)
+	if err := g.applyIntCast(in, "rax"); err != nil {
+		return err
 	}
 	return g.storeResult(in, "rax")
 }
@@ -2017,11 +2043,7 @@ func (g *x64Gen) emitLoad(in *core.Instr) error {
 		case t.IsPtr() || (t.IsInt() && t.Bits == 64):
 			fmt.Fprintf(&g.out, "\tmov %s, %s\n", dst, mem)
 		case t.IsInt() && t.Bits == 32:
-			if t.Signed {
-				fmt.Fprintf(&g.out, "\tmovsxd %s, dword %s\n", dst, mem)
-			} else {
-				fmt.Fprintf(&g.out, "\tmov %s, dword %s\n", d32, mem)
-			}
+			fmt.Fprintf(&g.out, "\tmov %s, dword %s\n", d32, mem)
 		case t.IsInt() && t.Bits == 16:
 			if t.Signed {
 				fmt.Fprintf(&g.out, "\tmovsx %s, word %s\n", dst, mem)
@@ -2046,11 +2068,7 @@ generic:
 	case t.IsPtr() || (t.IsInt() && t.Bits == 64):
 		fmt.Fprintf(&g.out, "\tmov rax, %s\n", mem)
 	case t.IsInt() && t.Bits == 32:
-		if t.Signed {
-			fmt.Fprintf(&g.out, "\tmovsxd rax, dword %s\n", mem)
-		} else {
-			fmt.Fprintf(&g.out, "\tmov eax, dword %s\n", mem)
-		}
+		fmt.Fprintf(&g.out, "\tmov eax, dword %s\n", mem)
 	case t.IsInt() && t.Bits == 16:
 		if t.Signed {
 			fmt.Fprintf(&g.out, "\tmovsx rax, word %s\n", mem)
@@ -2149,7 +2167,11 @@ func (g *x64Gen) emitGEP(in *core.Instr) error {
 	}
 	// Fast path for a single indexed GEP whose result shares the index's
 	// register: LEA can read the old index and write the result in place.
-	if len(in.Args) == 2 && in.Args[1].Kind != core.VConstInt && g.gprOf(in.Args[1]) == dst {
+	// 32-bit index values need explicit sign/zero extension to 64 bits and
+	// therefore go through the generic indexed path below.
+	idxIs32 := len(in.Args) > 1 && in.Args[1] != nil && in.Args[1].Type != nil &&
+		in.Args[1].Type.IsInt() && in.Args[1].Type.Bits == 32
+	if len(in.Args) == 2 && !idxIs32 && in.Args[1].Kind != core.VConstInt && g.gprOf(in.Args[1]) == dst {
 		sz, err := g.ti.SizeOf(base.Elem)
 		if err != nil {
 			return err
@@ -2278,6 +2300,44 @@ func (g *x64Gen) addImmTo(dst string, off int64) error {
 	return nil
 }
 
+// index64 returns a 64-bit register holding a GEP index extended according to
+// its signedness. 32-bit integers have only their low half defined, so they
+// are explicitly sign/zero-extended before 64-bit address arithmetic.
+func (g *x64Gen) index64(idx *core.Value, scratch string) (string, error) {
+	if idx == nil {
+		return "", fmt.Errorf("nil gep index")
+	}
+	idxReg := g.gprOf(idx)
+	is32 := idx.Type != nil && idx.Type.IsInt() && idx.Type.Bits == 32
+	if is32 {
+		if idxReg != "" {
+			src := gpr32Name(idxReg)
+			if idx.Type.Signed {
+				fmt.Fprintf(&g.out, "\tmovsxd %s, %s\n", scratch, src)
+			} else {
+				fmt.Fprintf(&g.out, "\tmov %s, %s\n", gpr32Name(scratch), src)
+			}
+		} else {
+			if err := g.loadVal(idx, scratch); err != nil {
+				return "", err
+			}
+			if idx.Type.Signed {
+				fmt.Fprintf(&g.out, "\tmovsxd %s, %s\n", scratch, gpr32Name(scratch))
+			} else {
+				fmt.Fprintf(&g.out, "\tmov %s, %s\n", gpr32Name(scratch), gpr32Name(scratch))
+			}
+		}
+		return scratch, nil
+	}
+	if idxReg != "" {
+		return idxReg, nil
+	}
+	if err := g.loadVal(idx, scratch); err != nil {
+		return "", err
+	}
+	return scratch, nil
+}
+
 func (g *x64Gen) addIndexTo(dst string, idx *core.Value, size int64) error {
 	if idx == nil {
 		return fmt.Errorf("nil gep index")
@@ -2285,31 +2345,20 @@ func (g *x64Gen) addIndexTo(dst string, idx *core.Value, size int64) error {
 	if idx.Kind == core.VConstInt {
 		return g.addImmTo(dst, idx.Int*size)
 	}
-	idxReg := g.gprOf(idx)
-	if idxReg != "" {
-		if idxReg == dst {
-			return fmt.Errorf("internal: gep index aliases destination %s", dst)
-		}
-		switch size {
-		case 1:
-			fmt.Fprintf(&g.out, "\tadd %s, %s\n", dst, idxReg)
-		case 2, 4, 8:
-			fmt.Fprintf(&g.out, "\tlea %s, [%s+%s*%d]\n", dst, dst, idxReg, size)
-		default:
-			fmt.Fprintf(&g.out, "\tmov rcx, %s\n\timul rcx, %d\n\tadd %s, rcx\n", idxReg, size, dst)
-		}
-		return nil
-	}
-	if err := g.loadVal(idx, "rcx"); err != nil {
+	idxReg, err := g.index64(idx, "rcx")
+	if err != nil {
 		return err
+	}
+	if idxReg == dst {
+		return fmt.Errorf("internal: gep index aliases destination %s", dst)
 	}
 	switch size {
 	case 1:
-		fmt.Fprintf(&g.out, "\tadd %s, rcx\n", dst)
+		fmt.Fprintf(&g.out, "\tadd %s, %s\n", dst, idxReg)
 	case 2, 4, 8:
-		fmt.Fprintf(&g.out, "\tlea %s, [%s+rcx*%d]\n", dst, dst, size)
+		fmt.Fprintf(&g.out, "\tlea %s, [%s+%s*%d]\n", dst, dst, idxReg, size)
 	default:
-		fmt.Fprintf(&g.out, "\timul rcx, %d\n\tadd %s, rcx\n", size, dst)
+		fmt.Fprintf(&g.out, "\tmov rcx, %s\n\timul rcx, %d\n\tadd %s, rcx\n", idxReg, size, dst)
 	}
 	return nil
 }
@@ -2330,16 +2379,17 @@ func (g *x64Gen) addIndex(baseReg string, idx *core.Value, size int64) error {
 		fmt.Fprintf(&g.out, "\tmov rcx, %d\n\tadd %s, rcx\n", off, baseReg)
 		return nil
 	}
-	if err := g.loadVal(idx, "rcx"); err != nil {
+	idxReg, err := g.index64(idx, "rcx")
+	if err != nil {
 		return err
 	}
 	switch size {
 	case 1:
-		fmt.Fprintf(&g.out, "\tadd %s, rcx\n", baseReg)
+		fmt.Fprintf(&g.out, "\tadd %s, %s\n", baseReg, idxReg)
 	case 2, 4, 8:
-		fmt.Fprintf(&g.out, "\tlea %s, [%s+rcx*%d]\n", baseReg, baseReg, size)
+		fmt.Fprintf(&g.out, "\tlea %s, [%s+%s*%d]\n", baseReg, baseReg, idxReg, size)
 	default:
-		fmt.Fprintf(&g.out, "\timul rcx, %d\n\tadd %s, rcx\n", size, baseReg)
+		fmt.Fprintf(&g.out, "\tmov rcx, %s\n\timul rcx, %d\n\tadd %s, rcx\n", idxReg, size, baseReg)
 	}
 	return nil
 }
@@ -2391,24 +2441,40 @@ func (g *x64Gen) emitCmpFlags(a, b *core.Value) error {
 	if a == nil || b == nil {
 		return fmt.Errorf("icmp has nil operand")
 	}
+	width32 := a.Type != nil && a.Type.IsInt() && a.Type.Bits == 32 &&
+		b.Type != nil && b.Type.IsInt() && b.Type.Bits == 32
 	r0 := g.gprOf(a)
 	r1 := g.gprOf(b)
 	imm, hasImm := g.immOperand(b)
+	if width32 {
+		if r0 != "" {
+			r0 = gpr32Name(r0)
+		}
+		if r1 != "" {
+			r1 = gpr32Name(r1)
+		}
+	}
+	cmpPair := func(x, y string) {
+		if width32 {
+			x, y = gpr32Name(x), gpr32Name(y)
+		}
+		fmt.Fprintf(&g.out, "\tcmp %s, %s\n", x, y)
+	}
 	switch {
 	case r0 != "" && hasImm:
-		g.emitCmpRegImm(r0, imm)
+		g.emitCmpRegImmW(r0, imm, width32)
 	case r0 != "" && r1 != "":
-		fmt.Fprintf(&g.out, "\tcmp %s, %s\n", r0, r1)
+		cmpPair(r0, r1)
 	case r0 != "":
 		if err := g.loadVal(b, "rcx"); err != nil {
 			return err
 		}
-		fmt.Fprintf(&g.out, "\tcmp %s, rcx\n", r0)
+		cmpPair(r0, "rcx")
 	case hasImm:
 		if err := g.loadVal(a, "rax"); err != nil {
 			return err
 		}
-		g.emitCmpRegImm("rax", imm)
+		g.emitCmpRegImmW("rax", imm, width32)
 	default:
 		if err := g.loadVal(a, "rax"); err != nil {
 			return err
@@ -2416,7 +2482,7 @@ func (g *x64Gen) emitCmpFlags(a, b *core.Value) error {
 		if err := g.loadVal(b, "rcx"); err != nil {
 			return err
 		}
-		g.out.WriteString("\tcmp rax, rcx\n")
+		cmpPair("rax", "rcx")
 	}
 	return nil
 }
@@ -2607,7 +2673,9 @@ func (g *x64Gen) emitCall(in *core.Instr) error {
 		if in.Result.Type.IsFloat() {
 			return g.storeResultFloat(in, "xmm0")
 		}
-		g.canon(in.Result.Type)
+		if !(in.Result.Type.IsInt() && in.Result.Type.Bits == 32) {
+			g.canon(in.Result.Type)
+		}
 		return g.storeResult(in, "rax")
 	}
 	return nil
@@ -3012,7 +3080,10 @@ func (g *x64Gen) emitSwitch(fn *core.Function, b *core.Block, in *core.Instr) er
 		return err
 	}
 	swType := in.Args[0].Type
-	g.canon(swType)
+	sw32 := swType != nil && swType.IsInt() && swType.Bits == 32
+	if !sw32 {
+		g.canon(swType)
+	}
 	// Stable case order for deterministic assembly; each case branches to a
 	// small edge-copy stub so phi moves run before entering the destination.
 	cases := append([]core.SwitchCase(nil), in.Cases...)
@@ -3026,7 +3097,11 @@ func (g *x64Gen) emitSwitch(fn *core.Function, b *core.Block, in *core.Instr) er
 	}
 	defaultLabel := g.nextLabel("swd")
 	for i, c := range cases {
-		fmt.Fprintf(&g.out, "\tcmp rax, %d\n\tje %s\n", c.Value, edgeLabels[i])
+		if sw32 {
+			fmt.Fprintf(&g.out, "\tcmp eax, %d\n\tje %s\n", int64(int32(c.Value)), edgeLabels[i])
+		} else {
+			fmt.Fprintf(&g.out, "\tcmp rax, %d\n\tje %s\n", c.Value, edgeLabels[i])
+		}
 	}
 	fmt.Fprintf(&g.out, "\tjmp %s\n", defaultLabel)
 	for i, c := range cases {
@@ -3070,8 +3145,10 @@ func (g *x64Gen) emitRet(fn *core.Function, in *core.Instr) error {
 				return err
 			}
 			// SSA integer values are canonical already; only raw constants
-			// may need canonicalising before returning.
-			if in.Args[0].Type != nil && in.Args[0].Kind == core.VConstInt {
+			// may need canonicalising before returning. 32-bit returns only
+			// consume eax, whose low 32 bits are already exact.
+			if in.Args[0].Type != nil && in.Args[0].Kind == core.VConstInt &&
+				!(in.Args[0].Type.IsInt() && in.Args[0].Type.Bits == 32) {
 				g.canon(in.Args[0].Type)
 			}
 		}

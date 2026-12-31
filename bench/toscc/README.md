@@ -37,25 +37,23 @@ because clang expands zeroing loops to `memset` calls at `-Os`.
 
 | case | clang `-Os` | core |
 |---|---:|---:|
-| arith | 64 | **39** |
-| calls | **160** | 165 |
-| crc32 | **240** | 253 |
-| fib | **128** | 154 |
-| globals | **192** | 223 |
-| ifexpr | 80 | **55** |
-| loops | 96 | **39** |
-| matmul | 752 | **465** |
-| sieve | 432 | **291** |
-| sort | 400 | **328** |
-| spill | 80 | **39** |
-| unsigned | 96 | **39** |
-| **total** | **2720** | **2090** |
+| arith | 64 | **36** |
+| calls | 160 | **149** |
+| crc32 | 240 | **231** |
+| fib | **128** | 135 |
+| globals | **192** | 211 |
+| ifexpr | 80 | **52** |
+| loops | 96 | **36** |
+| matmul | 752 | **427** |
+| sieve | 432 | **285** |
+| sort | 400 | **314** |
+| spill | 80 | **36** |
+| unsigned | 96 | **36** |
+| **total** | **2720** | **1948** |
 
-Core's total `.text` is 2090 B vs clang `-Os` 2720 B (core about 23% smaller),
-and core wins on 8 of 12 cases. Core is smaller on arith (39 vs 64 B), ifexpr
-(55 vs 80 B), loops (39 vs 96 B), matmul (465 vs 752 B), sieve (291 vs 432 B),
-sort (328 vs 400 B), spill (39 vs 80 B), and unsigned (39 vs 96 B); the gap is
-largest on fib, crc32, and globals.
+Core's total `.text` is 1948 B vs clang `-Os` 2720 B (core about 28% smaller),
+and core wins on 10 of 12 cases. Only fib (135 vs 128 B) and globals
+(211 vs 192 B) remain larger than clang.
 
 ## Speed
 
@@ -71,15 +69,15 @@ of the measured gap.
 | case | repeat count | clang `-Os` | core | core / clang |
 |---|---:|---:|---:|---:|
 | arith | 48,000,000 | **56** | 55 | 0.98x |
-| calls | 40,000,000 | **155** | 183 | 1.18x |
-| crc32 | 600,000 | **209** | 240 | 1.15x |
-| fib | 1,300 | **141** | 218 | 1.55x |
-| globals | 10,000,000 | **47** | 165 | 3.51x |
-| ifexpr | 60,000,000 | **68** | 69 | 1.01x |
-| loops | 14,000,000 | **118** | 20 | 0.17x |
-| matmul | 300,000 | **48** | 165 | 3.44x |
+| calls | 40,000,000 | **155** | 158 | 1.02x |
+| crc32 | 600,000 | **209** | 231 | 1.11x |
+| fib | 1,300 | **141** | 217 | 1.54x |
+| globals | 10,000,000 | **47** | 140 | 2.98x |
+| ifexpr | 60,000,000 | **68** | 68 | 1.00x |
+| loops | 14,000,000 | **118** | 19 | 0.16x |
+| matmul | 300,000 | **48** | 110 | 2.29x |
 | sieve | 660,000 | **191** | 301 | 1.58x |
-| sort | 550,000 | **123** | 180 | 1.46x |
+| sort | 550,000 | **123** | 201 | 1.63x |
 | spill | 2,500,000 | **7** | 7 | 1.00x |
 | unsigned | 72,000,000 | **80** | 81 | 1.01x |
 
