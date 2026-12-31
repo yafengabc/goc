@@ -450,6 +450,21 @@ func (cg *coreGen) constInit(e frontend.Expr, ct *core.Type) (*core.Value, error
 			return &core.Value{Kind: core.VConstInt, Type: ct, Int: -n.Val}, nil
 		}
 		if x.Op == "&" {
+			if idx, ok := x.E.(*frontend.Index); ok {
+				if id, ok := idx.Base.(*frontend.Ident); ok {
+					if g, ok := cg.globals[id.Name]; ok && g.Type.Kind == core.ArrayKind && g.Type.Elem != nil {
+						n, isLit := idx.Idx.(*frontend.NumLit)
+						if !isLit || n.Val != 0 {
+							return nil, fmt.Errorf("only constant &array[0] is supported in static initializers in M1")
+						}
+						gt := core.PtrTo(g.Type.Elem)
+						if ct.Equal(gt) {
+							return &core.Value{Kind: core.VGlobal, Type: gt, Global: g}, nil
+						}
+						return nil, fmt.Errorf("address-of-array-element initializer has type %s, want %s", gt, ct)
+					}
+				}
+			}
 			if id, ok := x.E.(*frontend.Ident); ok {
 				// &func and the function designator itself are the same address.
 				if ct.IsPtr() && ct.Elem != nil && ct.Elem.Kind == core.FuncKind {
@@ -493,8 +508,15 @@ func (cg *coreGen) constInit(e frontend.Expr, ct *core.Type) (*core.Value, error
 				return &core.Value{Kind: core.VFunc, Type: core.PtrTo(fn.Type), Func: fn}, nil
 			}
 		}
-		if cg.globals[x.Name] != nil && ct.IsPtr() {
-			return nil, fmt.Errorf("address-of-global initializer not supported")
+		if g, ok := cg.globals[x.Name]; ok {
+			// C array-to-pointer decay: "int *p = arr;" has the address of
+			// arr[0], which is the same address as the global's base label.
+			if g.Type != nil && g.Type.Kind == core.ArrayKind && g.Type.Elem != nil && ct.Equal(core.PtrTo(g.Type.Elem)) {
+				return &core.Value{Kind: core.VGlobal, Type: ct, Global: g}, nil
+			}
+			if ct.IsPtr() {
+				return nil, fmt.Errorf("address-of-global initializer not supported")
+			}
 		}
 	}
 	return nil, fmt.Errorf("unsupported constant initializer %T", e)

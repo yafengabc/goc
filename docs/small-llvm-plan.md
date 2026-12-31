@@ -267,8 +267,10 @@ __goc_iat_thunk_GetCurrentProcessId:
   在 PE 可执行中填入虚拟地址、在 COFF 对象中输出 ADDR64。
 - 测试：`int *p = &g;`、`int *arr[2] = {&g, 0};`、`static int *sp = &g;`
   在 PE 可执行和 COFF 对象链接路径实际运行，结果一致；coregen 校验 IR global 打印。
-- 仍明确限制：静态初始化器中的数组衰变/元素地址（如 `int *p = arr;` 或
-  `int *p = &arr[0];`）尚未实现。
+- 数组衰变与首元素地址：`int *p = arr;`、`int *p = &arr[0];`、指针数组
+  `{arr, &arr[0]}` 以及文件级/函数内 static 指针均可生成指向数组基址的
+  `VGlobal`；验证器允许 `*array` 全局的对象指针或首元素指针类型。
+  `&arr[i>0]` 仍需数据重定位加数（addend），当前明确报错。
 
 ## 9. 风险与控制
 

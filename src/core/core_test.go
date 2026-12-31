@@ -448,6 +448,30 @@ func TestInternalSymbols(t *testing.T) {
 	}
 }
 
+func TestGlobalArrayDecayAddressInitializer(t *testing.T) {
+	m := NewModule("arrdecay", X86_64Windows())
+	ga := m.NewGlobal("ga", ArrayOf(I32, 3), 4)
+	fpt := PtrTo(I32)
+	p := m.NewGlobal("p", fpt, 0)
+	p.Init = &Value{Kind: VGlobal, Type: fpt, Global: ga}
+	mainFn, _ := m.NewFunction("main", FuncOf(I32, nil, false), nil)
+	b := NewBuilder(mainFn)
+	addr := b.GlobalAddr(p)
+	lp := b.Load(addr, 8, false)
+	b.Ret(b.Load(lp, 4, false))
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify array decay initializer: %v", err)
+	}
+	if text := m.String(); !strings.Contains(text, `global @p : *i32 = @ga`) {
+		t.Errorf("array decay global print:\n%s", text)
+	}
+	// A pointer to the wrong element type is still rejected.
+	p.Init = &Value{Kind: VGlobal, Type: PtrTo(I64), Global: ga}
+	if err := m.Verify(); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("wrong array decay pointer type error = %v", err)
+	}
+}
+
 func TestImportLibraryHint(t *testing.T) {
 	m := NewModule("imp", X86_64Windows())
 	decl, err := m.NewDeclaration("GetCurrentProcessId", FuncOf(I32, nil, false))

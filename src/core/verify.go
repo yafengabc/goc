@@ -129,7 +129,7 @@ func verifyConstant(m *Module, v *Value, want *Type) error {
 		if v.Global == nil {
 			return fmt.Errorf("global address has nil global")
 		}
-		if !v.Type.Equal(PtrTo(v.Global.Type)) {
+		if !globalAddrTypeOK(v, v.Global) {
 			return fmt.Errorf("global address type %s does not match @%s", v.Type, v.Global.Name)
 		}
 	case VFunc:
@@ -407,6 +407,21 @@ func verifyFunction(m *Module, fn *Function, fnSet map[*Function]bool, globals m
 	return nil
 }
 
+// globalAddrTypeOK accepts a pointer to the whole global object or, for an
+// array global, the C array-to-pointer decay type pointing at its first element.
+func globalAddrTypeOK(v *Value, g *Global) bool {
+	if v == nil || g == nil || g.Type == nil || v.Type == nil {
+		return false
+	}
+	if v.Type.Equal(PtrTo(g.Type)) {
+		return true
+	}
+	if g.Type.Kind == ArrayKind && g.Type.Elem != nil && v.Type.Equal(PtrTo(g.Type.Elem)) {
+		return true
+	}
+	return false
+}
+
 func checkValueKind(m *Module, v *Value, fn *Function, globals map[string]*Global) error {
 	switch v.Kind {
 	case VReg, VParam:
@@ -430,7 +445,7 @@ func checkValueKind(m *Module, v *Value, fn *Function, globals map[string]*Globa
 		if globals[v.Global.Name] != v.Global {
 			return fmt.Errorf("global @%s is not in this module", v.Global.Name)
 		}
-		if !v.Type.Equal(PtrTo(v.Global.Type)) {
+		if !globalAddrTypeOK(v, v.Global) {
 			return fmt.Errorf("global value type %s does not match @%s", v.Type, v.Global.Name)
 		}
 	case VFunc:

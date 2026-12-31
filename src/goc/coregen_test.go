@@ -470,6 +470,44 @@ int main(void) {
 	}
 }
 
+func TestCoreGenGlobalArrayDecayInitializers(t *testing.T) {
+	src := `
+int ga[3] = {10, 20, 30};
+int *p = ga;
+int *q = &ga[0];
+int *arr[2] = {ga, &ga[0]};
+static int *sp = ga;
+int main(void) {
+    static int *lp = ga;
+    return p[1] + q[2] + arr[0][0] + arr[1][2] + sp[1] + lp[0];
+}`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`global @ga : [3 x i32] = [10, 20, 30]`,
+		`global @p : *i32 = @ga`,
+		`global @q : *i32 = @ga`,
+		`global @arr : [2 x *i32] = [@ga, @ga]`,
+		`global @sp : *i32 = @ga`,
+		`global @__goc_static_0_lp : *i32 = @ga`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+}
+
+func TestCoreGenRejectsNonZeroArrayElementStaticInit(t *testing.T) {
+	prog, err := parseCoreModule(t, `int ga[3]; int *p = &ga[1]; int main(void) { return p[0]; }`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mod, err := GenCoreModule(prog, false); err == nil || mod != nil {
+		t.Fatalf("expected &ga[1] static initializer rejection, got module=%v err=%v", mod, err)
+	} else if !strings.Contains(err.Error(), "&array[0]") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
 func TestCoreGenExternalImportLibrary(t *testing.T) {
 	src := `
 extern int GetCurrentProcessId(void), kernel32;

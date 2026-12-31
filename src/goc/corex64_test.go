@@ -480,6 +480,25 @@ int main(void) {
 	}
 }
 
+func TestCoreX64GlobalArrayDecayInitializers(t *testing.T) {
+	src := `
+int ga[3] = {10, 20, 30};
+int *p = ga;
+int *q = &ga[0];
+int *arr[2] = {ga, &ga[0]};
+static int *sp = ga;
+int main(void) {
+    static int *lp = ga;
+    return p[1] + q[2] + arr[0][0] + arr[1][2] + sp[1] + lp[0];
+}`
+	coreRunExit(t, src, 120)
+	if runtime.GOOS == "windows" {
+		if got := linkCoreObjectsAndExit(t, src); got != 120 {
+			t.Fatalf("object array decay initializer exit = %d, want 120", got)
+		}
+	}
+}
+
 func TestCoreX64GlobalWin32FuncPtrInit(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Win32 import execution is Windows-only")
