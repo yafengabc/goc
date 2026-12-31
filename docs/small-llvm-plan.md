@@ -109,6 +109,19 @@ C AST (goc/frontend)
 - **M1 之后的下一步**：把 `coregen` 接入新的 x64 后端（M2），在此之前可先扩展
   mem2reg / IR 文本/打印测试和数组初始化器支持；旧 goc 继续作为回归 oracle。
 
+## M2 初始切片进展
+
+- `src/goc/corex64.go`：从 core IR 生成 Win64 x86-64 Intel 语法汇编（goa 可直接汇编为 PE）。
+  - 每个 SSA 值/参数使用栈槽，phi 在分支边上做并行拷贝（带循环 temp 破环）
+  - 支持 M1 coregen 的整数/指针/数组/控制流/递归/直接调用/全局标量
+  - Win64 ABI 入口 `_start`（ExitProcess）、最多 4 个寄存器参数、16 字节栈对齐
+  - 暂限：仅 `x86_64-windows`、直接调用模块内函数、最多 4 参数、无对象文件模式
+- CLI：`goc -core-x64 -o app.exe prog.c` 走新核心 + 新 x64 后端；
+  `goc -emit-core-ir prog.c` 输出文本 IR。
+- 测试：`corex64_test.go` 汇编并运行生成 PE，覆盖 if/call、循环/数组/指针、
+  globals/递归、逻辑短路/三目、for/while/do/break/continue，并在 Windows 上与旧 goc
+  可执行文件退出码差分对比；外部调用按预期拒绝。所有 `src/goc` 测试保持通过。
+
 ## 9. 风险与控制
 
 - 最大风险是范围膨胀：每加一种 C 扩展/目标前先评估是否必须进入核心，优先做 goc/TinyOS

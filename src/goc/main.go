@@ -448,6 +448,46 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 		}
 		return "", nil
 	}
+	if cfg.coreX64 {
+		mod, err := GenCoreModule(prog, cfg.linux)
+		if err != nil {
+			return "", fmt.Errorf("core IR: %w", err)
+		}
+		asm, err := EmitCoreX64(mod)
+		if err != nil {
+			return "", fmt.Errorf("core x64 backend: %w", err)
+		}
+		asmPath, outPath := outputPaths(cfg.inputs[0], cfg.outFile, cfg.linux, cfg.mode == "asm")
+		if asmPath != "" {
+			if dir := filepath.Dir(asmPath); dir != "" && dir != "." {
+				if err := os.MkdirAll(dir, 0755); err != nil {
+					return "", err
+				}
+			}
+			if err := os.WriteFile(asmPath, []byte(asm), 0644); err != nil {
+				return "", err
+			}
+		}
+		if cfg.mode == "asm" {
+			if !isCC {
+				fmt.Printf("assembly written to %s\n", asmPath)
+			}
+			return "", nil
+		}
+		if cfg.mode == "object" {
+			return "", fmt.Errorf("core x64 backend does not emit objects yet; use -S or link mode")
+		}
+		if err := os.MkdirAll(filepath.Dir(outPath), 0755); err != nil {
+			return "", err
+		}
+		if _, err := goa.AssembleWithObject(asm, nil, outPath, false); err != nil {
+			return "", fmt.Errorf("goa (core x64): %w", err)
+		}
+		if !isCC {
+			fmt.Printf("compiled %s -> %s (core x64)\n", cfg.inputs[0], outPath)
+		}
+		return outPath, nil
+	}
 	asm, cg, err := genOptsCG(prog, genConfig{
 		linux:       cfg.linux,
 		opt:         cfg.opt,
@@ -680,6 +720,7 @@ type buildCfg struct {
 	llvm    bool
 	dumpIR  bool // -dump-ir: keep the LLVM IR (and object) beside the output
 	coreIR  bool // -emit-core-ir: dump the new typed SSA core IR instead of codegen
+	coreX64 bool // -core-x64: use the new core IR + x64 backend (M2 initial)
 	rtdiag  bool // -rtdiag: compile-time diagnostic runtime (memory tracker)
 	outFile string
 	defines []string
@@ -801,6 +842,10 @@ func parseArgs(args []string) (buildCfg, bool) {
 		}
 		if arg == "-emit-core-ir" || arg == "--emit-core-ir" {
 			cfg.coreIR = true
+			continue
+		}
+		if arg == "-core-x64" || arg == "--core-x64" {
+			cfg.coreX64 = true
 			continue
 		}
 		if len(arg) > 2 {

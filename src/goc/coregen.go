@@ -37,13 +37,14 @@ type coreGen struct {
 }
 
 type funcGen struct {
-	cg     *coreGen
-	fn     *core.Function
-	fd     *frontend.FuncDecl
-	b      *core.Builder
-	cur    *core.Block
-	scopes []map[string]*coreVar
-	loops  []coreLoop
+	cg          *coreGen
+	fn          *core.Function
+	fd          *frontend.FuncDecl
+	b           *core.Builder
+	cur         *core.Block
+	scopes      []map[string]*coreVar
+	loops       []coreLoop
+	blockCounts map[string]int
 }
 
 // GenCoreModule lowers a checked frontend.Program to a core module.
@@ -375,7 +376,18 @@ func (fg *funcGen) useBlock(blk *core.Block) {
 }
 
 func (fg *funcGen) newBlock(name string) *core.Block {
-	return fg.fn.NewBlock(name)
+	if name == "" {
+		return fg.fn.NewBlock("")
+	}
+	if fg.blockCounts == nil {
+		fg.blockCounts = map[string]int{}
+	}
+	n := fg.blockCounts[name]
+	fg.blockCounts[name] = n + 1
+	if n == 0 {
+		return fg.fn.NewBlock(name)
+	}
+	return fg.fn.NewBlock(fmt.Sprintf("%s%d", name, n+1))
 }
 
 // typeName is used in diagnostics.
