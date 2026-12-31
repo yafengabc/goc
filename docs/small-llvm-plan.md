@@ -859,6 +859,13 @@ __goc_iat_thunk_GetCurrentProcessId:
     `sort` 368→338、`sieve` 298→291、`globals` 228→223 B；`globals` 速度
     187→168 ms；总 `.text` 2156→2114 B（比 clang `-Os` 2720 B 小约 22%）。
     新增 `TestCacheGlobalArrayBase`
+  - 固定出站调用区：函数 prologue 按本函数所有 `OpCall` 的最大
+    `roundUp(32+8*stackArgs,16)` 一次性预留 shadow space/stack args 区
+    （`g.callArea`），`emitCall` 不再为每次调用生成 `sub rsp`/`add rsp`；
+    epilogue 统一释放一次（frameless 与 framed 的对齐/callee-saved push 顺序
+    保持不变）。多调用函数如 `fib` 每个递归函数省掉两对栈调整：
+    158→154 B（两个 return 各自 add，总净省 4 B）；单调用函数大小持平。
+    新增 `TestCoreX64FixedCallArea`
 - 测试：`TestCoreX64RegisterAllocationPressure` 在 PE 与 COFF 对象路径运行
   12 个整数和 12 个 double 的循环轮换 phi（强制 GPR/XMM 压力与 spill）、
   跨调用浮点值保活及 helper 调用，结果 42；`TestSimplifyConditionsGVNAndDCE`、
@@ -887,7 +894,8 @@ __goc_iat_thunk_GetCurrentProcessId:
   `TestFoldPureLoopUnknownBoundPreserved`、
   `TestFoldPureLoopDivisionByZeroPreserved`、`TestFoldPureLoopWideUnsigned`、
   `TestLSRAffineDynamicBase`、`TestLSRDecrementScaledIndex`、
-  `TestDCERemovesDeadPhiCycle`、`TestCacheGlobalArrayBase`
+  `TestDCERemovesDeadPhiCycle`、`TestCacheGlobalArrayBase`、
+  `TestCoreX64FixedCallArea`
   校验条件折叠、常量代数化简、常量 cast 折叠、有符号 2 次幂 div/rem、窄扩展
   折叠、trunc 前冗余 mask、平凡 phi 折叠、仿射线性式规范化、菱形选择
   if-conversion（含双非空纯臂投机+select）、不可达函数裁剪（含全局函数指针
@@ -931,10 +939,10 @@ __goc_iat_thunk_GetCurrentProcessId:
 - **代码大小**按原始未缩放 `.c` 的 PE `.text` 节 `VirtualSize` 比较（不用被
   512B 对齐量化的总文件大小），单位字节：
   - 逐例 clang/core：arith 64/39、calls 160/165、crc32 240/258、
-    fib 128/158、globals 192/223、ifexpr 80/55、loops 96/39、
+    fib 128/154、globals 192/223、ifexpr 80/55、loops 96/39、
     matmul 752/470、sieve 432/291、sort 400/338、spill 80/39、
     unsigned 96/39。
-  - 总计：clang **2720 B**、core **2114 B**；core 总大小比 clang 小约 22%，
+  - 总计：clang **2720 B**、core **2110 B**；core 总大小比 clang 小约 22%，
     clang 在 4 例更小（calls/crc32/fib/globals），core 在
     arith/ifexpr/loops/matmul/sieve/sort/spill/unsigned 更小（unsigned 由
     if-conversion 暴露内联+常量折叠，212→39 B；sort 经布尔 phi 穿透、

@@ -1602,6 +1602,22 @@ int main(void) { return sum_pair(9); }`)
 	}
 }
 
+func TestCoreX64FixedCallArea(t *testing.T) {
+	asm := coreAsmFor(t, `
+int f(int n) {
+    if (n <= 1) return n;
+    return f(n - 1) + f(n - 1);
+}
+int main(void) { return f(2); }`)
+	// _start + f + main each allocate one fixed outgoing call area; per-call
+	// sub/add would produce additional sub rsp instructions in f.
+	subs := strings.Count(asm, "\tsub rsp, 32")
+	adds := strings.Count(asm, "\tadd rsp, 32")
+	if subs != 3 || adds < 3 {
+		t.Fatalf("fixed call area not shared: sub rsp=%d add rsp=%d\n%s", subs, adds, asm)
+	}
+}
+
 func TestCoreX64DirectALUReusesSecondOperand(t *testing.T) {
 	emit := func(op core.Opcode, typ *core.Type, args []*core.Value, colors map[*core.Value]string) string {
 		t.Helper()

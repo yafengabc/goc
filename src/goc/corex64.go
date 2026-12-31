@@ -37,6 +37,7 @@ type x64Gen struct {
 	savedGPRs    []string
 	pushRBPAlign bool
 	frame        int
+	callArea     int
 	tempSlot     int
 	fnPrefix     string
 	relocatable  bool
@@ -834,11 +835,19 @@ func (g *x64Gen) emitFunction(fn *core.Function) error {
 	g.fnPrefix = asmIdent(fn.Name)
 	fmt.Fprintf(&g.out, "%s:\n", g.fnLabel(fn.Name))
 	hasCall, hasAsmOrVa := false, false
+	g.callArea = 0
 	for _, b := range fn.Blocks {
 		for _, in := range b.Instrs {
 			switch in.Op {
 			case core.OpCall:
 				hasCall = true
+				stackArgs := len(in.Args) - 4
+				if stackArgs < 0 {
+					stackArgs = 0
+				}
+				if ca := roundUpInt(32+8*stackArgs, 16); ca > g.callArea {
+					g.callArea = ca
+				}
 			case core.OpInlineAsm, core.OpVaStart:
 				hasAsmOrVa = true
 			}
@@ -862,6 +871,9 @@ func (g *x64Gen) emitFunction(fn *core.Function) error {
 			g.out.WriteString("\tpush rbp\n")
 			g.pushRBPAlign = true
 		}
+		if g.callArea > 0 {
+			g.emitStackAlloc(g.callArea)
+		}
 	} else {
 		g.out.WriteString("\tpush rbp\n\tmov rbp, rsp\n")
 		frameAlloc := g.frame
@@ -871,6 +883,9 @@ func (g *x64Gen) emitFunction(fn *core.Function) error {
 		g.emitStackAlloc(frameAlloc)
 		for _, r := range g.savedGPRs {
 			fmt.Fprintf(&g.out, "\tpush %s\n", r)
+		}
+		if g.callArea > 0 {
+			g.emitStackAlloc(g.callArea)
 		}
 	}
 	// Save nonvolatile XMM registers in frame slots before loading parameters.
@@ -2492,15 +2507,10 @@ func (g *x64Gen) emitCall(in *core.Instr) error {
 	// Win64 ABI: argument positions 0..3 use rcx/rdx/r8/r9 for integer or
 	// pointer arguments, or xmm0..xmm3 for float/double arguments; arguments
 	// from position 4 onward live above the 32-byte home space at
-	// [rsp+32+8*(i-4)]. Keep rsp 16-byte aligned before the call.
-	stackArgs := len(in.Args) - 4
-	if stackArgs < 0 {
-		stackArgs = 0
-	}
-	callAlloc := roundUpInt(32+8*stackArgs, 16)
+	// [rsp+32+8*(i-4)]. The prologue reserves the maximum outgoing call area
+	// once, so individual calls do not adjust rsp.
 	argRegs := []string{"rcx", "rdx", "r8", "r9"}
 	xmmArgRegs := []string{"xmm0", "xmm1", "xmm2", "xmm3"}
-	fmt.Fprintf(&g.out, "\tsub rsp, %d\n", callAlloc)
 	if variadic {
 		// Win64 variadic call (shared by internal variadic functions and
 		// imported DLLs): stack args use the normal 8-byte slots (float
@@ -2589,7 +2599,6 @@ func (g *x64Gen) emitCall(in *core.Instr) error {
 	} else {
 		fmt.Fprintf(&g.out, "\tcall %s\n", g.fnLabel(in.Callee.Name))
 	}
-	fmt.Fprintf(&g.out, "\tadd rsp, %d\n", callAlloc)
 	if in.Result != nil {
 		if in.Result.Type.IsFloat() {
 			return g.storeResultFloat(in, "xmm0")
@@ -3067,6 +3076,9 @@ func (g *x64Gen) emitRet(fn *core.Function, in *core.Instr) error {
 	}
 	// Restore the nonvolatile registers this function used. Return values are
 	// already in rax/xmm0, which are not part of the allocated palette.
+	if g.callArea > 0 {
+		fmt.Fprintf(&g.out, "\tadd rsp, %d\n", g.callArea)
+	}
 	for _, x := range g.regAlloc.usedXMM {
 		fmt.Fprintf(&g.out, "\tmovdqa %s, [rbp%d]\n", x, g.saveSlots[x])
 	}
