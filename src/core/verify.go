@@ -129,7 +129,7 @@ func verifyConstant(m *Module, v *Value, want *Type) error {
 		if v.Global == nil {
 			return fmt.Errorf("global address has nil global")
 		}
-		if !globalAddrTypeOK(v, v.Global) {
+		if !globalAddrTypeOK(m, v, v.Global) {
 			return fmt.Errorf("global address type %s does not match @%s", v.Type, v.Global.Name)
 		}
 	case VFunc:
@@ -408,18 +408,38 @@ func verifyFunction(m *Module, fn *Function, fnSet map[*Function]bool, globals m
 }
 
 // globalAddrTypeOK accepts a pointer to the whole global object or, for an
-// array global, the C array-to-pointer decay type pointing at its first element.
-func globalAddrTypeOK(v *Value, g *Global) bool {
-	if v == nil || g == nil || g.Type == nil || v.Type == nil {
+// array global, a pointer to one of its elements (the C &arr[i] / array-decay
+// form). Element pointers carry a non-negative byte offset that must be a
+// multiple of the element size and within the object (one-past allowed).
+func globalAddrTypeOK(m *Module, v *Value, g *Global) bool {
+	if m == nil || v == nil || g == nil || g.Type == nil || v.Type == nil {
 		return false
 	}
-	if v.Type.Equal(PtrTo(g.Type)) {
+	if v.Offset == 0 && v.Type.Equal(PtrTo(g.Type)) {
 		return true
 	}
-	if g.Type.Kind == ArrayKind && g.Type.Elem != nil && v.Type.Equal(PtrTo(g.Type.Elem)) {
-		return true
+	if g.Type.Kind != ArrayKind || g.Type.Elem == nil || !v.Type.Equal(PtrTo(g.Type.Elem)) {
+		return false
 	}
-	return false
+	if v.Offset < 0 {
+		return false
+	}
+	ti := m.Target
+	if ti == nil {
+		ti = X86_64Windows()
+	}
+	total, err := ti.SizeOf(g.Type)
+	if err != nil {
+		return false
+	}
+	elemSize, err := ti.SizeOf(g.Type.Elem)
+	if err != nil || elemSize <= 0 {
+		return false
+	}
+	if v.Offset > total || v.Offset%elemSize != 0 {
+		return false
+	}
+	return true
 }
 
 func checkValueKind(m *Module, v *Value, fn *Function, globals map[string]*Global) error {
@@ -445,7 +465,7 @@ func checkValueKind(m *Module, v *Value, fn *Function, globals map[string]*Globa
 		if globals[v.Global.Name] != v.Global {
 			return fmt.Errorf("global @%s is not in this module", v.Global.Name)
 		}
-		if !globalAddrTypeOK(v, v.Global) {
+		if !globalAddrTypeOK(m, v, v.Global) {
 			return fmt.Errorf("global value type %s does not match @%s", v.Type, v.Global.Name)
 		}
 	case VFunc:

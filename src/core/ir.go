@@ -26,6 +26,7 @@ type Value struct {
 	Int    int64     // VConstInt
 	Float  float64   // VConstFloat (f32/f64; f128 needs later lowering)
 	Global *Global   // VGlobal
+	Offset int64     // VGlobal byte offset from the global's base (e.g. &arr[i])
 	Func   *Function // VFunc (function address)
 	Def    *Instr    // nil for params/constants/global values
 	Block  *Block    // defining block; entry for params, nil for constants
@@ -41,6 +42,12 @@ func (v *Value) String() string {
 	}
 	if v.Kind == VParam {
 		return fmt.Sprintf("%%arg%d", v.ID)
+	}
+	if v.Kind == VGlobal && v.Global != nil {
+		if v.Offset != 0 {
+			return fmt.Sprintf("@%s+%d", v.Global.Name, v.Offset)
+		}
+		return "@" + v.Global.Name
 	}
 	if v.Kind == VFunc && v.Func != nil {
 		return "@" + v.Func.Name

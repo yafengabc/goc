@@ -465,6 +465,27 @@ func TestGlobalArrayDecayAddressInitializer(t *testing.T) {
 	if text := m.String(); !strings.Contains(text, `global @p : *i32 = @ga`) {
 		t.Errorf("array decay global print:\n%s", text)
 	}
+	// Non-zero element offsets are valid when aligned/in-range.
+	p.Init = &Value{Kind: VGlobal, Type: fpt, Global: ga, Offset: 4}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify &ga[1] offset: %v", err)
+	}
+	if text := m.String(); !strings.Contains(text, `global @p : *i32 = @ga+4`) {
+		t.Errorf("offset global print:\n%s", text)
+	}
+	// One-past-the-end is allowed; beyond that or misaligned is rejected.
+	p.Init = &Value{Kind: VGlobal, Type: fpt, Global: ga, Offset: 12}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify one-past offset: %v", err)
+	}
+	p.Init = &Value{Kind: VGlobal, Type: fpt, Global: ga, Offset: 16}
+	if err := m.Verify(); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("out-of-range offset error = %v", err)
+	}
+	p.Init = &Value{Kind: VGlobal, Type: fpt, Global: ga, Offset: 5}
+	if err := m.Verify(); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("misaligned offset error = %v", err)
+	}
 	// A pointer to the wrong element type is still rejected.
 	p.Init = &Value{Kind: VGlobal, Type: PtrTo(I64), Global: ga}
 	if err := m.Verify(); err == nil || !strings.Contains(err.Error(), "does not match") {

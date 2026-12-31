@@ -156,6 +156,9 @@ func formatOperand(v *Value) string {
 		return "null"
 	case VGlobal:
 		if v.Global != nil {
+			if v.Offset != 0 {
+				return fmt.Sprintf("@%s+%d", v.Global.Name, v.Offset)
+			}
 			return "@" + v.Global.Name
 		}
 		return "@<nil>"

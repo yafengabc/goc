@@ -2060,14 +2060,23 @@ func (a *Assembler) emitDQ(rest string) error {
 		// to a label in the current unit or another object. Applying the
 		// relocation in a PE executable adds ImageBase (virtual), while a COFF
 		// object records IMAGE_REL_AMD64_ADDR64 for the linker.
-		if !isSymName(t) {
+		symName := t
+		addend := int64(0)
+		if plus := strings.LastIndexByte(t, '+'); plus > 0 && plus < len(t)-1 {
+			if n, perr := strconv.ParseInt(t[plus+1:], 0, 64); perr == nil && isSymName(t[:plus]) {
+				symName = t[:plus]
+				addend = n
+			}
+		}
+		if !isSymName(symName) {
 			return fmt.Errorf("bad dq operand %q", t)
 		}
 		off := a.curOff()
 		a.emitInt64(0)
 		a.fixups = append(a.fixups, Fixup{
-			sect: a.cur, off: off, sym: a.qualify(t),
+			sect: a.cur, off: off, sym: a.qualify(symName),
 			absolute: true, wide: true, virtual: true,
+			addend: int(addend),
 		})
 	}
 	return nil

@@ -423,6 +423,83 @@ func (cg *coreGen) constArrayBraceInit(typ *frontend.Type, bi *frontend.BraceIni
 	return vals, nil
 }
 
+// constIntExpr folds the small integer constant expressions accepted in static
+// initializer subscripts (designated indices use the parser's folded form).
+func constIntExpr(e frontend.Expr) (int64, bool) {
+	switch x := e.(type) {
+	case *frontend.NumLit:
+		if x.IsFloat || x.Kind == frontend.TDouble || x.IsLongDouble || x.BigWords != nil {
+			return 0, false
+		}
+		return x.Val, true
+	case *frontend.Ident:
+		if v, ok := frontend.EnumConsts[x.Name]; ok {
+			return v, true
+		}
+	case *frontend.CastExpr:
+		return constIntExpr(x.E)
+	case *frontend.Unary:
+		v, ok := constIntExpr(x.E)
+		if !ok {
+			return 0, false
+		}
+		switch x.Op {
+		case "+":
+			return v, true
+		case "-":
+			return -v, true
+		case "~":
+			return ^v, true
+		case "!":
+			if v == 0 {
+				return 1, true
+			}
+			return 0, true
+		}
+	case *frontend.Binary:
+		a, aok := constIntExpr(x.L)
+		b, bok := constIntExpr(x.R)
+		if !aok || !bok {
+			return 0, false
+		}
+		switch x.Op {
+		case "+":
+			return a + b, true
+		case "-":
+			return a - b, true
+		case "*":
+			return a * b, true
+		case "/":
+			if b == 0 {
+				return 0, false
+			}
+			return a / b, true
+		case "%":
+			if b == 0 {
+				return 0, false
+			}
+			return a % b, true
+		case "<<":
+			if b < 0 || b >= 64 {
+				return 0, false
+			}
+			return a << uint(b), true
+		case ">>":
+			if b < 0 || b >= 64 {
+				return 0, false
+			}
+			return a >> uint(b), true
+		case "&":
+			return a & b, true
+		case "|":
+			return a | b, true
+		case "^":
+			return a ^ b, true
+		}
+	}
+	return 0, false
+}
+
 // constInit evaluates the small constant forms accepted for global scalar
 // initializers in M1.
 func (cg *coreGen) constInit(e frontend.Expr, ct *core.Type) (*core.Value, error) {
@@ -453,15 +530,22 @@ func (cg *coreGen) constInit(e frontend.Expr, ct *core.Type) (*core.Value, error
 			if idx, ok := x.E.(*frontend.Index); ok {
 				if id, ok := idx.Base.(*frontend.Ident); ok {
 					if g, ok := cg.globals[id.Name]; ok && g.Type.Kind == core.ArrayKind && g.Type.Elem != nil {
-						n, isLit := idx.Idx.(*frontend.NumLit)
-						if !isLit || n.Val != 0 {
-							return nil, fmt.Errorf("only constant &array[0] is supported in static initializers in M1")
+						n, isConst := constIntExpr(idx.Idx)
+						if !isConst {
+							return nil, fmt.Errorf("array element address in a static initializer needs a constant index in M1")
+						}
+						if n < 0 || n > g.Type.ArrayLen {
+							return nil, fmt.Errorf("address of array element [%d] is out of range for array of %d elements", n, g.Type.ArrayLen)
 						}
 						gt := core.PtrTo(g.Type.Elem)
-						if ct.Equal(gt) {
-							return &core.Value{Kind: core.VGlobal, Type: gt, Global: g}, nil
+						if !ct.Equal(gt) {
+							return nil, fmt.Errorf("address-of-array-element initializer has type %s, want %s", gt, ct)
 						}
-						return nil, fmt.Errorf("address-of-array-element initializer has type %s, want %s", gt, ct)
+						elemSize, err := cg.ti.SizeOf(g.Type.Elem)
+						if err != nil {
+							return nil, err
+						}
+						return &core.Value{Kind: core.VGlobal, Type: gt, Global: g, Offset: n * elemSize}, nil
 					}
 				}
 			}

@@ -496,14 +496,49 @@ int main(void) {
 	}
 }
 
-func TestCoreGenRejectsNonZeroArrayElementStaticInit(t *testing.T) {
-	prog, err := parseCoreModule(t, `int ga[3]; int *p = &ga[1]; int main(void) { return p[0]; }`)
+func TestCoreGenNonZeroArrayElementInitializers(t *testing.T) {
+	src := `
+int ga[4] = {10, 20, 30, 40};
+int *p = &ga[1 + 1];
+int *arr[2] = {&ga[1], &ga[3]};
+static int *sp = &ga[1];
+int main(void) {
+    static int *lp = &ga[3];
+    return *p + *arr[0] + *arr[1] + *sp + *lp;
+}`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`global @p : *i32 = @ga+8`,
+		`global @arr : [2 x *i32] = [@ga+4, @ga+12]`,
+		`global @sp : *i32 = @ga+4`,
+		`global @__goc_static_0_lp : *i32 = @ga+12`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+}
+
+func TestCoreGenRejectsOutOfRangeArrayElementStaticInit(t *testing.T) {
+	prog, err := parseCoreModule(t, `int ga[3]; int *p = &ga[4]; int main(void) { return p[0]; }`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if mod, err := GenCoreModule(prog, false); err == nil || mod != nil {
-		t.Fatalf("expected &ga[1] static initializer rejection, got module=%v err=%v", mod, err)
-	} else if !strings.Contains(err.Error(), "&array[0]") {
+		t.Fatalf("expected &ga[4] static initializer rejection, got module=%v err=%v", mod, err)
+	} else if !strings.Contains(err.Error(), "out of range") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestCoreGenRejectsNonConstantArrayElementStaticInit(t *testing.T) {
+	prog, err := parseCoreModule(t, `int ga[3]; int i = 1; int *p = &ga[i]; int main(void) { return p[0]; }`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mod, err := GenCoreModule(prog, false); err == nil || mod != nil {
+		t.Fatalf("expected &ga[i] static initializer rejection, got module=%v err=%v", mod, err)
+	} else if !strings.Contains(err.Error(), "constant index") {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }

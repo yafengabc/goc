@@ -325,6 +325,53 @@ func cloneShortFixed(secs []*Section, secNum map[int]int32, img *Image) []*Secti
 	return out
 }
 
+// cloneAddendFixed stores each absolute 64-bit fixup's addend into the 8-byte
+// field at its relocation site, cloning only sections that need patching. The
+// COFF relocation record itself carries no addend, so the linker reads it back
+// from these bytes (see IngestCOFF/coffmerge relAMD64Addr64).
+func cloneAddendFixed(secs []*Section, secNum map[int]int32, img *Image) []*Section {
+	needs := false
+	for _, f := range img.Fixups {
+		if !f.Absolute || !f.Wide || f.Addend == 0 {
+			continue
+		}
+		if _, ok := secNum[f.Sect]; ok {
+			needs = true
+			break
+		}
+	}
+	if !needs {
+		return secs
+	}
+	out := append([]*Section(nil), secs...)
+	cloned := map[int]bool{}
+	for _, f := range img.Fixups {
+		if !f.Absolute || !f.Wide || f.Addend == 0 {
+			continue
+		}
+		n, ok := secNum[f.Sect]
+		if !ok {
+			continue
+		}
+		i := int(n - 1)
+		if !cloned[i] {
+			cp := *out[i]
+			cp.Data = append([]byte(nil), out[i].Data...)
+			out[i] = &cp
+			cloned[i] = true
+		}
+		s := out[i]
+		if f.Off < 0 || f.Off+8 > len(s.Data) {
+			continue
+		}
+		u := uint64(int64(f.Addend))
+		for k := 0; k < 8; k++ {
+			s.Data[f.Off+k] = byte(u >> (8 * k))
+		}
+	}
+	return out
+}
+
 // WriteCOFFObject writes img as a relocatable COFF object and returns the bytes.
 //
 // The Image must be unlinked -- its fixups are expected to be pending, because
@@ -366,6 +413,11 @@ func WriteCOFFObject(img *Image) []byte {
 	// caller, which may still link it into an executable afterwards, and a
 	// relocatable object must not consume the pending fixups it was handed.
 	secs = cloneShortFixed(secs, secNum, img)
+	// COFF relocations have no explicit addend field: an absolute pointer
+	// relocation's addend lives in the unrelocated bytes at the relocation
+	// site. Write Fixup.Addend there (without mutating the caller's Image,
+	// which may still be linked directly).
+	secs = cloneAddendFixed(secs, secNum, img)
 
 	// The symbol table opens with a file-name pseudo symbol, then one
 	// section-definition symbol per section. The section definitions are what

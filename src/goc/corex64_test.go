@@ -499,6 +499,24 @@ int main(void) {
 	}
 }
 
+func TestCoreX64NonZeroArrayElementInitializers(t *testing.T) {
+	src := `
+int ga[4] = {10, 20, 30, 40};
+int *p = &ga[1 + 1];
+int *arr[2] = {&ga[1], &ga[3]};
+static int *sp = &ga[1];
+int main(void) {
+    static int *lp = &ga[3];
+    return *p + *arr[0] + *arr[1] + *sp + *lp;
+}`
+	coreRunExit(t, src, 150)
+	if runtime.GOOS == "windows" {
+		if got := linkCoreObjectsAndExit(t, src); got != 150 {
+			t.Fatalf("object &ga[i] initializer exit = %d, want 150", got)
+		}
+	}
+}
+
 func TestCoreX64GlobalWin32FuncPtrInit(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Win32 import execution is Windows-only")

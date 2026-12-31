@@ -960,9 +960,16 @@ func (img *Image) ingestParsedCOFF(o *coffObj, src []byte) error {
 				// A 64-bit absolute address: a pointer-sized slot holding the
 				// target's image address, which is how a 64-bit global is
 				// reached. It stores an address rather than a distance, so it
-				// goes through the same absolute path as ADDR32NB.
+				// goes through the same absolute path as ADDR32NB. Like other
+				// COFF relocations the addend is stored in the field's own
+				// unrelocated bytes (e.g. G_arr+8 for &arr[2]); read it before
+				// the final patch overwrites the slot.
+				addend := 0
+				if off >= 0 && off+8 <= len(cs.data) {
+					addend = int(int64(rd64(cs.data, off)))
+				}
 				img.Fixups = append(img.Fixups, Fixup{
-					Sect: sectOf[si], Off: at, Sym: key,
+					Sect: sectOf[si], Off: at, Sym: key, Addend: addend,
 					Absolute: true, Wide: true, Virtual: true,
 				})
 			default:

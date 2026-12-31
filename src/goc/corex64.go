@@ -379,7 +379,14 @@ func (g *x64Gen) dataPointerLabel(v *core.Value) (string, error) {
 		if v.Global == nil {
 			return "", fmt.Errorf("global address initializer without global")
 		}
-		return g.glbLabel(v.Global.Name), nil
+		label := g.glbLabel(v.Global.Name)
+		if v.Offset != 0 {
+			if v.Offset < 0 {
+				return "", fmt.Errorf("negative global address offset %d", v.Offset)
+			}
+			return fmt.Sprintf("%s+%d", label, v.Offset), nil
+		}
+		return label, nil
 	default:
 		return "", fmt.Errorf("data pointer initializer kind %d is not relocatable", v.Kind)
 	}

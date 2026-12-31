@@ -267,10 +267,24 @@ __goc_iat_thunk_GetCurrentProcessId:
   在 PE 可执行中填入虚拟地址、在 COFF 对象中输出 ADDR64。
 - 测试：`int *p = &g;`、`int *arr[2] = {&g, 0};`、`static int *sp = &g;`
   在 PE 可执行和 COFF 对象链接路径实际运行，结果一致；coregen 校验 IR global 打印。
-- 数组衰变与首元素地址：`int *p = arr;`、`int *p = &arr[0];`、指针数组
-  `{arr, &arr[0]}` 以及文件级/函数内 static 指针均可生成指向数组基址的
-  `VGlobal`；验证器允许 `*array` 全局的对象指针或首元素指针类型。
-  `&arr[i>0]` 仍需数据重定位加数（addend），当前明确报错。
+- 数组衰变与元素地址：`int *p = arr;`、`int *p = &arr[0];`、`&arr[i]`（常量下标，
+  含常量表达式/枚举）、指针数组 `{&arr[1], &arr[3]}` 以及文件级/函数内 static 指针
+  均可生成带 `Offset` 的 `VGlobal`；验证器检查对象指针或数组元素指针类型、元素偏移
+  对齐及范围（允许 one-past-end）。
+
+## M2 Windows PE 数据重定位：数组元素偏移 addend
+
+- core `Value` 新增 `Offset`（`VGlobal` 字节偏移），printer 输出 `@arr+8` 形式。
+- `coregen.constIntExpr` 折叠静态下标常量表达式（字面量、枚举、一元/二元算术、移位、
+  位运算、cast）；`constInit` 支持 `&arr[i]`，检查下标范围并计算
+  `Offset = i * sizeof(elem)`；非恒定下标、越界仍明确报错。
+- x64 `dataPointerLabel` 输出 `G_arr+offset`。`goa` 的 `dq` 解析符号加数并写入
+  `Fixup.addend`；PE 可执行路径直接加到目标 RVA；COFF 对象路径在
+  `WriteCOFFObject` 中把 addend 写入未重定位的 8 字节字段，`gocld` 读取
+  `IMAGE_REL_AMD64_ADDR64` 字段作为 addend 后应用。
+- 测试：core 校验偏移对齐/范围与打印；coregen 校验 IR `@arr+4/@arr+12` 与拒绝
+  越界/非常量下标；x64 实际运行全局/static/指针数组 `&ga[i]` 初始值，并在 PE
+  可执行与 COFF 对象链接路径都验证通过；`goa`/`gocld` 原有测试保持通过。
 
 ## 9. 风险与控制
 
