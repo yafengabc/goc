@@ -40,6 +40,32 @@ func Simplify(m *Module) error {
 	return nil
 }
 
+func invertIntCmpPred(p CmpPred) (CmpPred, bool) {
+	switch p {
+	case CmpEq:
+		return CmpNe, true
+	case CmpNe:
+		return CmpEq, true
+	case CmpSlt:
+		return CmpSge, true
+	case CmpSle:
+		return CmpSgt, true
+	case CmpSgt:
+		return CmpSle, true
+	case CmpSge:
+		return CmpSlt, true
+	case CmpUlt:
+		return CmpUge, true
+	case CmpUle:
+		return CmpUgt, true
+	case CmpUgt:
+		return CmpUle, true
+	case CmpUge:
+		return CmpUlt, true
+	}
+	return p, false
+}
+
 func zextI1Source(v *Value) *Value {
 	if v == nil || v.Def == nil || v.Def.Op != OpZExt || len(v.Def.Args) != 1 {
 		return nil
@@ -72,6 +98,27 @@ func simplifyFunction(fn *Function) error {
 						repl[in.Result] = src
 					} else if src := zextI1Source(in.Args[1]); src != nil && isZeroIntConst(in.Args[0]) {
 						repl[in.Result] = src
+					} else if in.Args[0] != nil && in.Args[0].Type != nil && in.Args[0].Type.Equal(I1) && isZeroIntConst(in.Args[1]) {
+						// icmp ne i1 %x, false -> %x
+						repl[in.Result] = in.Args[0]
+					} else if in.Args[1] != nil && in.Args[1].Type != nil && in.Args[1].Type.Equal(I1) && isZeroIntConst(in.Args[0]) {
+						repl[in.Result] = in.Args[1]
+					}
+				} else if in.Pred == CmpEq {
+					// icmp eq i1 %x, false -> !%x; when %x is an integer
+					// comparison, invert that comparison in place. This removes
+					// double compare materialization from C logical negation.
+					var other *Value
+					if in.Args[0] != nil && in.Args[0].Type != nil && in.Args[0].Type.Equal(I1) && isZeroIntConst(in.Args[1]) {
+						other = in.Args[0]
+					} else if in.Args[1] != nil && in.Args[1].Type != nil && in.Args[1].Type.Equal(I1) && isZeroIntConst(in.Args[0]) {
+						other = in.Args[1]
+					}
+					if other != nil && other.Def != nil && other.Def.Op == OpICmp && len(other.Def.Args) == 2 {
+						if inv, ok := invertIntCmpPred(other.Def.Pred); ok {
+							in.Pred = inv
+							in.Args = []*Value{other.Def.Args[0], other.Def.Args[1]}
+						}
 					}
 				}
 			case OpSelect:

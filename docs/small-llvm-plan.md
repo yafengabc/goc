@@ -629,8 +629,9 @@ __goc_iat_thunk_GetCurrentProcessId:
     溢出到 home space，再按槽位把固定参数装入寄存器/XMM 或栈槽。
 - 新增 core SSA 化简 pass `src/core/simplify.go`（`core.Simplify`，在 mem2reg 后、
   后端降低前运行）：
-  - 折叠 `icmp ne (zext i1 %x), 0` → `%x`（消除 C 条件经 i32 布尔中转的比较链）
-    与常量条件 `select`
+  - 折叠 `icmp ne (zext i1 %x), 0` → `%x`（消除 C 条件经 i32 布尔中转的比较链）、
+    `icmp ne i1 %x, false` → `%x`、`icmp eq (icmp pred a,b), false` 原地反转为
+    反向比较谓词（消除 `!cond` 的双重比较物化），以及常量条件 `select`
   - 支配树作用域 GVN：对纯算术/比较/转换/GEP/select 做全局值编号，复用支配位置
     已有的相同表达式；同时对非 volatile load 做 load CSE（store/call/inline asm 清除
     可用 load 集合）
@@ -651,13 +652,14 @@ __goc_iat_thunk_GetCurrentProcessId:
   `TestSimplifyLICM` 校验条件折叠、GVN、DCE 与循环不变量外提；全量
   core/goc/frontend 测试通过。
 - 基准对比（同一批无 libc 程序，预热后中位数）：
-  - 初始分配前 → 当前：`sieve 603→283ms`、`compute 145→109ms`、
+  - 初始分配前 → 当前：`sieve 603→269ms`、`compute 145→109ms`、
     `sort 366→79ms`、`fib 40→27ms`；`big` 体积 `31232→19456` 字节。
   - 对照老 goc 默认（305/112/156/33ms，big 24576B）：四项运行速度均已反超，
     `big` 体积也更小（19456 vs 24576）。
-  - 对照老 `-O2`（207/110/58/27ms，big 19456B）：`compute`/`fib` 持平或略快，
-    `sieve 283 vs 207ms`（1.37x）、`sort 79 vs 58ms`（1.36x）仍有差距；
-    下一步继续补真正 move coalescing、spill 槽复用、循环 LSR/强度削减与窥孔。
+  - 对照老 `-O2`（207/110/58/27ms，big 19456B）：`compute 109 vs 110ms`、
+    `fib 27 vs 27ms` 持平或略快，`sieve 269 vs 207ms`（1.30x）、
+    `sort 79 vs 58ms`（1.36x）仍有差距；下一步继续补真正 move coalescing、
+    spill 槽复用、循环 LSR/强度削减与窥孔。
 
 ## 9. 风险与控制
 
