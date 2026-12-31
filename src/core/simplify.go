@@ -478,6 +478,7 @@ func simplifyFunction(fn *Function) error {
 		}
 	}
 	applyRewrites()
+	foldGEPIndexExts(fn)
 
 	// Dominator-tree scoped global value numbering for pure expressions.
 	// Identical casts/addressing/arithmetic that dominate a later occurrence
@@ -547,6 +548,7 @@ func simplifyFunction(fn *Function) error {
 		visit(fn.Entry, map[string]*Value{}, map[string]*Value{})
 	}
 	applyRewrites()
+	foldGEPIndexExts(fn)
 	runLICM(fn, cfg, dt)
 	if err := simplifyCFG(fn); err != nil {
 		return err
@@ -686,6 +688,54 @@ func gvnKey(in *Instr, resolve func(*Value) *Value) (string, bool) {
 		sb.WriteString(simplifyValueKey(a, resolve))
 	}
 	return sb.String(), true
+}
+
+func isIdentityIntExt(op Opcode, src, dst *Type) bool {
+	if src == nil || dst == nil || !src.IsInt() || !dst.IsInt() {
+		return false
+	}
+	if src.Bits <= 0 || dst.Bits <= 0 || src.Bits > 64 || dst.Bits > 64 || dst.Bits < src.Bits {
+		return false
+	}
+	switch op {
+	case OpSExt:
+		return src.Signed && (dst.Signed || dst.Bits == 64)
+	case OpZExt:
+		return !src.Signed && (!dst.Signed || dst.Bits == 64)
+	}
+	return false
+}
+
+// foldGEPIndexExts narrows index extensions before GEP: a canonical signed i32
+// is already sign-extended to 64 bits, so `sext i32 -> i64` (and matching
+// unsigned zext) in a GEP index carries no additional bits. GEP accepts any
+// integer index width, and the x64 backend reloads the canonical 64-bit value,
+// so the extension instruction can be dropped and become dead.
+func foldGEPIndexExts(fn *Function) {
+	for _, b := range fn.Blocks {
+		for _, in := range b.Instrs {
+			if in == nil || in.Op != OpGEP || len(in.Args) < 2 {
+				continue
+			}
+			for i := 1; i < len(in.Args); i++ {
+				for depth := 0; depth < 8; depth++ {
+					a := in.Args[i]
+					if a == nil || a.Def == nil || len(a.Def.Args) != 1 {
+						break
+					}
+					d := a.Def
+					if d.Op != OpSExt && d.Op != OpZExt {
+						break
+					}
+					src := d.Args[0]
+					if src == nil || !isIdentityIntExt(d.Op, src.Type, a.Type) {
+						break
+					}
+					in.Args[i] = src
+				}
+			}
+		}
+	}
 }
 
 func valueDefinedInLoop(v *Value, loop map[*Block]bool) bool {

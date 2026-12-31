@@ -661,13 +661,16 @@ __goc_iat_thunk_GetCurrentProcessId:
   - 直接目的寄存器整数 ALU：结果已分配 GPR 时，add/sub/mul/and/or/xor 直接在
     结果寄存器计算并调用 `canonReg` 做 i1/i8/i16/i32 规范化（如循环自增由
     4 条指令缩为 `add rN, rd; movsxd rN, rNd`）
+  - GEP 索引扩展折叠：GEP 索引若是同符号性的 `sext`/`zext`（canonical i32 已
+    带满 64 位），直接使用源窄整数，GEP 允许任意整数索引宽度；扩展指令由
+    DCE 删除，减少数组访问前的符号扩展链
 - 测试：`TestCoreX64RegisterAllocationPressure` 在 PE 与 COFF 对象路径运行
   12 个整数和 12 个 double 的循环轮换 phi（强制 GPR/XMM 压力与 spill）、
   跨调用浮点值保活及 helper 调用，结果 42；`TestSimplifyConditionsGVNAndDCE`、
   `TestSimplifyAlgebraicAndConstants`、`TestSimplifyCFGConstantBranches`、
-  `TestSimplifyLICM`、`TestInlineSimpleCalls` 校验条件折叠、常量代数化简、
-  CFG 常分支/phi 修剪、简单函数内联、GVN、DCE 与循环不变量外提；全量
-  core/goc/frontend 测试通过。
+  `TestSimplifyLICM`、`TestInlineSimpleCalls`、`TestSimplifyGEPIndexExtension`
+  校验条件折叠、常量代数化简、GEP 索引扩展折叠、CFG 常分支/phi 修剪、
+  简单函数内联、GVN、DCE 与循环不变量外提；全量 core/goc/frontend 测试通过。
 - 基准对比（同一批无 libc 程序，预热后中位数）：
   - 初始分配前 → 当前：`sieve 603→269ms`、`compute 145→109ms`、
     `sort 366→79ms`、`fib 40→27ms`；`big` 体积 `31232→19456` 字节。
@@ -696,11 +699,11 @@ __goc_iat_thunk_GetCurrentProcessId:
     上仍大于 oldO2。
 - **速度**用 `bench_main` 包装并按每例选定的重复次数扩展到每配置约
   300–650ms（预热后 3 次中位数，消除进程启动噪声；单位 ms，越短越快）：
-  - 逐例 old / oldO2 / core：arith 337/312/145、calls 519/313/222、
-    crc32 454/312/448、fib 377/345/356、globals 392/324/261、
-    ifexpr 434/300/420、loops 645/322/410、matmul 439/364/261、
-    sieve 609/317/461、sort 513/304/435、spill 508/317/212、
-    unsigned 431/301/313。
+  - 逐例 old / oldO2 / core：arith 337/312/146、calls 519/313/233、
+    crc32 454/312/456、fib 377/345/355、globals 392/324/231、
+    ifexpr 434/300/400、loops 645/322/410、matmul 439/364/251、
+    sieve 609/317/436、sort 513/304/463、spill 508/317/216、
+    unsigned 431/301/312。
   - 重复次数分别为 48M/40M/600k/1300/10M/60M/14M/300k/660k/550k/2.5M/72M；
     三配置的 scaled 退出码逐例一致，结果也与 toscc 参考一致。
   - 新增常量代数化简后 `arith` 的常量表达式被折叠，core 236ms；`matmul`/

@@ -736,6 +736,37 @@ func TestSimplifyConditionsGVNAndDCE(t *testing.T) {
 	}
 }
 
+func TestSimplifyGEPIndexExtension(t *testing.T) {
+	m := NewModule("gepidx", X86_64Windows())
+	fn, _ := m.NewFunction("load", FuncOf(I32, []*Type{PtrTo(I32), I32}, false), []string{"p", "i"})
+	b := NewBuilder(fn)
+	p, i := fn.Params[0], fn.Params[1]
+	ext := b.SExt(i, I64)
+	addr := b.GEP(p, ext)
+	b.Ret(b.Load(addr, 0, false))
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	if n := countOps(fn, OpSExt); n != 0 {
+		t.Fatalf("GEP index sext survived: %d\n%s", n, fn.Dump())
+	}
+	var gep *Instr
+	for _, in := range fn.Entry.Instrs {
+		if in.Op == OpGEP {
+			gep = in
+		}
+	}
+	if gep == nil || len(gep.Args) != 2 || gep.Args[1].Type == nil || gep.Args[1].Type.Bits != 32 {
+		t.Fatalf("GEP index was not narrowed: %v\n%s", gep, fn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
 func TestInlineSimpleCalls(t *testing.T) {
 	m := NewModule("inline", X86_64Windows())
 	callee, _ := m.NewFunction("add1", FuncOf(I32, []*Type{I32}, false), []string{"x"})
