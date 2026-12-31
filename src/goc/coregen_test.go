@@ -338,18 +338,6 @@ func TestCoreGenRejectsNonConstantStaticArrayInit(t *testing.T) {
 	}
 }
 
-func TestCoreGenRejectsStringArrayInit(t *testing.T) {
-	prog, err := parseCoreModule(t, `int main(void) { char s[4] = "abc"; return s[0]; }`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if mod, err := GenCoreModule(prog, false); err == nil || mod != nil {
-		t.Fatalf("expected string array initializer rejection, got module=%v err=%v", mod, err)
-	} else if !strings.Contains(err.Error(), "string initializer") {
-		t.Fatalf("unexpected error: %v", err)
-	}
-}
-
 func TestCoreGenFunctionPointers(t *testing.T) {
 	src := `
 int add(int a, int b) { return a + b; }
@@ -581,6 +569,41 @@ func TestCoreGenRejectsNonConstantArrayElementStaticInit(t *testing.T) {
 		t.Fatalf("expected &ga[i] static initializer rejection, got module=%v err=%v", mod, err)
 	} else if !strings.Contains(err.Error(), "constant index") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestCoreGenStringLiterals(t *testing.T) {
+	src := `
+int slen(char *s) { int n = 0; while (s[n] != 0) n++; return n; }
+char *gp = "hi";
+char *garr[2] = {"ab", "cd"};
+char gs[] = "xy";
+static char ssa[4] = "zz";
+int main(void) {
+    char *p = "hello";
+    char a[] = "world";
+    char b[6] = "xy";
+    static char *sp = "abc";
+    static char sa[4] = "zz";
+    return slen(p) + slen(a) + slen(b) + slen(gp) + slen(sp)
+         + gs[0] + garr[0][0] + ssa[1] + sa[2];
+}`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`global @__goc_str_0 : [3 x i8] = bytes [104, 105, 0]`,
+		`global @gp : *i8 = @__goc_str_0`,
+		`global @garr : [2 x *i8] = [@__goc_str_1, @__goc_str_2]`,
+		`global @__goc_str_1 : [3 x i8] = bytes [97, 98, 0]`,
+		`global @__goc_str_2 : [3 x i8] = bytes [99, 100, 0]`,
+		`global @gs : [3 x i8] = bytes [120, 121, 0]`,
+		`global @ssa : [4 x i8] = bytes [122, 122, 0, 0]`,
+		`global @__goc_static_0_sp : *i8 = @__goc_str_4`,
+		`global @__goc_str_4 : [4 x i8] = bytes [97, 98, 99, 0]`,
+		`global @__goc_static_1_sa : [4 x i8] = bytes [122, 122, 0, 0]`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
 	}
 }
 

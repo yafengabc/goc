@@ -644,6 +644,32 @@ int main(int argc, char **argv) {
 	coreRunArgsExit(t, src, []string{`a"b`, `C:\temp\file`, `dir with space\`}, 7)
 }
 
+func TestCoreX64StringLiterals(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Win32 import + string execution is Windows-only")
+	}
+	src := `
+extern int lstrlenA(char *s), kernel32;
+int slen(char *s) { int n = 0; while (s[n] != 0) n++; return n; }
+char *gp = "hi";
+char *garr[2] = {"ab", "cd"};
+char gs[] = "xy";
+static char ssa[4] = "zz";
+int main(void) {
+    char *p = "hello";
+    char a[] = "world";
+    char b[6] = "xy";
+    static char *sp = "abc";
+    static char sa[4] = "zz";
+    return slen(p) + slen(a) + slen(b) + slen(gp) + slen(sp)
+         + gs[0] + garr[0][0] + ssa[1] + sa[2] + lstrlenA("abc");
+}`
+	coreRunExit(t, src, 359)
+	if got := linkCoreObjectsAndExit(t, src); got != 359 {
+		t.Fatalf("object string literal exit = %d, want 359", got)
+	}
+}
+
 func TestCoreX64GlobalWin32FuncPtrInit(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Win32 import execution is Windows-only")

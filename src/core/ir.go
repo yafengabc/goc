@@ -66,6 +66,10 @@ type Global struct {
 	// leaf (see ArrayLeafTypes), with a nil entry meaning that leaf is zero.
 	// For non-array globals it is empty and Init is used instead.
 	InitElems []*Value
+	// InitBytes holds exact raw initializer bytes for a byte array global
+	// (string literals and char-array initializers). Mutually exclusive with
+	// Init and InitElems; len(InitBytes) must equal the global's byte size.
+	InitBytes []byte
 }
 
 // Module is one translation unit/IR module.

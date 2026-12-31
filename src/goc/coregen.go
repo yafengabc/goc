@@ -35,6 +35,8 @@ type coreGen struct {
 	globals    map[string]*core.Global
 	globalTyp  map[string]*frontend.Type
 	staticSeq  int
+	stringSeq  int
+	stringLits map[string]*core.Global
 	unitPrefix string
 }
 
@@ -77,6 +79,7 @@ func GenCoreModuleUnit(prog *frontend.Program, linux bool, unit string) (*core.M
 		protos:     map[string]*frontend.FuncDecl{},
 		globals:    map[string]*core.Global{},
 		globalTyp:  map[string]*frontend.Type{},
+		stringLits: map[string]*core.Global{},
 		unitPrefix: unitPrefix,
 	}
 	for _, p := range prog.Prototypes {
@@ -248,6 +251,35 @@ func (cg *coreGen) convertType(t *frontend.Type) (*core.Type, error) {
 // newStaticGlobal creates a module-level object backing a function-local
 // static variable. Generated names are not entered into cg.globals, so they
 // cannot be referenced from C source and never shadow user identifiers.
+// stringLiteralGlobal returns the module-level byte-array global backing sl,
+// deduplicating identical literals. C string literals include the terminating
+// NUL; wide strings and non-byte encodings are rejected for now.
+func (cg *coreGen) stringLiteralGlobal(sl *frontend.StrLit) (*core.Global, error) {
+	if sl == nil {
+		return nil, fmt.Errorf("nil string literal")
+	}
+	if sl.Wide {
+		return nil, fmt.Errorf("wide string literals are not implemented in M1")
+	}
+	key := string(sl.Bytes)
+	if g, ok := cg.stringLits[key]; ok {
+		return g, nil
+	}
+	raw := make([]byte, len(sl.Bytes)+1)
+	copy(raw, sl.Bytes)
+	typ := core.ArrayOf(core.I8, int64(len(raw)))
+	name := fmt.Sprintf("__goc_str_%d", cg.stringSeq)
+	if cg.unitPrefix != "" {
+		name = fmt.Sprintf("__goc_str_%s_%d", cg.unitPrefix, cg.stringSeq)
+	}
+	cg.stringSeq++
+	g := cg.mod.NewGlobal(name, typ, 0)
+	g.Internal = true
+	g.InitBytes = raw
+	cg.stringLits[key] = g
+	return g, nil
+}
+
 func (cg *coreGen) newStaticGlobal(base string, typ *core.Type) *core.Global {
 	for {
 		name := fmt.Sprintf("__goc_static_%d_%s", cg.staticSeq, base)
@@ -296,19 +328,24 @@ func (cg *coreGen) addGlobal(g *frontend.DeclStmt) error {
 	cg.globalTyp[g.Name] = g.Typ
 	if g.Init != nil {
 		if g.Typ.Kind == frontend.KArr {
-			bi, ok := g.Init.(*frontend.BraceInit)
-			if !ok {
-				if _, isStr := g.Init.(*frontend.StrLit); isStr {
-					return fmt.Errorf("global @%s: string literal array initializer is not implemented in M1", g.Name)
+			if sl, ok := g.Init.(*frontend.StrLit); ok {
+				raw, err := cg.stringArrayInitBytes(g.Typ, sl)
+				if err != nil {
+					return fmt.Errorf("global @%s initializer: %w", g.Name, err)
 				}
-				return fmt.Errorf("global @%s: array initializer must use braces in core IR M1", g.Name)
-			}
-			vals, err := cg.constArrayBraceInit(g.Typ, bi)
-			if err != nil {
-				return fmt.Errorf("global @%s initializer: %w", g.Name, err)
-			}
-			if arrayInitHasValue(vals) {
-				cg.globals[g.Name].InitElems = vals
+				cg.globals[g.Name].InitBytes = raw
+			} else {
+				bi, ok := g.Init.(*frontend.BraceInit)
+				if !ok {
+					return fmt.Errorf("global @%s: array initializer must use braces or a string literal in core IR M1", g.Name)
+				}
+				vals, err := cg.constArrayBraceInit(g.Typ, bi)
+				if err != nil {
+					return fmt.Errorf("global @%s initializer: %w", g.Name, err)
+				}
+				if arrayInitHasValue(vals) {
+					cg.globals[g.Name].InitElems = vals
+				}
 			}
 		} else {
 			initExpr := g.Init
@@ -421,6 +458,27 @@ func (cg *coreGen) constArrayBraceInit(typ *frontend.Type, bi *frontend.BraceIni
 		vals[off] = v
 	}
 	return vals, nil
+}
+
+// stringArrayInitBytes builds the exact byte initializer for a global/static
+// char array initialized from a narrow string literal (NUL included, remaining
+// elements zeroed).
+func (cg *coreGen) stringArrayInitBytes(typ *frontend.Type, sl *frontend.StrLit) ([]byte, error) {
+	if sl == nil {
+		return nil, fmt.Errorf("nil string initializer")
+	}
+	if sl.Wide {
+		return nil, fmt.Errorf("wide string array initializer is not implemented in M1")
+	}
+	if typ == nil || typ.Kind != frontend.KArr || typ.Elem == nil || !typ.Elem.IsChar() {
+		return nil, fmt.Errorf("string literal initializer requires a char array")
+	}
+	if len(sl.Bytes)+1 > typ.Len {
+		return nil, fmt.Errorf("string literal of %d bytes does not fit in char array of %d bytes", len(sl.Bytes), typ.Len)
+	}
+	raw := make([]byte, typ.Len)
+	copy(raw, sl.Bytes)
+	return raw, nil
 }
 
 // constIntExpr folds the small integer constant expressions accepted in static
@@ -658,6 +716,16 @@ func (cg *coreGen) constInit(e frontend.Expr, ct *core.Type) (*core.Value, error
 		}
 	}
 	switch x := e.(type) {
+	case *frontend.StrLit:
+		g, err := cg.stringLiteralGlobal(x)
+		if err != nil {
+			return nil, err
+		}
+		pt := core.PtrTo(g.Type.Elem)
+		if !ct.Equal(pt) {
+			return nil, fmt.Errorf("string literal initializer has type %s, want %s", pt, ct)
+		}
+		return &core.Value{Kind: core.VGlobal, Type: pt, Global: g}, nil
 	case *frontend.NumLit:
 		if ct.IsPtr() {
 			if x.Val == 0 {

@@ -510,6 +510,30 @@ func TestGlobalArrayDecayAddressInitializer(t *testing.T) {
 	}
 }
 
+func TestGlobalInitBytes(t *testing.T) {
+	m := NewModule("bytes", X86_64Windows())
+	g := m.NewGlobal("s", ArrayOf(I8, 4), 1)
+	g.InitBytes = []byte{'h', 'i', 0, 0}
+	fn, _ := m.NewFunction("main", FuncOf(I32, nil, false), nil)
+	b := NewBuilder(fn)
+	b.Ret(b.ConstInt(0, I32))
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify InitBytes global: %v", err)
+	}
+	if text := m.String(); !strings.Contains(text, `global @s : [4 x i8] align 1 = bytes [104, 105, 0, 0]`) {
+		t.Errorf("InitBytes global print:\n%s", text)
+	}
+	g.InitBytes = []byte{1, 2}
+	if err := m.Verify(); err == nil || !strings.Contains(err.Error(), "InitBytes") {
+		t.Fatalf("wrong InitBytes length error = %v", err)
+	}
+	g.InitBytes = []byte{1, 2, 3, 4}
+	g.InitElems = []*Value{nil, nil, nil, nil}
+	if err := m.Verify(); err == nil || !strings.Contains(err.Error(), "both") {
+		t.Fatalf("conflicting InitBytes/InitElems error = %v", err)
+	}
+}
+
 func TestImportLibraryHint(t *testing.T) {
 	m := NewModule("imp", X86_64Windows())
 	decl, err := m.NewDeclaration("GetCurrentProcessId", FuncOf(I32, nil, false))

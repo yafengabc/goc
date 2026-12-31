@@ -51,7 +51,23 @@ func (m *Module) Verify() error {
 		}
 		if g.Type.Kind == ArrayKind {
 			if g.Init != nil {
-				return fmt.Errorf("global @%s: array initializer must use InitElems", g.Name)
+				return fmt.Errorf("global @%s: array initializer must use InitElems/InitBytes", g.Name)
+			}
+			if len(g.InitBytes) > 0 {
+				if g.InitElems != nil {
+					return fmt.Errorf("global @%s: array has both InitBytes and InitElems", g.Name)
+				}
+				ti := m.Target
+				if ti == nil {
+					ti = X86_64Windows()
+				}
+				sz, err := ti.SizeOf(g.Type)
+				if err != nil {
+					return fmt.Errorf("global @%s: initializer: %v", g.Name, err)
+				}
+				if int64(len(g.InitBytes)) != sz {
+					return fmt.Errorf("global @%s: InitBytes has %d bytes, want %d", g.Name, len(g.InitBytes), sz)
+				}
 			}
 			if g.InitElems != nil {
 				leafTypes, err := ArrayLeafTypes(g.Type)
@@ -71,7 +87,7 @@ func (m *Module) Verify() error {
 				}
 			}
 		} else {
-			if len(g.InitElems) != 0 {
+			if len(g.InitElems) != 0 || len(g.InitBytes) != 0 {
 				return fmt.Errorf("global @%s: non-array global has array initializer", g.Name)
 			}
 			if g.Init != nil {

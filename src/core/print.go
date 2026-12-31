@@ -39,7 +39,13 @@ func formatGlobal(g *Global) string {
 	if g.Align > 0 {
 		fmt.Fprintf(&sb, " align %d", g.Align)
 	}
-	if len(g.InitElems) > 0 {
+	if len(g.InitBytes) > 0 {
+		parts := make([]string, len(g.InitBytes))
+		for i, b := range g.InitBytes {
+			parts[i] = fmt.Sprintf("%d", b)
+		}
+		fmt.Fprintf(&sb, " = bytes [%s]", strings.Join(parts, ", "))
+	} else if len(g.InitElems) > 0 {
 		leafTypes, err := ArrayLeafTypes(g.Type)
 		parts := make([]string, len(g.InitElems))
 		for i, v := range g.InitElems {

@@ -1216,6 +1216,20 @@ func (g *x64Gen) emitGlobals() error {
 			if err != nil {
 				return err
 			}
+			if len(gl.InitBytes) > 0 {
+				if gl.Init != nil || gl.InitElems != nil {
+					return fmt.Errorf("global array @%s has conflicting initializers", gl.Name)
+				}
+				if int64(len(gl.InitBytes)) != sz {
+					return fmt.Errorf("global array @%s InitBytes has %d bytes, want %d", gl.Name, len(gl.InitBytes), sz)
+				}
+				parts := make([]string, len(gl.InitBytes))
+				for i, b := range gl.InitBytes {
+					parts[i] = strconv.Itoa(int(b))
+				}
+				fmt.Fprintf(&data, "%s db %s\n", label, strings.Join(parts, ", "))
+				continue
+			}
 			if len(gl.InitElems) == 0 {
 				// Zero-initialized arrays live in .bss (including static arrays
 				// without an initializer and all-zero brace initializers).

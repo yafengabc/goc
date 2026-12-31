@@ -119,11 +119,14 @@ func (fg *funcGen) emitLocalDecl(d *frontend.DeclStmt) error {
 		return nil
 	}
 	if v.isArray {
+		if sl, ok := d.Init.(*frontend.StrLit); ok {
+			if err := fg.emitLocalStringArrayInit(addr, d.Typ, sl); err != nil {
+				return fmt.Errorf("local array %s initializer: %w", d.Name, err)
+			}
+			return nil
+		}
 		bi, ok := d.Init.(*frontend.BraceInit)
 		if !ok {
-			if _, isStr := d.Init.(*frontend.StrLit); isStr {
-				return fmt.Errorf("local array %s string initializer is not implemented in M1", d.Name)
-			}
 			return fmt.Errorf("local array initializer for %s is not implemented in M1", d.Name)
 		}
 		if err := fg.emitArrayBraceInit(addr, d.Typ, bi); err != nil {
@@ -285,6 +288,40 @@ func (fg *funcGen) writeArrayBraceElems(addr *core.Value, typ *frontend.Type, bi
 	return nil
 }
 
+// emitLocalStringArrayInit initializes a local char array from a narrow string
+// literal: zero the whole array, then store the literal bytes (the terminating
+// NUL is already part of the zeroed tail).
+func (fg *funcGen) emitLocalStringArrayInit(addr *core.Value, typ *frontend.Type, sl *frontend.StrLit) error {
+	if sl == nil {
+		return fmt.Errorf("nil string initializer")
+	}
+	if sl.Wide {
+		return fmt.Errorf("wide string array initializer is not implemented in M1")
+	}
+	if typ == nil || typ.Kind != frontend.KArr || typ.Elem == nil || !typ.Elem.IsChar() {
+		return fmt.Errorf("string literal initializer requires a char array")
+	}
+	if len(sl.Bytes)+1 > typ.Len {
+		return fmt.Errorf("string literal of %d bytes does not fit in char array of %d bytes", len(sl.Bytes), typ.Len)
+	}
+	if err := fg.zeroArray(addr, typ); err != nil {
+		return err
+	}
+	ect, err := fg.cg.convertType(typ.Elem)
+	if err != nil {
+		return err
+	}
+	for i, b := range sl.Bytes {
+		if b == 0 {
+			continue // already zeroed
+		}
+		elemAddr := fg.arrayElemAddr(addr, i)
+		v := fg.b.ConstInt(int64(b), ect)
+		fg.b.Store(elemAddr, v, 0, false)
+	}
+	return nil
+}
+
 // emitStaticLocal lowers a function-local static variable to a module-level
 // core Global. Static storage has static lifetime, so the initializer is folded
 // at compile time; zero-initialized objects (including arrays) need no Init.
@@ -293,19 +330,24 @@ func (fg *funcGen) emitStaticLocal(d *frontend.DeclStmt, ct *core.Type) error {
 	g := fg.cg.newStaticGlobal(d.Name, ct)
 	if d.Init != nil {
 		if isArray {
-			bi, ok := d.Init.(*frontend.BraceInit)
-			if !ok {
-				if _, isStr := d.Init.(*frontend.StrLit); isStr {
-					return fmt.Errorf("static local array %q string initializer is not implemented in M1", d.Name)
+			if sl, ok := d.Init.(*frontend.StrLit); ok {
+				raw, err := fg.cg.stringArrayInitBytes(d.Typ, sl)
+				if err != nil {
+					return fmt.Errorf("static local %q initializer: %w", d.Name, err)
 				}
-				return fmt.Errorf("static local array %q initializer is not implemented in M1", d.Name)
-			}
-			vals, err := fg.cg.constArrayBraceInit(d.Typ, bi)
-			if err != nil {
-				return fmt.Errorf("static local %q initializer: %w", d.Name, err)
-			}
-			if arrayInitHasValue(vals) {
-				g.InitElems = vals
+				g.InitBytes = raw
+			} else {
+				bi, ok := d.Init.(*frontend.BraceInit)
+				if !ok {
+					return fmt.Errorf("static local array %q initializer is not implemented in M1", d.Name)
+				}
+				vals, err := fg.cg.constArrayBraceInit(d.Typ, bi)
+				if err != nil {
+					return fmt.Errorf("static local %q initializer: %w", d.Name, err)
+				}
+				if arrayInitHasValue(vals) {
+					g.InitElems = vals
+				}
 			}
 		} else {
 			initExpr := d.Init

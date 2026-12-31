@@ -431,7 +431,17 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 		}
 		return fg.b.ConstInt(x.Val, ct), ft, nil
 	case *frontend.StrLit:
-		return nil, nil, fmt.Errorf("string literals are not implemented in M1")
+		g, err := fg.cg.stringLiteralGlobal(x)
+		if err != nil {
+			return nil, nil, err
+		}
+		addr := fg.b.GlobalAddr(g)
+		zero := fg.b.ConstInt(0, core.I64)
+		p := fg.b.GEP(addr, zero, zero)
+		if p == nil {
+			return nil, nil, fg.b.Err()
+		}
+		return p, frontend.PtrType(frontend.CharType()), nil
 	case *frontend.Ident:
 		if v := fg.lookupVar(x.Name); v != nil {
 			val, typ, err := fg.loadLValue(v.addr, v.typ)

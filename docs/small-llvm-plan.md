@@ -102,7 +102,7 @@ C AST (goc/frontend)
   - if/switch/while/for/do-while、break/continue、return、直接函数调用（含递归）
   - 外部函数原型自动转为 core `declare func`
   - `GenCoreModule(prog, linux)` + `goc -emit-core-ir`（/`--emit-core-ir`）文本输出
-  - M1 明确拒绝：浮点、struct/union、字符串字面量、goto/label、内联汇编、
+  - M1 明确拒绝：浮点、struct/union、宽字符串、goto/label、内联汇编、
     varargs
   - `src/goc/coregen_test.go` 覆盖简单调用/if、循环/数组/指针、globals/外部声明/
     递归、逻辑短路/三目、零初始化指针，并验证旧 goc 路径仍可工作。
@@ -168,7 +168,7 @@ C AST (goc/frontend)
   表示零），`core.ArrayLeafTypes` 提供叶子类型；`constArrayBraceInit` 折叠常量
   （支持嵌套/指定初始化），零初始化数组仍进入 `.bss`。
 - x64 后端：带初值数组按目标布局以 `db` 字节序列写入 `.data`；标量全局仍用 `dq`。
-- 前端 `coregen` 明确拒绝字符串字面量数组初始化与非恒定 static/global 初始化器。
+- 前端 `coregen` 明确拒绝非恒定 static/global 初始化器与宽字符串（窄字符串见后续章节）。
 - 测试：`core_test.go` 覆盖 `ArrayLeafTypes`、平坦初值打印/验证/错误；`coregen_test.go`
   覆盖局部/全局/static/嵌套/指定/零初始化与拒绝用例；`corex64_test.go` 运行生成 PE
   验证局部、全局、static 数组初始化，并与旧 goc 差分。
@@ -329,6 +329,22 @@ __goc_iat_thunk_GetCurrentProcessId:
 - 同时修复 goa 8 位寄存器-寄存器算术/`test` 的宽度编码：`test al, al` 之前被错误
   编码为 64 位 `test rax, rax`，现按字节操作码编码并为 spl/bpl/sil/dil 补 REX；
   增加 `goa` 宽度回归测试。
+
+## M2 C 语言特性：窄字符串字面量
+
+- core `Global` 新增 `InitBytes []byte`：byte 数组全局的精确原始初值，与
+  `Init/InitElems` 互斥；验证器检查数组类型、字节长度等于目标布局大小；printer
+  以 `bytes [104, 105, 0]` 输出；x64 后端用 `db` 写入 `.data`。
+- `coregen.stringLiteralGlobal` 将字符串字面量去重为内部 `[N x i8]` 全局（含 NUL，
+  名称带 unit 前缀并标记 Internal）；表达式中的字符串字面量衰变为指向首字节的
+  `*i8` 指针。
+- 全局/static 字符指针初值、字符串指针数组（`char *garr[] = {"ab", "cd"};`）、
+  局部/全局/静态 `char s[] = "..."` 与固定长度 char 数组（尾部自动补零）均支持；
+  局部 char 数组初始化先清零再写入字面量字节。
+- 测试：core 验证/打印 InitBytes 与冲突/长度错误；coregen 校验去重字符串全局、
+  指针数组与 char 数组字节 IR；x64 实际运行全局/static/局部字符串和本机循环 +
+  kernel32 `lstrlenA`，PE 可执行与 COFF 对象链接路径结果一致。
+- 仍明确拒绝宽字符串（`L"..."`）字面量及其数组初始化。
 
 ## 9. 风险与控制
 
