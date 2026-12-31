@@ -87,6 +87,25 @@ int main(void) {
 }`, 41)
 }
 
+func TestCoreX64BranchFallthrough(t *testing.T) {
+	asm := coreAsmFor(t, `
+int main(void) {
+    int i = 0;
+    while (i < 4) i = i + 1;
+    return i;
+}`)
+	idx := strings.Index(asm, "main:")
+	if idx < 0 {
+		t.Fatalf("main not found:\n%s", asm)
+	}
+	body := asm[idx:]
+	// Entry falls through to the loop header and the exit falls out of the
+	// conditional; only the loop backedge still needs an unconditional jump.
+	if n := strings.Count(body, "\tjmp "); n != 1 {
+		t.Fatalf("expected only one unconditional jump (loop backedge), got %d:\n%s", n, body)
+	}
+}
+
 func TestCoreX64LoopArrayPointer(t *testing.T) {
 	coreRunExit(t, `
 int sum(int *p, int n) {

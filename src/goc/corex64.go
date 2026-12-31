@@ -26,6 +26,7 @@ type x64Gen struct {
 	out         strings.Builder
 	labelSeq    int
 	curFn       *core.Function
+	nextBlock   *core.Block // block emitted immediately after the current one
 	slots       map[*core.Value]int
 	objOff      map[*core.Instr]int
 	useCount    map[*core.Value]int
@@ -896,13 +897,22 @@ func (g *x64Gen) emitFunction(fn *core.Function) error {
 			}
 		}
 	}
-	for _, b := range fn.Blocks {
+	for i, b := range fn.Blocks {
+		g.nextBlock = nil
+		if i+1 < len(fn.Blocks) {
+			g.nextBlock = fn.Blocks[i+1]
+		}
 		if err := g.emitBlock(fn, b); err != nil {
 			return fmt.Errorf("func @%s block %s: %w", fn.Name, b.Name, err)
 		}
 	}
+	g.nextBlock = nil
 	g.out.WriteString("\n")
 	return nil
+}
+
+func (g *x64Gen) isNextBlock(b *core.Block) bool {
+	return b != nil && g.nextBlock == b
 }
 
 // emitStackAlloc reserves frame bytes below rsp. Frames of at least one page
@@ -1041,11 +1051,22 @@ func (g *x64Gen) emitFusedICmpCondBr(fn *core.Function, b *core.Block, term, cmp
 	g.out.WriteString(cmpLine)
 	truePhi := g.blockStartsWithPhi(term.True)
 	falsePhi := g.blockStartsWithPhi(term.False)
+	trueNext := g.isNextBlock(term.True)
+	falseNext := g.isNextBlock(term.False)
 	trueLbl := g.blockLabel(fn, term.True)
 	falseLbl := g.blockLabel(fn, term.False)
 	if !truePhi && !falsePhi {
-		fmt.Fprintf(&g.out, "\t%s %s\n", jcc, trueLbl)
-		fmt.Fprintf(&g.out, "\tjmp %s\n", falseLbl)
+		switch {
+		case trueNext && falseNext:
+			return nil
+		case trueNext:
+			fmt.Fprintf(&g.out, "\t%s %s\n", invertJcc(jcc), falseLbl)
+		case falseNext:
+			fmt.Fprintf(&g.out, "\t%s %s\n", jcc, trueLbl)
+		default:
+			fmt.Fprintf(&g.out, "\t%s %s\n", jcc, trueLbl)
+			fmt.Fprintf(&g.out, "\tjmp %s\n", falseLbl)
+		}
 		return nil
 	}
 	if !truePhi {
@@ -1055,7 +1076,9 @@ func (g *x64Gen) emitFusedICmpCondBr(fn *core.Function, b *core.Block, term, cmp
 		if err := g.emitPhiCopies(b, term.False); err != nil {
 			return err
 		}
-		fmt.Fprintf(&g.out, "\tjmp %s\n", falseLbl)
+		if !falseNext {
+			fmt.Fprintf(&g.out, "\tjmp %s\n", falseLbl)
+		}
 		return nil
 	}
 	if !falsePhi {
@@ -1063,7 +1086,9 @@ func (g *x64Gen) emitFusedICmpCondBr(fn *core.Function, b *core.Block, term, cmp
 		if err := g.emitPhiCopies(b, term.True); err != nil {
 			return err
 		}
-		fmt.Fprintf(&g.out, "\tjmp %s\n", trueLbl)
+		if !trueNext {
+			fmt.Fprintf(&g.out, "\tjmp %s\n", trueLbl)
+		}
 		return nil
 	}
 	edgeLbl := g.nextLabel("ct")
@@ -1076,7 +1101,9 @@ func (g *x64Gen) emitFusedICmpCondBr(fn *core.Function, b *core.Block, term, cmp
 	if err := g.emitPhiCopies(b, term.True); err != nil {
 		return err
 	}
-	fmt.Fprintf(&g.out, "\tjmp %s\n", trueLbl)
+	if !trueNext {
+		fmt.Fprintf(&g.out, "\tjmp %s\n", trueLbl)
+	}
 	return nil
 }
 
@@ -1151,7 +1178,9 @@ func (g *x64Gen) emitInstr(fn *core.Function, b *core.Block, in *core.Instr) err
 		if err := g.emitPhiCopies(b, in.Target); err != nil {
 			return err
 		}
-		fmt.Fprintf(&g.out, "\tjmp %s\n", g.blockLabel(fn, in.Target))
+		if !g.isNextBlock(in.Target) {
+			fmt.Fprintf(&g.out, "\tjmp %s\n", g.blockLabel(fn, in.Target))
+		}
 		return nil
 	case core.OpCondBr:
 		if cmp := g.fusedICmpForTerm(b, in); cmp != nil {
@@ -1161,17 +1190,40 @@ func (g *x64Gen) emitInstr(fn *core.Function, b *core.Block, in *core.Instr) err
 			return err
 		}
 		g.out.WriteString("\ttest rax, rax\n")
+		truePhi := g.blockStartsWithPhi(in.True)
+		falsePhi := g.blockStartsWithPhi(in.False)
+		trueNext := g.isNextBlock(in.True)
+		falseNext := g.isNextBlock(in.False)
+		trueLbl := g.blockLabel(fn, in.True)
+		falseLbl := g.blockLabel(fn, in.False)
+		if !truePhi && !falsePhi {
+			switch {
+			case trueNext && falseNext:
+				return nil
+			case trueNext:
+				fmt.Fprintf(&g.out, "\tjz %s\n", falseLbl)
+			case falseNext:
+				fmt.Fprintf(&g.out, "\tjnz %s\n", trueLbl)
+			default:
+				fmt.Fprintf(&g.out, "\tjz %s\n",
+					falseLbl)
+				fmt.Fprintf(&g.out, "\tjmp %s\n", trueLbl)
+			}
+			return nil
+		}
 		falseEdge := g.nextLabel("cf")
 		fmt.Fprintf(&g.out, "\tjz %s\n", falseEdge)
 		if err := g.emitPhiCopies(b, in.True); err != nil {
 			return err
 		}
-		fmt.Fprintf(&g.out, "\tjmp %s\n", g.blockLabel(fn, in.True))
+		fmt.Fprintf(&g.out, "\tjmp %s\n", trueLbl)
 		fmt.Fprintf(&g.out, "%s:\n", falseEdge)
 		if err := g.emitPhiCopies(b, in.False); err != nil {
 			return err
 		}
-		fmt.Fprintf(&g.out, "\tjmp %s\n", g.blockLabel(fn, in.False))
+		if !falseNext {
+			fmt.Fprintf(&g.out, "\tjmp %s\n", falseLbl)
+		}
 		return nil
 	case core.OpSwitch:
 		return g.emitSwitch(fn, b, in)
