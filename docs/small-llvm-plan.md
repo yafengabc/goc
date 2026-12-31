@@ -396,14 +396,19 @@ __goc_iat_thunk_GetCurrentProcessId:
 
 - 全局/static struct/union 花括号常量初始化：`constAggregateInitBytes` 按 core
   `TargetInfo` 布局递归展开为精确字节（含 padding 自动补零），支持位置/指定成员、
-  嵌套 struct/union、数组、字符串 char 数组、整数/浮点/空指针字段；含需要重定位的
-  指针字段（`&global`/函数指针/字符串指针）的全局聚合初始化仍明确报错。
+  嵌套 struct/union、数组、字符串 char 数组、整数/浮点/空指针字段；指针字段
+  （`&global`/函数指针/字符串指针）通过 `Global.InitPtrs` 记录重定位槽并在 x64
+  `.data` 中混合输出 `db` 与 `dq symbol`。
 - `core.Global` 的 `InitBytes` 现在也允许 struct/union 对象（长度必须等于布局大小），
   x64 后端写入 `.data` 的 `db` 序列；零初始化聚合仍进入 `.bss`。
 - 局部/全局/静态聚合整体拷贝：`emitAggregateCopy` 将对象指针 bitcast 为 `*i8`，逐字节
   load/store 复制（含 padding），用于 `q = p;`、`struct P q = p;`、`union U u = gu;`
   和局部聚合数组元素拷贝；不同聚合类型赋值明确报错。
-- 测试：core struct InitBytes 验证/打印/大小错误；coregen 校验全局 struct/union
+- 全局聚合指针字段：`Global.InitPtrs []GlobalReloc` 标记 `InitBytes` 内需要符号重定位
+  的指针槽（offset + VGlobal/VFunc）；验证器检查对齐、范围、互不重叠；x64
+  `aggregateDataLines` 将字节段与 `dq` 重定位段按偏移混合输出，支持字符串指针、
+  `&global`、函数指针和 IAT thunk。测试运行 `struct S gs = {&g, "hi", inc, 5};`。
+- 测试：core struct InitBytes/InitPtrs 验证/打印/大小错误；coregen 校验全局 struct/union
   初始化字节（含 padding 与 double 字段）、static struct 初值和 bitcast 拷贝 IR；
   x64 在 PE 可执行与 COFF 对象路径运行全局/static 聚合初值、数组/union 拷贝，
   结果一致。

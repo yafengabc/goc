@@ -70,6 +70,17 @@ type Global struct {
 	// (string literals and char-array initializers). Mutually exclusive with
 	// Init and InitElems; len(InitBytes) must equal the global's byte size.
 	InitBytes []byte
+	// InitPtrs lists pointer-sized slots inside InitBytes that need symbol
+	// relocations (VGlobal/VFunc), e.g. a global struct initialized with
+	// &global, a string pointer, or a function pointer. Offset is from the
+	// start of the object.
+	InitPtrs []GlobalReloc
+}
+
+// GlobalReloc is one relocated pointer slot inside Global.InitBytes.
+type GlobalReloc struct {
+	Offset int64
+	Value  *Value
 }
 
 // Module is one translation unit/IR module.

@@ -722,6 +722,24 @@ func TestCoreX64RejectsStructByValue(t *testing.T) {
 	}
 }
 
+func TestCoreX64AggregatePointerInitializers(t *testing.T) {
+	src := `
+struct S { int *p; char *s; int (*f)(int); int n; };
+int g = 40;
+int inc(int x) { return x + 1; }
+struct S gs = {&g, "hi", inc, 5};
+int main(void) {
+    struct S *p = &gs;
+    return *p->p + p->s[0] + p->f(p->n);
+}`
+	coreRunExit(t, src, 150)
+	if runtime.GOOS == "windows" {
+		if got := linkCoreObjectsAndExit(t, src); got != 150 {
+			t.Fatalf("object aggregate pointer init exit = %d, want 150", got)
+		}
+	}
+}
+
 func TestCoreX64AggregateCopyAndGlobalInit(t *testing.T) {
 	src := `
 struct P { int x; int y; };

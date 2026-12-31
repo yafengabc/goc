@@ -1475,6 +1475,56 @@ func (g *x64Gen) emitRet(fn *core.Function, in *core.Instr) error {
 	return nil
 }
 
+func dbBytesLine(raw []byte) string {
+	parts := make([]string, len(raw))
+	for i, b := range raw {
+		parts[i] = strconv.Itoa(int(b))
+	}
+	return "db " + strings.Join(parts, ", ")
+}
+
+// aggregateDataLines renders InitBytes plus pointer relocation slots as a
+// sequence of db chunks and dq symbol operands (keeping the object's exact
+// byte layout).
+func (g *x64Gen) aggregateDataLines(raw []byte, relocs []core.GlobalReloc) ([]string, error) {
+	ptrSize := int64(8)
+	if g.ti.PointerBits > 0 {
+		ptrSize = int64(g.ti.PointerBits / 8)
+	}
+	rs := append([]core.GlobalReloc(nil), relocs...)
+	sort.Slice(rs, func(i, j int) bool { return rs[i].Offset < rs[j].Offset })
+	var lines []string
+	start := int64(0)
+	for _, r := range rs {
+		if r.Offset < start || r.Offset%ptrSize != 0 || r.Offset+ptrSize > int64(len(raw)) {
+			return nil, fmt.Errorf("aggregate pointer relocation offset %d is out of range/overlapping", r.Offset)
+		}
+		if r.Offset > start {
+			lines = append(lines, dbBytesLine(raw[start:r.Offset]))
+		}
+		label, err := g.dataPointerLabel(r.Value)
+		if err != nil {
+			return nil, err
+		}
+		lines = append(lines, "dq "+label)
+		start = r.Offset + ptrSize
+	}
+	if start < int64(len(raw)) {
+		lines = append(lines, dbBytesLine(raw[start:]))
+	}
+	return lines, nil
+}
+
+func writeDataLines(b *strings.Builder, label string, lines []string) {
+	for i, line := range lines {
+		if i == 0 {
+			fmt.Fprintf(b, "%s %s\n", label, line)
+		} else {
+			fmt.Fprintf(b, "%s\n", line)
+		}
+	}
+}
+
 func (g *x64Gen) emitGlobals() error {
 	if len(g.mod.Globals) == 0 && !g.needArgs {
 		return nil
@@ -1505,11 +1555,11 @@ func (g *x64Gen) emitGlobals() error {
 				if int64(len(gl.InitBytes)) != sz {
 					return fmt.Errorf("global array @%s InitBytes has %d bytes, want %d", gl.Name, len(gl.InitBytes), sz)
 				}
-				parts := make([]string, len(gl.InitBytes))
-				for i, b := range gl.InitBytes {
-					parts[i] = strconv.Itoa(int(b))
+				lines, err := g.aggregateDataLines(gl.InitBytes, gl.InitPtrs)
+				if err != nil {
+					return fmt.Errorf("global array @%s initializer: %w", gl.Name, err)
 				}
-				fmt.Fprintf(&data, "%s db %s\n", label, strings.Join(parts, ", "))
+				writeDataLines(&data, label, lines)
 				continue
 			}
 			if len(gl.InitElems) == 0 {
@@ -1602,11 +1652,11 @@ func (g *x64Gen) emitGlobals() error {
 				if int64(len(gl.InitBytes)) != sz {
 					return fmt.Errorf("global aggregate @%s InitBytes has %d bytes, want %d", gl.Name, len(gl.InitBytes), sz)
 				}
-				parts := make([]string, len(gl.InitBytes))
-				for i, b := range gl.InitBytes {
-					parts[i] = strconv.Itoa(int(b))
+				lines, err := g.aggregateDataLines(gl.InitBytes, gl.InitPtrs)
+				if err != nil {
+					return fmt.Errorf("global aggregate @%s initializer: %w", gl.Name, err)
 				}
-				fmt.Fprintf(&data, "%s db %s\n", label, strings.Join(parts, ", "))
+				writeDataLines(&data, label, lines)
 				continue
 			}
 			fmt.Fprintf(&bss, "%s resb %d\n", label, sz)

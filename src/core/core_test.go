@@ -607,6 +607,20 @@ func TestGlobalStructInitBytes(t *testing.T) {
 	if err := m.Verify(); err == nil || !strings.Contains(err.Error(), "InitBytes") {
 		t.Fatalf("wrong struct InitBytes size error = %v", err)
 	}
+	g.InitBytes = nil
+	// Pointer relocation slots inside InitBytes (e.g. &global in a struct).
+	pt := StructOf("Ptr", Field{"p", PtrTo(I32)}, Field{"n", I32})
+	gptr := m.NewGlobal("gptr", pt, 8)
+	gptr.InitBytes = make([]byte, 16)
+	base := m.NewGlobal("base", I32, 4)
+	gptr.InitPtrs = []GlobalReloc{{Offset: 0, Value: &Value{Kind: VGlobal, Type: PtrTo(I32), Global: base}}}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify struct InitPtrs: %v", err)
+	}
+	gptr.InitPtrs = []GlobalReloc{{Offset: 3, Value: &Value{Kind: VGlobal, Type: PtrTo(I32), Global: base}}}
+	if err := m.Verify(); err == nil || !strings.Contains(err.Error(), "InitPtrs") {
+		t.Fatalf("misaligned InitPtrs error = %v", err)
+	}
 }
 
 func TestImportLibraryHint(t *testing.T) {

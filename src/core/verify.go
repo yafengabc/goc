@@ -49,6 +49,9 @@ func (m *Module) Verify() error {
 		if g.Align < 0 || (g.Align > 0 && !isPow2(g.Align)) {
 			return fmt.Errorf("global @%s: invalid alignment %d", g.Name, g.Align)
 		}
+		globals[g.Name] = g
+	}
+	for _, g := range m.Globals {
 		if g.Type.Kind == ArrayKind {
 			if g.Init != nil {
 				return fmt.Errorf("global @%s: array initializer must use InitElems/InitBytes", g.Name)
@@ -109,13 +112,32 @@ func (m *Module) Verify() error {
 					return fmt.Errorf("global @%s: InitBytes has %d bytes, want %d", g.Name, len(g.InitBytes), sz)
 				}
 			}
+			if len(g.InitPtrs) != 0 {
+				if len(g.InitBytes) == 0 {
+					return fmt.Errorf("global @%s: InitPtrs requires InitBytes", g.Name)
+				}
+				ptrSize := int64(8)
+				if m.Target != nil && m.Target.PointerBits > 0 {
+					ptrSize = int64(m.Target.PointerBits / 8)
+				}
+				for i, r := range g.InitPtrs {
+					if r.Offset < 0 || r.Offset%ptrSize != 0 || r.Offset+ptrSize > int64(len(g.InitBytes)) {
+						return fmt.Errorf("global @%s: InitPtrs[%d] offset %d is out of range/aligned", g.Name, i, r.Offset)
+					}
+					if r.Value == nil || (r.Value.Kind != VGlobal && r.Value.Kind != VFunc) {
+						return fmt.Errorf("global @%s: InitPtrs[%d] must be a VGlobal/VFunc relocation", g.Name, i)
+					}
+					if err := checkValueKind(m, r.Value, nil, globals); err != nil {
+						return fmt.Errorf("global @%s: InitPtrs[%d]: %v", g.Name, i, err)
+					}
+				}
+			}
 			if g.Init != nil {
 				if err := verifyConstant(m, g.Init, g.Type); err != nil {
 					return fmt.Errorf("global @%s: initializer: %v", g.Name, err)
 				}
 			}
 		}
-		globals[g.Name] = g
 	}
 	for _, fn := range m.Functions {
 		if !fn.External && fn.ImportLibrary != "" {

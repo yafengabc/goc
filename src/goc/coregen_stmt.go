@@ -562,11 +562,12 @@ func (fg *funcGen) emitStaticLocal(d *frontend.DeclStmt, ct *core.Type) error {
 			if !ok {
 				return fmt.Errorf("static local aggregate %q initializer must use braces in M1", d.Name)
 			}
-			raw, err := fg.cg.constAggregateInitBytes(d.Typ, bi)
+			raw, relocs, err := fg.cg.constAggregateInit(d.Typ, bi)
 			if err != nil {
 				return fmt.Errorf("static local %q initializer: %w", d.Name, err)
 			}
 			g.InitBytes = raw
+			g.InitPtrs = relocs
 		} else if isArray {
 			if sl, ok := d.Init.(*frontend.StrLit); ok {
 				raw, err := fg.cg.stringArrayInitBytes(d.Typ, sl)

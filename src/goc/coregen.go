@@ -374,11 +374,12 @@ func (cg *coreGen) addGlobal(g *frontend.DeclStmt) error {
 			if !ok {
 				return fmt.Errorf("global @%s: aggregate initializer must use braces in M1", g.Name)
 			}
-			raw, err := cg.constAggregateInitBytes(g.Typ, bi)
+			raw, relocs, err := cg.constAggregateInit(g.Typ, bi)
 			if err != nil {
 				return fmt.Errorf("global @%s initializer: %w", g.Name, err)
 			}
 			cg.globals[g.Name].InitBytes = raw
+			cg.globals[g.Name].InitPtrs = relocs
 		} else {
 			initExpr := g.Init
 			if bi, ok := initExpr.(*frontend.BraceInit); ok {
@@ -492,31 +493,33 @@ func (cg *coreGen) constArrayBraceInit(typ *frontend.Type, bi *frontend.BraceIni
 	return vals, nil
 }
 
-// constAggregateInitBytes folds a constant brace initializer for a struct,
-// union, or array object into the exact raw bytes of its target layout.
-func (cg *coreGen) constAggregateInitBytes(typ *frontend.Type, bi *frontend.BraceInit) ([]byte, error) {
+// constAggregateInit folds a constant brace initializer for a struct, union,
+// or array object into the exact raw bytes of its target layout, plus pointer
+// relocation slots for &global/function/string pointer fields.
+func (cg *coreGen) constAggregateInit(typ *frontend.Type, bi *frontend.BraceInit) ([]byte, []core.GlobalReloc, error) {
 	if bi == nil {
-		return nil, fmt.Errorf("nil aggregate initializer")
+		return nil, nil, fmt.Errorf("nil aggregate initializer")
 	}
 	ct, err := cg.convertType(typ)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	sz, err := cg.ti.SizeOf(ct)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if sz < 0 || sz > 1<<20 {
-		return nil, fmt.Errorf("aggregate initializer size %d is not supported", sz)
+		return nil, nil, fmt.Errorf("aggregate initializer size %d is not supported", sz)
 	}
 	raw := make([]byte, sz)
-	if err := cg.writeConstObjectBytes(ct, typ, bi, raw, 0); err != nil {
-		return nil, err
+	var relocs []core.GlobalReloc
+	if err := cg.writeConstObjectBytes(ct, typ, bi, raw, 0, &relocs); err != nil {
+		return nil, nil, err
 	}
-	return raw, nil
+	return raw, relocs, nil
 }
 
-func (cg *coreGen) writeConstObjectBytes(ct *core.Type, ft *frontend.Type, e frontend.Expr, raw []byte, off int64) error {
+func (cg *coreGen) writeConstObjectBytes(ct *core.Type, ft *frontend.Type, e frontend.Expr, raw []byte, off int64, relocs *[]core.GlobalReloc) error {
 	if bi, ok := e.(*frontend.BraceInit); ok {
 		switch ft.Kind {
 		case frontend.KArr:
@@ -550,7 +553,7 @@ func (cg *coreGen) writeConstObjectBytes(ct *core.Type, ft *frontend.Type, e fro
 					}
 					continue
 				}
-				if err := cg.writeConstObjectBytes(elemCt, ft.Elem, el.E, raw, off+int64(idx)*stride); err != nil {
+				if err := cg.writeConstObjectBytes(elemCt, ft.Elem, el.E, raw, off+int64(idx)*stride, relocs); err != nil {
 					return err
 				}
 			}
@@ -574,7 +577,7 @@ func (cg *coreGen) writeConstObjectBytes(ct *core.Type, ft *frontend.Type, e fro
 				if idx < 0 || idx >= len(ft.Members) {
 					continue
 				}
-				if err := cg.writeConstObjectBytes(ct.Fields[idx].Type, ft.Members[idx].Type, el.E, raw, off+lay.Offsets[idx]); err != nil {
+				if err := cg.writeConstObjectBytes(ct.Fields[idx].Type, ft.Members[idx].Type, el.E, raw, off+lay.Offsets[idx], relocs); err != nil {
 					return err
 				}
 			}
@@ -600,7 +603,7 @@ func (cg *coreGen) writeConstObjectBytes(ct *core.Type, ft *frontend.Type, e fro
 			if idx >= len(ft.Members) {
 				return nil
 			}
-			return cg.writeConstObjectBytes(ct.Fields[idx].Type, ft.Members[idx].Type, el.E, raw, off)
+			return cg.writeConstObjectBytes(ct.Fields[idx].Type, ft.Members[idx].Type, el.E, raw, off, relocs)
 		default:
 			return fmt.Errorf("braced initializer for scalar type %s", ft)
 		}
@@ -618,7 +621,7 @@ func (cg *coreGen) writeConstObjectBytes(ct *core.Type, ft *frontend.Type, e fro
 	if err != nil {
 		return err
 	}
-	return cg.encodeConstBytes(v, ct, raw, off)
+	return cg.encodeConstBytes(v, ct, raw, off, relocs)
 }
 
 func (cg *coreGen) writeConstStringBytes(ct *core.Type, sl *frontend.StrLit, raw []byte, off int64) error {
@@ -636,7 +639,7 @@ func (cg *coreGen) writeConstStringBytes(ct *core.Type, sl *frontend.StrLit, raw
 	return nil
 }
 
-func (cg *coreGen) encodeConstBytes(v *core.Value, ct *core.Type, raw []byte, off int64) error {
+func (cg *coreGen) encodeConstBytes(v *core.Value, ct *core.Type, raw []byte, off int64, relocs *[]core.GlobalReloc) error {
 	if v == nil || ct == nil {
 		return fmt.Errorf("nil aggregate constant")
 	}
@@ -667,8 +670,16 @@ func (cg *coreGen) encodeConstBytes(v *core.Value, ct *core.Type, raw []byte, of
 		return nil
 	case core.VConstNull:
 		return nil
+	case core.VGlobal, core.VFunc:
+		if sz != int64(cg.ti.PointerBits/8) {
+			return fmt.Errorf("relocated pointer field has unexpected width %d", sz)
+		}
+		if relocs != nil {
+			*relocs = append(*relocs, core.GlobalReloc{Offset: off, Value: v})
+		}
+		return nil
 	default:
-		return fmt.Errorf("relocated/pointer field in a global aggregate initializer is not implemented in M1")
+		return fmt.Errorf("unsupported relocated field kind %d in aggregate initializer", v.Kind)
 	}
 }
 
