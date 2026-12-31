@@ -207,8 +207,8 @@ C AST (goc/frontend)
 - coregen：函数标识符/`&func` 求值为函数指针；`*fp` 作为函数指示符不再错误 load；
   `fp(args)`、`(*fp)(args)`、函数指针参数/返回值、全局/局部函数指针变量、函数指针
   数组初始化都通过 `Builder.CallIndirect` 降低；变量会按 C 语义遮蔽同名函数。
-- 运行期取外部 DLL 函数地址通过 `mov reg, [rip+IAT:name]` 支持（PE 与 COFF 对象均可）；
-  外部 DLL 函数地址作为全局/static 常量初始值的重定位仍未实现。
+- 取外部 DLL 函数地址：运行期通过 `mov reg, [rip+IAT:name]`，全局/static 数据初值
+  通过 IAT thunk 支持（见下一节），PE 与 COFF 对象路径均可。
 - 测试：core IR 验证/打印；coregen IR 检查；x64 实际运行 `fp`/`*fp`/函数指针参数、
   函数指针数组、全局函数指针、6 参数间接调用；多单元 COFF 对象用外部函数地址
   跨单元链接，并与旧 goc 差分。
@@ -238,9 +238,25 @@ C AST (goc/frontend)
   `goa.AssembleObject` 通过 `InternalSyms` 让 COFF 输出 `IMAGE_SYM_CLASS_STATIC`。
 - CLI 的单元前缀改为“源文件名 + 完整路径 FNV32”，避免不同目录下同名源文件的
   生成静态标签冲突（gocld 仍按名字处理 COFF 静态符号，前缀作为额外保险）。
-- 仍明确限制：外部 DLL 函数地址作为全局/static 常量初始值（数据重定位到 IAT）未实现。
 - 测试：外部 Win32 函数指针在 exe/object 路径运行；内部符号元数据与汇编标签映射；
   多单元对象链接。
+
+## M2 Windows PE：IAT thunk 支持全局函数指针初值
+
+- x64 后端扫描模块全局标量/数组初值：若 `VFunc` 指向带 `ImportLibrary` 的外部函数，
+  为该函数生成一个 text thunk：
+
+```asm
+__goc_iat_thunk_GetCurrentProcessId:
+    jmp [rip+IAT:GetCurrentProcessId]
+```
+
+  数据槽通过 `dq __goc_iat_thunk_*` 重定位到本地 thunk；调用它等价于经 IAT 间接
+  跳到真实导入函数，避免把 IAT 槽地址误当成函数地址。
+- 同一导入函数只生成一个 thunk；普通直接调用仍走 `call` 的 IAT 路径，运行期取地址
+  仍走 `mov reg, [rip+IAT:name]`。
+- 测试：Win32 `GetCurrentProcessId`/`GetCurrentThreadId` 作为全局函数指针和函数指针
+  数组初值，在 PE 可执行与 COFF 对象链接路径实际运行；coregen 校验 IR 初值和导入声明。
 
 ## 9. 风险与控制
 

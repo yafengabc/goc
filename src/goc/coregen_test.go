@@ -424,6 +424,27 @@ int main(void) {
 	}
 }
 
+func TestCoreGenGlobalWin32FuncPtrInit(t *testing.T) {
+	src := `
+extern int GetCurrentProcessId(void), kernel32;
+extern int GetCurrentThreadId(void), kernel32;
+int (*gp)(void) = GetCurrentProcessId;
+int (*gaps[2])(void) = {GetCurrentProcessId, GetCurrentThreadId};
+int main(void) {
+    return gp() > 0 && gaps[0]() > 0 && gaps[1]() > 0 ? 7 : 9;
+}`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`global @gp : *() -> i32 = @GetCurrentProcessId`,
+		`global @gaps : [2 x *() -> i32] = [@GetCurrentProcessId, @GetCurrentThreadId]`,
+		`declare func @GetCurrentProcessId() -> i32 import "kernel32"`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+}
+
 func TestCoreGenExternalImportLibrary(t *testing.T) {
 	src := `
 extern int GetCurrentProcessId(void), kernel32;

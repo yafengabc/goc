@@ -460,6 +460,42 @@ int get(void) { return helper(); }`
 	}
 }
 
+func TestCoreX64GlobalWin32FuncPtrInit(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Win32 import execution is Windows-only")
+	}
+	coreRunExit(t, `
+extern int GetCurrentProcessId(void), kernel32;
+extern int GetCurrentThreadId(void), kernel32;
+int (*gp)(void) = GetCurrentProcessId;
+int (*gaps[2])(void) = {GetCurrentProcessId, GetCurrentThreadId};
+int main(void) {
+    return gp() > 0 && gaps[0]() > 0 && gaps[1]() > 0 ? 7 : 9;
+}`, 7)
+}
+
+func TestCoreX64ObjectModeWin32GlobalFuncPtr(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Win32 import execution is Windows-only")
+	}
+	src := `
+extern int GetCurrentProcessId(void), kernel32;
+extern int GetCurrentThreadId(void), kernel32;
+int (*gp)(void) = GetCurrentProcessId;
+int (*gaps[2])(void) = {GetCurrentProcessId, GetCurrentThreadId};
+int main(void) {
+    return gp() > 0 && gaps[0]() > 0 && gaps[1]() > 0 ? 7 : 9;
+}`
+	asm, _ := coreRelocAsmInternalsForUnit(t, src, "winapi_gfp")
+	if !strings.Contains(asm, "__goc_iat_thunk_GetCurrentProcessId:") ||
+		!strings.Contains(asm, "__goc_iat_thunk_GetCurrentThreadId:") {
+		t.Fatalf("missing IAT thunks in object assembly:\n%s", asm)
+	}
+	if got := linkCoreObjectsAndExit(t, src); got != 7 {
+		t.Fatalf("object Win32 global function pointer exit = %d, want 7", got)
+	}
+}
+
 func TestCoreX64ObjectModeGlobalFuncPtr(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("linked PE execution is Windows-only")
