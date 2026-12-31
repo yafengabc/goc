@@ -1884,6 +1884,57 @@ int main(void) {
 }`, int(want&255))
 }
 
+func TestCoreX64VectorizationOptGating(t *testing.T) {
+	src := `
+volatile int vn = 8;
+int sum(int *p, int n) {
+    int s = 0;
+    int i;
+    for (i = 0; i < n; i++) s = s + p[i];
+    return s;
+}
+int main(void) {
+    int a[8];
+    int i;
+    for (i = 0; i < 8; i++) a[i] = i + 1;
+    return sum(a, vn);
+}`
+	emit := func(opts CoreX64Options) string {
+		prog, err := parseCoreModule(t, src)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mod, err := GenCoreModule(prog, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		asm, err := EmitCoreX64WithOptions(mod, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return asm
+	}
+	cases := []struct {
+		name string
+		opts CoreX64Options
+		want bool
+	}{
+		{"default", CoreX64Options{}, true},
+		{"explicit-O0", CoreX64Options{OptSet: true, OptLevel: 0}, false},
+		{"explicit-O1", CoreX64Options{OptSet: true, OptLevel: 1}, false},
+		{"explicit-Os", CoreX64Options{OptSet: true, OptLevel: 2}, false},
+		{"explicit-O2", CoreX64Options{OptSet: true, OptLevel: 3}, true},
+		{"explicit-O3", CoreX64Options{OptSet: true, OptLevel: 4}, true},
+	}
+	for _, tc := range cases {
+		asm := emit(tc.opts)
+		got := strings.Contains(asm, "movdqu")
+		if got != tc.want {
+			t.Errorf("%s: vectorized = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
 func TestCoreX64ObjectModeVectorLoop(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("linked Win64 execution is Windows-only")

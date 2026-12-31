@@ -90,11 +90,20 @@ func TestParseArgsOptLevels(t *testing.T) {
 		if cfg.opt != tc.want {
 			t.Errorf("%s: opt = %d, want %d", tc.flag, cfg.opt, tc.want)
 		}
+		if !cfg.optSet {
+			t.Errorf("%s: optSet = false, want true", tc.flag)
+		}
+	}
+	// No explicit -O leaves optSet false so the core backend can keep its
+	// default pipeline.
+	cfg, _ := parseArgs([]string{"-c", "a.c"})
+	if cfg.opt != 0 || cfg.optSet {
+		t.Errorf("default: opt = %d, optSet = %v, want 0/false", cfg.opt, cfg.optSet)
 	}
 	// Unknown suffixes stay accepted-and-ignored (level untouched, i.e. 0).
-	cfg, _ := parseArgs([]string{"-c", "-Owebsite", "a.c"})
-	if cfg.opt != 0 {
-		t.Errorf("-Owebsite: opt = %d, want 0 (ignored)", cfg.opt)
+	cfg, _ = parseArgs([]string{"-c", "-Owebsite", "a.c"})
+	if cfg.opt != 0 || cfg.optSet {
+		t.Errorf("-Owebsite: opt = %d, optSet = %v, want 0/false (ignored)", cfg.opt, cfg.optSet)
 	}
 }
 

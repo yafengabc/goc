@@ -39,6 +39,7 @@ type x64Gen struct {
 	frame        int
 	callArea     int
 	directRet    map[*core.Value]bool
+	vectorize    bool
 	vecPlans     map[vecEdge]*vecLoopPlan
 	vecConsts    map[[4]uint32]string
 	vecConstList []vecConstEntry
@@ -56,6 +57,11 @@ type x64Gen struct {
 // hint, so the assembly can be assembled into a COFF .o and linked later.
 type CoreX64Options struct {
 	Relocatable bool
+	// OptLevel is the numeric goc optimisation level (0..4) and is only
+	// consulted when OptSet is true. When no explicit -O flag was given
+	// (OptSet false), the backend keeps its default pipeline.
+	OptLevel int
+	OptSet   bool
 }
 
 // CoreX64InternalSymbols returns the emitted assembly symbol names for core
@@ -129,7 +135,11 @@ func EmitCoreX64WithOptions(m *core.Module, opts CoreX64Options) (string, error)
 	if err := m.Verify(); err != nil {
 		return "", fmt.Errorf("core layout blocks: %w", err)
 	}
-	g := &x64Gen{mod: m, ti: m.Target, relocatable: opts.Relocatable}
+	// Targeted SSE2 loop vectorization trades code size for speed, so explicit
+	// size-oriented/disabled levels (-O0/-O1/-Os/-Oz) keep loops scalar;
+	// -O2+ enables it. With no explicit -O, preserve the backend default.
+	vectorize := !opts.OptSet || opts.OptLevel >= 3
+	g := &x64Gen{mod: m, ti: m.Target, relocatable: opts.Relocatable, vectorize: vectorize}
 	for _, fn := range m.Functions {
 		if fn != nil && !fn.External && fn.Name == "main" {
 			g.hasMain = true
@@ -865,35 +875,37 @@ func (g *x64Gen) emitFunction(fn *core.Function) error {
 	}
 	g.curFn = fn
 	g.vecPlans = map[vecEdge]*vecLoopPlan{}
-	for _, pre := range fn.Blocks {
-		if pre == nil || len(pre.Instrs) == 0 {
-			continue
-		}
-		preTerm := pre.Instrs[len(pre.Instrs)-1]
-		if preTerm == nil {
-			continue
-		}
-		var targets []*core.Block
-		switch preTerm.Op {
-		case core.OpBr:
-			targets = append(targets, preTerm.Target)
-		case core.OpCondBr:
-			targets = append(targets, preTerm.True, preTerm.False)
-		}
-		for _, h := range targets {
-			if h == nil || len(h.Instrs) == 0 {
+	if g.vectorize {
+		for _, pre := range fn.Blocks {
+			if pre == nil || len(pre.Instrs) == 0 {
 				continue
 			}
-			hTerm := h.Instrs[len(h.Instrs)-1]
-			if hTerm == nil || hTerm.Op != core.OpCondBr || hTerm.True == nil {
+			preTerm := pre.Instrs[len(pre.Instrs)-1]
+			if preTerm == nil {
 				continue
 			}
-			key := vecEdge{pre: pre, header: h}
-			if _, exists := g.vecPlans[key]; exists {
-				continue
+			var targets []*core.Block
+			switch preTerm.Op {
+			case core.OpBr:
+				targets = append(targets, preTerm.Target)
+			case core.OpCondBr:
+				targets = append(targets, preTerm.True, preTerm.False)
 			}
-			if plan := g.matchVecLoop(fn, h, hTerm.True, pre, g.useCount); plan != nil {
-				g.vecPlans[key] = plan
+			for _, h := range targets {
+				if h == nil || len(h.Instrs) == 0 {
+					continue
+				}
+				hTerm := h.Instrs[len(h.Instrs)-1]
+				if hTerm == nil || hTerm.Op != core.OpCondBr || hTerm.True == nil {
+					continue
+				}
+				key := vecEdge{pre: pre, header: h}
+				if _, exists := g.vecPlans[key]; exists {
+					continue
+				}
+				if plan := g.matchVecLoop(fn, h, hTerm.True, pre, g.useCount); plan != nil {
+					g.vecPlans[key] = plan
+				}
 			}
 		}
 	}

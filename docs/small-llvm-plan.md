@@ -919,6 +919,9 @@ __goc_iat_thunk_GetCurrentProcessId:
     `TestCoreX64VectorConstantBoundAndNegativeConst`、
     `TestCoreX64ObjectModeVectorLoop`、`TestCoreX64VectorEmitsSSE2Body`、
     `TestCoreX64VectorSkipsSmallConstantLoops`。
+    选项控制：`buildCfg.optSet` 记录是否显式传入 `-O`，`-core-x64` 把
+    `OptLevel/OptSet` 传入 `CoreX64Options`；未传 `-O` 保留默认开启，
+    显式 `-O0/-O1/-Os/-Oz` 关闭向量化，`-O2/-O3/-Ofast` 开启（速度换体积）。
     A/B：输入 `array_sum` 两个运行时上界循环均被向量化，`.text` 207→480 B
     （另有 80 B `.rdata` 常量），速度 217→88 ms（clang `-Os` 186 ms）；
     toscc `sieve` 的 200 次清零循环向量化，`.text` 285→333 B，速度
@@ -961,6 +964,7 @@ __goc_iat_thunk_GetCurrentProcessId:
   `TestCoreX64VectorStoreOpsRuntimeBound`、`TestCoreX64VectorUnsigned`、
   `TestCoreX64VectorConstantBoundAndNegativeConst`、
   `TestCoreX64ObjectModeVectorLoop`、`TestCoreX64VectorEmitsSSE2Body`、
+  `TestCoreX64VectorizationOptGating`、
   `TestCoreX64VectorSkipsSmallConstantLoops`
   校验条件折叠、常量代数化简、常量 cast 折叠、有符号 2 次幂 div/rem、窄扩展
   折叠、trunc 前冗余 mask、平凡 phi 折叠、仿射线性式规范化、菱形选择

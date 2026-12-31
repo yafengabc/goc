@@ -463,7 +463,11 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 		if err != nil {
 			return "", fmt.Errorf("core IR: %w", err)
 		}
-		asm, err := EmitCoreX64WithOptions(mod, CoreX64Options{Relocatable: cfg.mode == "object"})
+		asm, err := EmitCoreX64WithOptions(mod, CoreX64Options{
+			Relocatable: cfg.mode == "object",
+			OptLevel:    cfg.opt,
+			OptSet:      cfg.optSet,
+		})
 		if err != nil {
 			return "", fmt.Errorf("core x64 backend: %w", err)
 		}
@@ -739,6 +743,7 @@ type buildCfg struct {
 	linux  bool
 	winGUI bool // -mwindows: PE subsystem 2 (GUI), no console window
 	opt    int  // optimisation level from -O<level> (0 = none)
+	optSet bool // an explicit -O flag was supplied (even -O0)
 	// llvm selects the LLVM back end: the user's own functions are compiled by
 	// LLVM from IR, while the entry stub, the globals and the C runtime still
 	// come from goa's own assembler. Requires a libLLVM shared library at run
@@ -893,6 +898,7 @@ func parseArgs(args []string) (buildCfg, bool) {
 				// accepted-and-ignored, like every unimplemented gcc option.
 				if lvl := optFromSuffix(arg[2:]); lvl >= 0 {
 					cfg.opt = lvl
+					cfg.optSet = true
 				}
 				continue
 			case 'l', 'L', 'm', 'W', 'f', 'g', 's':
@@ -934,6 +940,7 @@ func parseArgs(args []string) (buildCfg, bool) {
 			// Bare -O means -O1 (gcc); an "=level" value is honoured too.
 			if lvl := optFromSuffix(val); lvl >= 0 {
 				cfg.opt = lvl
+				cfg.optSet = true
 			}
 		case "-Wall", "-Wextra", "-Werror", "-Wshadow", "-w",
 			"-std", "-m", "-g", "-static", "-shared", "-pthread",
