@@ -250,17 +250,25 @@ func (g *x64Gen) loadVal(v *core.Value, reg string) error {
 		}
 		fmt.Fprintf(&g.out, "\tlea %s, [rip+%s]\n", reg, g.glbLabel(v.Global.Name))
 	case core.VFunc:
-		if v.Func == nil {
-			return fmt.Errorf("function value without function")
+		label, err := g.funcAddrLabel(v.Func)
+		if err != nil {
+			return err
 		}
-		if v.Func.External && (!g.relocatable || v.Func.ImportLibrary != "") {
-			return fmt.Errorf("address of external function @%s is not implemented in core x64 backend", v.Func.Name)
-		}
-		fmt.Fprintf(&g.out, "\tlea %s, [rip+%s]\n", reg, g.fnLabel(v.Func.Name))
+		fmt.Fprintf(&g.out, "\tlea %s, [rip+%s]\n", reg, label)
 	default:
 		return fmt.Errorf("unsupported value kind %d", v.Kind)
 	}
 	return nil
+}
+
+func (g *x64Gen) funcAddrLabel(fn *core.Function) (string, error) {
+	if fn == nil {
+		return "", fmt.Errorf("function address without function")
+	}
+	if fn.External && (!g.relocatable || fn.ImportLibrary != "") {
+		return "", fmt.Errorf("address of external function @%s is not implemented in core x64 backend", fn.Name)
+	}
+	return g.fnLabel(fn.Name), nil
 }
 
 func (g *x64Gen) storeResult(in *core.Instr, reg string) error {
@@ -926,9 +934,31 @@ func (g *x64Gen) emitGlobals() error {
 				return fmt.Errorf("global array @%s initializer has %d leaves, want %d", gl.Name, len(gl.InitElems), len(leaves))
 			}
 			var raw []byte
+			var dataLines []string
+			flushRaw := func() {
+				if len(raw) == 0 {
+					return
+				}
+				parts := make([]string, len(raw))
+				for i, b := range raw {
+					parts[i] = strconv.Itoa(int(b))
+				}
+				dataLines = append(dataLines, "db "+strings.Join(parts, ", "))
+				raw = nil
+			}
 			for i, lt := range leaves {
+				v := gl.InitElems[i]
+				if v != nil && v.Kind == core.VFunc {
+					flushRaw()
+					fnLabel, err := g.funcAddrLabel(v.Func)
+					if err != nil {
+						return fmt.Errorf("global array @%s element %d: %w", gl.Name, i, err)
+					}
+					dataLines = append(dataLines, "dq "+fnLabel)
+					continue
+				}
 				var val uint64
-				if v := gl.InitElems[i]; v != nil {
+				if v != nil {
 					switch v.Kind {
 					case core.VConstInt:
 						val = uint64(v.Int)
@@ -949,15 +979,28 @@ func (g *x64Gen) emitGlobals() error {
 					raw = append(raw, byte(val>>(8*uint(b))))
 				}
 			}
-			parts := make([]string, len(raw))
-			for i, b := range raw {
-				parts[i] = strconv.Itoa(int(b))
+			flushRaw()
+			for i, line := range dataLines {
+				if i == 0 {
+					fmt.Fprintf(&data, "%s %s\n", label, line)
+				} else {
+					fmt.Fprintf(&data, "%s\n", line)
+				}
 			}
-			fmt.Fprintf(&data, "%s db %s\n", label, strings.Join(parts, ", "))
 			continue
 		}
 		if gl.Type.IsStruct() {
 			return fmt.Errorf("struct global @%s not supported in M2 initial backend", gl.Name)
+		}
+		if gl.Init != nil && gl.Init.Kind == core.VFunc {
+			fnLabel, err := g.funcAddrLabel(gl.Init.Func)
+			if err != nil {
+				return fmt.Errorf("global @%s initializer: %w", gl.Name, err)
+			}
+			// A symbol-valued dq emits an absolute 64-bit pointer relocation;
+			// goa resolves it to a PE virtual address or a COFF ADDR64.
+			fmt.Fprintf(&data, "%s dq %s\n", label, fnLabel)
+			continue
 		}
 		var val int64
 		if gl.Init != nil {

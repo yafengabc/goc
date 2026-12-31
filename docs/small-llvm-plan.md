@@ -207,11 +207,24 @@ C AST (goc/frontend)
 - coregen：函数标识符/`&func` 求值为函数指针；`*fp` 作为函数指示符不再错误 load；
   `fp(args)`、`(*fp)(args)`、函数指针参数/返回值、全局/局部函数指针变量、函数指针
   数组初始化都通过 `Builder.CallIndirect` 降低；变量会按 C 语义遮蔽同名函数。
-- 仍明确拒绝：全局/static 函数指针常量的符号初值（需数据重定位），以及外部 DLL
-  函数的地址取值。
+- 仍明确拒绝：外部 DLL 函数的地址取值（IAT 地址装载尚未实现）。
 - 测试：core IR 验证/打印；coregen IR 检查；x64 实际运行 `fp`/`*fp`/函数指针参数、
   函数指针数组、全局函数指针、6 参数间接调用；多单元 COFF 对象用外部函数地址
   跨单元链接，并与旧 goc 差分。
+
+## M2 Windows PE 数据重定位：函数指针常量
+
+- `goa` 的 `dq` 现在与 AT&T `.quad` 一样支持符号操作数：保留 8 字节并记录
+  `absolute+wide+virtual` 修正；PE 可执行文件解析为 `ImageBase+RVA`，COFF 对象记录
+  `IMAGE_REL_AMD64_ADDR64` 供链接器跨单元重定位。整数/浮点 `dq` 语义不变。
+- core IR：`Global.Init` 允许 `VFunc`；验证器检查函数属于本模块且地址类型匹配；
+  printer 输出 `global @gp : *(...) -> ... = @add`。
+- `coregen.constInit`：支持函数设计符、`&func`（以及外层 cast）作为函数指针常量初值，
+  全局/static 标量以及全局/static 函数指针数组都可初始化；非函数指针目标仍拒绝。
+- x64 `emitGlobals`：标量函数指针初值生成 `dq func`；数组叶子按类型混合生成 `db`
+  字节和 `dq func` 符号，支持全部或部分初始化、嵌套数组和指定初始化。
+- 测试：全局/static 函数指针和函数指针数组初始化实际运行；多单元 COFF 对象中
+  `unitB` 的全局函数指针指向 `unitA` 定义函数，经 ADDR64 重定位链接并运行。
 
 ## 9. 风险与控制
 

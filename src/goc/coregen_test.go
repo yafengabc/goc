@@ -376,6 +376,30 @@ int main(void) {
 	}
 }
 
+func TestCoreGenFunctionPointerInitializers(t *testing.T) {
+	src := `
+int add(int a, int b) { return a + b; }
+int mul(int a, int b) { return a * b; }
+int (*gp)(int, int) = add;
+int (*gops[2])(int, int) = {add, mul};
+static int (*sp)(int, int) = &mul;
+int main(void) {
+    static int (*fp)(int, int) = add;
+    return gp(1, 2) + gops[1](3, 4) + sp(2, 3) + fp(4, 5);
+}`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`global @gp : *(i32, i32) -> i32 = @add`,
+		`global @gops : [2 x *(i32, i32) -> i32] = [@add, @mul]`,
+		`global @sp : *(i32, i32) -> i32 = @mul`,
+		`global @__goc_static_0_fp : *(i32, i32) -> i32 = @add`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+}
+
 func TestCoreGenExternalImportLibrary(t *testing.T) {
 	src := `
 extern int GetCurrentProcessId(void), kernel32;

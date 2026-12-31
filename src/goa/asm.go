@@ -2054,7 +2054,21 @@ func (a *Assembler) emitDQ(rest string) error {
 			a.emitInt64(int64(math.Float64bits(f)))
 			continue
 		}
-		return fmt.Errorf("bad dq operand %q", t)
+		// Symbol reference: reserve 8 bytes and emit an absolute 64-bit
+		// pointer relocation, the same shape attDataDQ uses for .quad. This is
+		// what initialises a global/static function pointer (or data pointer)
+		// to a label in the current unit or another object. Applying the
+		// relocation in a PE executable adds ImageBase (virtual), while a COFF
+		// object records IMAGE_REL_AMD64_ADDR64 for the linker.
+		if !isSymName(t) {
+			return fmt.Errorf("bad dq operand %q", t)
+		}
+		off := a.curOff()
+		a.emitInt64(0)
+		a.fixups = append(a.fixups, Fixup{
+			sect: a.cur, off: off, sym: a.qualify(t),
+			absolute: true, wide: true, virtual: true,
+		})
 	}
 	return nil
 }

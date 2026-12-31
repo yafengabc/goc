@@ -397,6 +397,36 @@ func TestFuncAddrAndIndirectCall(t *testing.T) {
 	}
 }
 
+func TestGlobalFunctionPointerInitializer(t *testing.T) {
+	m := NewModule("gfp", X86_64Windows())
+	add, err := m.NewFunction("add", FuncOf(I32, []*Type{I32, I32}, false), []string{"a", "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ba := NewBuilder(add)
+	ba.Ret(ba.Add(add.Params[0], add.Params[1]))
+	fpt := PtrTo(add.Type)
+	gp := m.NewGlobal("gp", fpt, 0)
+	gp.Init = &Value{Kind: VFunc, Type: fpt, Func: add}
+	mainFn, _ := m.NewFunction("main", FuncOf(I32, nil, false), nil)
+	b := NewBuilder(mainFn)
+	addr := b.GlobalAddr(gp)
+	fp := b.Load(addr, 8, false)
+	r := b.CallIndirect(fp, b.ConstInt(40, I32), b.ConstInt(2, I32))
+	b.Ret(r)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify global function pointer: %v", err)
+	}
+	if text := m.String(); !strings.Contains(text, `global @gp : *(i32, i32) -> i32 = @add`) {
+		t.Errorf("global function pointer print:\n%s", text)
+	}
+	// Wrong initializer type is rejected.
+	gp.Init = &Value{Kind: VFunc, Type: PtrTo(add.Type), Func: mainFn}
+	if err := m.Verify(); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("mismatched function pointer initializer error = %v", err)
+	}
+}
+
 func TestImportLibraryHint(t *testing.T) {
 	m := NewModule("imp", X86_64Windows())
 	decl, err := m.NewDeclaration("GetCurrentProcessId", FuncOf(I32, nil, false))

@@ -440,6 +440,14 @@ func (cg *coreGen) constInit(e frontend.Expr, ct *core.Type) (*core.Value, error
 			}
 			return &core.Value{Kind: core.VConstInt, Type: ct, Int: -n.Val}, nil
 		}
+		if x.Op == "&" {
+			// &func and the function designator itself are the same address.
+			if id, ok := x.E.(*frontend.Ident); ok && ct.IsPtr() && ct.Elem != nil && ct.Elem.Kind == core.FuncKind {
+				if fd := cg.funcDeclFor(id.Name); fd != nil {
+					return cg.constInit(id, ct)
+				}
+			}
+		}
 	case *frontend.CastExpr:
 		// Convert the inner constant only if it is an integer literal.
 		if ct.IsPtr() && isZeroLit(x.E) {
@@ -456,6 +464,15 @@ func (cg *coreGen) constInit(e frontend.Expr, ct *core.Type) (*core.Value, error
 		}
 		return &core.Value{Kind: core.VConstInt, Type: ct, Int: int64(n)}, nil
 	case *frontend.Ident:
+		if ct.IsPtr() && ct.Elem != nil && ct.Elem.Kind == core.FuncKind {
+			if fd := cg.funcDeclFor(x.Name); fd != nil {
+				fn, err := cg.lookupFunction(x.Name)
+				if err != nil {
+					return nil, err
+				}
+				return &core.Value{Kind: core.VFunc, Type: core.PtrTo(fn.Type), Func: fn}, nil
+			}
+		}
 		if cg.globals[x.Name] != nil && ct.IsPtr() {
 			return nil, fmt.Errorf("address-of-global initializer not supported")
 		}
@@ -509,20 +526,24 @@ func (fg *funcGen) lookupVar(name string) *coreVar {
 }
 
 func (fg *funcGen) lookupFunction(name string) (*core.Function, error) {
-	if fn, ok := fg.cg.funcs[name]; ok {
+	return fg.cg.lookupFunction(name)
+}
+
+func (cg *coreGen) lookupFunction(name string) (*core.Function, error) {
+	if fn, ok := cg.funcs[name]; ok {
 		return fn, nil
 	}
-	if p, ok := fg.cg.protos[name]; ok {
-		ft, err := fg.cg.convertFuncType(p)
+	if p, ok := cg.protos[name]; ok {
+		ft, err := cg.convertFuncType(p)
 		if err != nil {
 			return nil, err
 		}
-		fn, err := fg.cg.mod.NewDeclaration(name, ft)
+		fn, err := cg.mod.NewDeclaration(name, ft)
 		if err != nil {
 			return nil, err
 		}
 		fn.ImportLibrary = p.DLL
-		fg.cg.funcs[name] = fn
+		cg.funcs[name] = fn
 		return fn, nil
 	}
 	return nil, fmt.Errorf("call to undeclared/undefined function %q", name)

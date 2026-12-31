@@ -132,6 +132,23 @@ func verifyConstant(m *Module, v *Value, want *Type) error {
 		if !v.Type.Equal(PtrTo(v.Global.Type)) {
 			return fmt.Errorf("global address type %s does not match @%s", v.Type, v.Global.Name)
 		}
+	case VFunc:
+		if v.Func == nil {
+			return fmt.Errorf("function address has nil function")
+		}
+		found := false
+		for _, f := range m.Functions {
+			if f == v.Func {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("function @%s is not in this module", v.Func.Name)
+		}
+		if !v.Type.Equal(PtrTo(v.Func.Type)) {
+			return fmt.Errorf("function address type %s does not match @%s", v.Type, v.Func.Name)
+		}
 	default:
 		return fmt.Errorf("initializer must be a constant")
 	}

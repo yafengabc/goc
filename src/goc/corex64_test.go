@@ -409,6 +409,33 @@ int main(void) { return GetCurrentProcessId() > 0 ? 7 : 9; }`
 	}
 }
 
+func TestCoreX64GlobalFunctionPointerInitializers(t *testing.T) {
+	coreRunExit(t, `
+int add(int a, int b) { return a + b; }
+int mul(int a, int b) { return a * b; }
+int (*gp)(int, int) = add;
+int (*gops[2])(int, int) = {add, mul};
+static int (*sp)(int, int) = &mul;
+int main(void) {
+    static int (*fp)(int, int) = add;
+    return gp(1, 2) + gops[1](3, 4) + sp(2, 3) + fp(4, 5);
+}`, 30)
+}
+
+func TestCoreX64ObjectModeGlobalFuncPtr(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("linked PE execution is Windows-only")
+	}
+	unitA := `int add(int a, int b) { return a + b; }`
+	unitB := `
+int add(int a, int b);
+int (*gp)(int, int) = add;
+int main(void) { return gp(40, 2); }`
+	if got := linkCoreObjectsAndExit(t, unitA, unitB); got != 42 {
+		t.Fatalf("global function pointer across objects exit = %d, want 42", got)
+	}
+}
+
 func TestCoreX64ObjectModeStaticLinkage(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("linked PE execution is Windows-only")
