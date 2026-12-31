@@ -24,6 +24,7 @@ import (
 //     runThreadImpliedCompareBranches / simplifyCFG: phi/select/branch threading
 //     cleanup and linear block merging
 //   - runFoldPureLoops: concrete evaluation of bounded, pure constant-init loops
+//   - runCacheGlobalBases: hoist repeatedly indexed global-array base addresses
 //   - runLSR: pointer induction strength reduction
 //   - runDCE: transitive dead pure instruction elimination
 //
@@ -792,6 +793,9 @@ func simplifyFunction(fn *Function) error {
 			if _, err := simplifyCFG(fn); err != nil {
 				return err
 			}
+		}
+		if runCacheGlobalBases(fn) {
+			changed = true
 		}
 		if runLSR(fn) {
 			changed = true
