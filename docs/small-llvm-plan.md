@@ -791,6 +791,15 @@ __goc_iat_thunk_GetCurrentProcessId:
     `calls` 184→178、`fib` 209→201、`crc32` 306→292（速度 261→237 ms）、
     `matmul` 523→512、`sort` 404→398 B，总 `.text` 2640→2595 B（比 clang
     `-Os` 2720 B 小约 5%，12 例中双方各赢 6 例）
+  - callee-saved GPR 改用 push/pop：不再在帧内为 rbx/rsi/rdi/r12-r15 预留
+    保存槽并用 `mov [rbp-x], r`/`mov r, [rbp-x]`，改为 prologue `push`、
+    epilogue `pop`（每寄存器 2 B 代替约 8 B）。无局部栈/XMM 保存槽的函数
+    因而是 frameless：按 push 数量的奇偶自动用 `push rbp` 对齐（仅当有调用
+    且 push 数为偶数）；有栈帧的函数在 `sub rsp` 后 push，奇数个 GPR 时帧
+    分配补 8 B 保持调用栈 16 字节对齐。XMM6-15 仍用对齐帧槽。
+    `fib` 201→158 B 且速度 341→218 ms（相对 clang 从 2.42x 降到 1.55x），
+    `crc32` 292→262 B、`matmul` 512→482 B、`sort` 398→380 B；总 `.text`
+    2595→2474 B（比 clang `-Os` 2720 B 小约 9%）
 - 测试：`TestCoreX64RegisterAllocationPressure` 在 PE 与 COFF 对象路径运行
   12 个整数和 12 个 double 的循环轮换 phi（强制 GPR/XMM 压力与 spill）、
   跨调用浮点值保活及 helper 调用，结果 42；`TestSimplifyConditionsGVNAndDCE`、
@@ -853,27 +862,27 @@ __goc_iat_thunk_GetCurrentProcessId:
   -Wl,-e,_start` 和最小 freestanding `_start`；core 使用 `goc.exe -core-x64`。
 - **代码大小**按原始未缩放 `.c` 的 PE `.text` 节 `VirtualSize` 比较（不用被
   512B 对齐量化的总文件大小），单位字节：
-  - 逐例 clang/core：arith 64/39、calls 160/178、crc32 240/292、
-    fib 128/201、globals 192/228、ifexpr 80/55、loops 96/220、
-    matmul 752/512、sieve 432/323、sort 400/398、spill 80/110、
+  - 逐例 clang/core：arith 64/39、calls 160/178、crc32 240/262、
+    fib 128/158、globals 192/228、ifexpr 80/55、loops 96/220、
+    matmul 752/482、sieve 432/323、sort 400/380、spill 80/110、
     unsigned 96/39。
-  - 总计：clang **2720 B**、core **2595 B**；core 总大小比 clang 小约 5%，
+  - 总计：clang **2720 B**、core **2474 B**；core 总大小比 clang 小约 9%，
     clang 在 6 例更小（calls/crc32/fib/globals/loops/spill），
     core 在 arith/ifexpr/matmul/sieve/sort/unsigned 更小（unsigned 由
     if-conversion 暴露内联+常量折叠，212→39 B；sort 由布尔 phi 穿透
-    437→404 B，再由直接 ALU 优化到 398 B）。
+    437→404 B、直接 ALU 到 398 B、callee-saved push/pop 到 380 B）。
 - **速度**：每例把 `main` 改名为 `bench_main`，外层重复循环用
   `int (*volatile f)(void) = bench_main; ... acc += f();` 调用，避免 clang 把
   整个基准循环消除或外提；clang/core 使用同一份缩放源码。预热后 3 次中位数，
   单位 ms，越短越快；重复次数分别为
   48M/40M/600k/1300/10M/60M/14M/300k/660k/550k/2.5M/72M：
-  - 逐例 clang/core：arith 56/56、calls 155/184、crc32 209/237、
-    fib 141/341、globals 47/188、ifexpr 68/69、loops 118/368、
-    matmul 48/246、sieve 191/364、sort 123/265、spill 7/27、
-    unsigned 80/83。
-  - core/clang 比值：arith 1.00x、calls 1.19x、crc32 1.13x、fib 2.42x、
-    globals 4.00x、ifexpr 1.01x、loops 3.12x、matmul 5.13x、sieve 1.91x、
-    sort 2.15x、spill 3.86x、unsigned 1.04x；两者 scaled 退出码逐例一致。
+  - 逐例 clang/core：arith 56/56、calls 155/183、crc32 209/242、
+    fib 141/218、globals 47/187、ifexpr 68/70、loops 118/370、
+    matmul 48/237、sieve 191/363、sort 123/268、spill 7/26、
+    unsigned 80/82。
+  - core/clang 比值：arith 1.00x、calls 1.18x、crc32 1.16x、fib 1.55x、
+    globals 3.98x、ifexpr 1.03x、loops 3.14x、matmul 4.94x、sieve 1.90x、
+    sort 2.18x、spill 3.71x、unsigned 1.03x；两者 scaled 退出码逐例一致。
     volatile 调用阻止整循环消除，但 clang 仍会优化/常量折叠 `bench_main` 函数体
     （如 `fib(24)`、`spill`），这是真实优化差距的一部分。
 

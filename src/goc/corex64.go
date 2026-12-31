@@ -21,27 +21,29 @@ import (
 // in later slices).
 
 type x64Gen struct {
-	mod         *core.Module
-	ti          *core.TargetInfo
-	out         strings.Builder
-	labelSeq    int
-	curFn       *core.Function
-	nextBlock   *core.Block // block emitted immediately after the current one
-	frameless   bool
-	fnHasCall   bool
-	slots       map[*core.Value]int
-	objOff      map[*core.Instr]int
-	useCount    map[*core.Value]int
-	regAlloc    *coreRegAllocResult
-	saveSlots   map[string]int
-	frame       int
-	tempSlot    int
-	fnPrefix    string
-	relocatable bool
-	iatThunks   map[*core.Function]string
-	hasMain     bool
-	needArgs    bool
-	entryActive bool
+	mod          *core.Module
+	ti           *core.TargetInfo
+	out          strings.Builder
+	labelSeq     int
+	curFn        *core.Function
+	nextBlock    *core.Block // block emitted immediately after the current one
+	frameless    bool
+	fnHasCall    bool
+	slots        map[*core.Value]int
+	objOff       map[*core.Instr]int
+	useCount     map[*core.Value]int
+	regAlloc     *coreRegAllocResult
+	saveSlots    map[string]int
+	savedGPRs    []string
+	pushRBPAlign bool
+	frame        int
+	tempSlot     int
+	fnPrefix     string
+	relocatable  bool
+	iatThunks    map[*core.Function]string
+	hasMain      bool
+	needArgs     bool
+	entryActive  bool
 }
 
 // CoreX64Options controls Windows x64 output. Relocatable omits the _start
@@ -444,15 +446,8 @@ func (g *x64Gen) prepareFrame(fn *core.Function) error {
 			g.slots[v] = -used
 		}
 	}
-	// Spill slots for nonvolatile physical registers this function uses.
-	for _, r := range g.regAlloc.usedGPR {
-		if !isCalleeSavedGPR(r) {
-			continue
-		}
-		used = roundUpInt(used, 8)
-		used += 8
-		g.saveSlots[r] = -used
-	}
+	// XMM registers are saved in frame slots; callee-saved GPRs are saved
+	// with push/pop in the prologue/epilogue (see savedCalleeGPRs).
 	for _, x := range g.regAlloc.usedXMM {
 		used = roundUpInt(used, 16)
 		used += 16
@@ -499,6 +494,21 @@ func isCalleeSavedGPR(r string) bool {
 		return true
 	}
 	return false
+}
+
+// savedCalleeGPRs returns the callee-saved GPRs used by the allocator in a
+// stable order suitable for push/pop save sequences.
+func (g *x64Gen) savedCalleeGPRs() []string {
+	var out []string
+	if g == nil || g.regAlloc == nil {
+		return out
+	}
+	for _, r := range g.regAlloc.usedGPR {
+		if isCalleeSavedGPR(r) {
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 func (g *x64Gen) slotOf(v *core.Value) (int, error) {
@@ -838,24 +848,32 @@ func (g *x64Gen) emitFunction(fn *core.Function) error {
 		len(fn.Params) <= 4 && !hasAsmOrVa
 	g.frameless = frameless
 	g.fnHasCall = hasCall
+	g.savedGPRs = g.savedCalleeGPRs()
+	g.pushRBPAlign = false
+	// Callee-saved GPRs are saved with push/pop (1 byte each) instead of
+	// frame stores. For frameless functions there is no rbp frame, so stack
+	// alignment before calls is maintained by the push parity; when a call is
+	// present and the GPR push count is even, push rbp as an alignment pad.
 	if frameless {
-		if hasCall {
-			// Align the stack and preserve rbp without changing it.
+		for _, r := range g.savedGPRs {
+			fmt.Fprintf(&g.out, "\tpush %s\n", r)
+		}
+		if hasCall && len(g.savedGPRs)%2 == 0 {
 			g.out.WriteString("\tpush rbp\n")
+			g.pushRBPAlign = true
 		}
 	} else {
 		g.out.WriteString("\tpush rbp\n\tmov rbp, rsp\n")
-		g.emitStackAlloc(g.frame)
-	}
-	// Save every nonvolatile physical register used by the register allocator
-	// before loading parameters into them. Caller-saved allocated registers
-	// (r8-r11) need no save/restore.
-	for _, r := range g.regAlloc.usedGPR {
-		if !isCalleeSavedGPR(r) {
-			continue
+		frameAlloc := g.frame
+		if len(g.savedGPRs)%2 == 1 {
+			frameAlloc += 8
 		}
-		fmt.Fprintf(&g.out, "\tmov [rbp%d], %s\n", g.saveSlots[r], r)
+		g.emitStackAlloc(frameAlloc)
+		for _, r := range g.savedGPRs {
+			fmt.Fprintf(&g.out, "\tpush %s\n", r)
+		}
 	}
+	// Save nonvolatile XMM registers in frame slots before loading parameters.
 	for _, x := range g.regAlloc.usedXMM {
 		fmt.Fprintf(&g.out, "\tmovdqa [rbp%d], %s\n", g.saveSlots[x], x)
 	}
@@ -2950,21 +2968,21 @@ func (g *x64Gen) emitRet(fn *core.Function, in *core.Instr) error {
 	}
 	// Restore the nonvolatile registers this function used. Return values are
 	// already in rax/xmm0, which are not part of the allocated palette.
-	for _, r := range g.regAlloc.usedGPR {
-		if !isCalleeSavedGPR(r) {
-			continue
-		}
-		fmt.Fprintf(&g.out, "\tmov %s, [rbp%d]\n", r, g.saveSlots[r])
-	}
 	for _, x := range g.regAlloc.usedXMM {
 		fmt.Fprintf(&g.out, "\tmovdqa %s, [rbp%d]\n", x, g.saveSlots[x])
 	}
 	if g.frameless {
-		if g.fnHasCall {
+		if g.pushRBPAlign {
 			g.out.WriteString("\tpop rbp\n")
+		}
+		for i := len(g.savedGPRs) - 1; i >= 0; i-- {
+			fmt.Fprintf(&g.out, "\tpop %s\n", g.savedGPRs[i])
 		}
 		g.out.WriteString("\tret\n")
 		return nil
+	}
+	for i := len(g.savedGPRs) - 1; i >= 0; i-- {
+		fmt.Fprintf(&g.out, "\tpop %s\n", g.savedGPRs[i])
 	}
 	g.out.WriteString("\tmov rsp, rbp\n\tpop rbp\n\tret\n")
 	return nil
