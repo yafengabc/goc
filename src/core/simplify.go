@@ -23,6 +23,7 @@ import (
 //   - foldTrivialPhis / foldDiamondSelect / runThreadPhiBranches /
 //     runThreadImpliedCompareBranches / simplifyCFG: phi/select/branch threading
 //     cleanup and linear block merging
+//   - runFoldPureLoops: concrete evaluation of bounded, pure constant-init loops
 //   - runLSR: pointer induction strength reduction
 //   - runDCE: transitive dead pure instruction elimination
 //
@@ -724,7 +725,7 @@ func simplifyFunction(fn *Function) error {
 		}
 	}
 
-	for round := 0; round < 20; round++ {
+	for round := 0; round < 64; round++ {
 		changed := false
 		if foldScalarPass(fn, repl, resolve) {
 			changed = true
@@ -788,6 +789,12 @@ func simplifyFunction(fn *Function) error {
 				changed = true
 			} else {
 				break
+			}
+		}
+		if runFoldPureLoops(fn) {
+			changed = true
+			if _, err := simplifyCFG(fn); err != nil {
+				return err
 			}
 		}
 		if runLSR(fn) {

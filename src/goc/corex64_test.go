@@ -88,10 +88,13 @@ int main(void) {
 }
 
 func TestCoreX64BranchFallthrough(t *testing.T) {
+	// Use a runtime global bound so the loop is not a pure constant loop that
+	// foldPureLoops can evaluate away.
 	asm := coreAsmFor(t, `
+int n;
 int main(void) {
     int i = 0;
-    while (i < 4) i = i + 1;
+    while (i < n) i = i + 1;
     return i;
 }`)
 	idx := strings.Index(asm, "main:")
