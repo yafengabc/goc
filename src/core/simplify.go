@@ -548,6 +548,9 @@ func simplifyFunction(fn *Function) error {
 	}
 	applyRewrites()
 	runLICM(fn, cfg, dt)
+	if err := simplifyCFG(fn); err != nil {
+		return err
+	}
 
 	// Count uses and transitively remove dead pure instructions.
 	uses := map[*Value]int{}
@@ -817,6 +820,240 @@ func runLICM(fn *Function, cfg *CFG, dt *DominatorTree) {
 			if !moved {
 				break
 			}
+		}
+	}
+}
+
+func isTrivialBranchBlock(b *Block) (*Block, bool) {
+	if b == nil || len(b.Instrs) != 1 {
+		return nil, false
+	}
+	in := b.Instrs[0]
+	if in == nil || in.Op != OpBr || in.Target == nil || in.Target == b {
+		return nil, false
+	}
+	return in.Target, true
+}
+
+// simplifyCFG folds constant conditional branches/switch terminators, threads
+// branches through empty unconditional-branch blocks, and deletes blocks that
+// become unreachable. It keeps phi incoming edges and the function value list
+// consistent with the pruned CFG.
+// threadBlockEdge redirects an edge src -> *dst through a chain of empty
+// unconditional-branch blocks to the first non-trivial block. When the final
+// target has phis, it propagates the incoming value from the last trivial block
+// to a new incoming edge keyed by src (declining when src already has a
+// conflicting incoming value or the phi has no entry for the chain).
+func threadBlockEdge(src *Block, dst **Block) bool {
+	if src == nil || dst == nil || *dst == nil {
+		return false
+	}
+	old := *dst
+	cur := old
+	last := old
+	seen := map[*Block]bool{}
+	for cur != nil && !seen[cur] {
+		seen[cur] = true
+		next, ok := isTrivialBranchBlock(cur)
+		if !ok {
+			break
+		}
+		last = cur
+		cur = next
+	}
+	final := cur
+	if final == nil || final == old || final == src {
+		return false
+	}
+	if len(final.Instrs) > 0 && final.Instrs[0] != nil && final.Instrs[0].Op == OpPhi {
+		for _, in := range final.Instrs {
+			if in == nil || in.Op != OpPhi {
+				break
+			}
+			var lastVal, existing *Value
+			for _, inc := range in.Incoming {
+				if inc.Block == last {
+					lastVal = inc.Value
+				}
+				if inc.Block == src {
+					existing = inc.Value
+				}
+			}
+			if lastVal == nil {
+				return false
+			}
+			if existing != nil && existing != lastVal {
+				return false
+			}
+		}
+		for _, in := range final.Instrs {
+			if in == nil || in.Op != OpPhi {
+				break
+			}
+			var lastVal *Value
+			hasSrc := false
+			for _, inc := range in.Incoming {
+				if inc.Block == last {
+					lastVal = inc.Value
+				}
+				if inc.Block == src {
+					hasSrc = true
+				}
+			}
+			if !hasSrc && lastVal != nil {
+				in.Incoming = append(in.Incoming, PhiIncoming{Value: lastVal, Block: src})
+			}
+		}
+	}
+	*dst = final
+	return true
+}
+
+func simplifyCFG(fn *Function) error {
+	for {
+		changed := false
+		// Fold constant terminators and same-target conditional branches.
+		for _, b := range fn.Blocks {
+			if len(b.Instrs) == 0 {
+				continue
+			}
+			term := b.Instrs[len(b.Instrs)-1]
+			switch term.Op {
+			case OpCondBr:
+				if term.True != nil && term.True == term.False {
+					term.Op = OpBr
+					term.Args = nil
+					term.Target = term.True
+					term.True, term.False = nil, nil
+					changed = true
+					continue
+				}
+				if len(term.Args) == 1 && term.Args[0] != nil && term.Args[0].Kind == VConstInt {
+					target := term.False
+					if term.Args[0].Int != 0 {
+						target = term.True
+					}
+					term.Op = OpBr
+					term.Args = nil
+					term.Target = target
+					term.True, term.False = nil, nil
+					changed = true
+				}
+			case OpSwitch:
+				if len(term.Args) == 1 && term.Args[0] != nil && term.Args[0].Kind == VConstInt {
+					v := term.Args[0].Int
+					target := term.Default
+					for _, c := range term.Cases {
+						if c.Value == v {
+							target = c.Dest
+							break
+						}
+					}
+					if target != nil {
+						term.Op = OpBr
+						term.Args = nil
+						term.Target = target
+						term.Default = nil
+						term.Cases = nil
+						changed = true
+					}
+				}
+			}
+		}
+		// Thread branch edges through empty unconditional-branch blocks,
+		// including phi predecessor bookkeeping when the final target has phis.
+		for _, b := range fn.Blocks {
+			if len(b.Instrs) == 0 {
+				continue
+			}
+			term := b.Instrs[len(b.Instrs)-1]
+			switch term.Op {
+			case OpBr:
+				if threadBlockEdge(b, &term.Target) {
+					changed = true
+				}
+			case OpCondBr:
+				if threadBlockEdge(b, &term.True) {
+					changed = true
+				}
+				if threadBlockEdge(b, &term.False) {
+					changed = true
+				}
+				if term.True != nil && term.True == term.False {
+					term.Op = OpBr
+					term.Args = nil
+					term.Target = term.True
+					term.True, term.False = nil, nil
+					changed = true
+				}
+			case OpSwitch:
+				if threadBlockEdge(b, &term.Default) {
+					changed = true
+				}
+				for i := range term.Cases {
+					if threadBlockEdge(b, &term.Cases[i].Dest) {
+						changed = true
+					}
+				}
+			}
+		}
+		// Remove unreachable blocks and prune phi incoming edges from them.
+		cfg := BuildCFG(fn)
+		reach := cfg.Reachable(fn.Entry)
+		removedBlocks := map[*Block]bool{}
+		for _, b := range fn.Blocks {
+			if !reach[b] {
+				removedBlocks[b] = true
+			}
+		}
+		// Prune phi incoming entries whose predecessor edge disappeared (due to
+		// constant branch folding) or whose predecessor block is unreachable.
+		for _, b := range fn.Blocks {
+			if removedBlocks[b] {
+				continue
+			}
+			predSet := map[*Block]bool{}
+			for _, p := range cfg.Preds[b] {
+				if reach[p] {
+					predSet[p] = true
+				}
+			}
+			for _, in := range b.Instrs {
+				if in == nil || in.Op != OpPhi {
+					continue
+				}
+				kept := in.Incoming[:0]
+				for _, inc := range in.Incoming {
+					if inc.Block == nil || !predSet[inc.Block] {
+						continue
+					}
+					kept = append(kept, inc)
+				}
+				in.Incoming = kept
+			}
+		}
+		if len(removedBlocks) > 0 {
+			kept := fn.Blocks[:0]
+			for _, b := range fn.Blocks {
+				if removedBlocks[b] {
+					continue
+				}
+				b.Index = len(kept)
+				kept = append(kept, b)
+			}
+			fn.Blocks = kept
+			keptVals := fn.Values[:0]
+			for _, v := range fn.Values {
+				if v != nil && v.Block != nil && removedBlocks[v.Block] {
+					continue
+				}
+				keptVals = append(keptVals, v)
+			}
+			fn.Values = keptVals
+			changed = true
+		}
+		if !changed {
+			return nil
 		}
 	}
 }

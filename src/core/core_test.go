@@ -736,6 +736,50 @@ func TestSimplifyConditionsGVNAndDCE(t *testing.T) {
 	}
 }
 
+func TestSimplifyCFGConstantBranches(t *testing.T) {
+	m := NewModule("cfg", X86_64Windows())
+	fn, _ := m.NewFunction("f", FuncOf(I32, nil, false), nil)
+	thenB := fn.NewBlock("then")
+	elseB := fn.NewBlock("else")
+	merge := fn.NewBlock("merge")
+	b := NewBuilder(fn)
+	b.CondBr(b.ConstInt(1, I1), thenB, elseB)
+	b.SetBlock(thenB)
+	b.Br(merge)
+	b.SetBlock(elseB)
+	b.Br(merge)
+	b.SetBlock(merge)
+	p := b.Phi(I32)
+	b.AddIncoming(p, thenB, b.ConstInt(10, I32))
+	b.AddIncoming(p, elseB, b.ConstInt(20, I32))
+	b.Ret(p.Result)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	if fn.BlockByName("else") != nil || fn.BlockByName("then") != nil {
+		t.Errorf("trivial/unreachable blocks survived:\n%s", fn.Dump())
+	}
+	if fn.BlockByName("merge") == nil {
+		t.Errorf("merge block was removed:\n%s", fn.Dump())
+	}
+	var phi *Instr
+	for _, in := range merge.Instrs {
+		if in.Op == OpPhi {
+			phi = in
+			break
+		}
+	}
+	if phi == nil || len(phi.Incoming) != 1 || phi.Incoming[0].Block != fn.Entry || phi.Incoming[0].Value.Int != 10 {
+		t.Errorf("phi incoming not pruned to chosen edge: %v\n%s", phi, fn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
 func TestSimplifyAlgebraicAndConstants(t *testing.T) {
 	m := NewModule("alg", X86_64Windows())
 	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{I32, I32}, false), []string{"x", "y"})
