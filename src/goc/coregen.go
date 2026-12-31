@@ -450,10 +450,21 @@ func (cg *coreGen) constInit(e frontend.Expr, ct *core.Type) (*core.Value, error
 			return &core.Value{Kind: core.VConstInt, Type: ct, Int: -n.Val}, nil
 		}
 		if x.Op == "&" {
-			// &func and the function designator itself are the same address.
-			if id, ok := x.E.(*frontend.Ident); ok && ct.IsPtr() && ct.Elem != nil && ct.Elem.Kind == core.FuncKind {
-				if fd := cg.funcDeclFor(id.Name); fd != nil {
-					return cg.constInit(id, ct)
+			if id, ok := x.E.(*frontend.Ident); ok {
+				// &func and the function designator itself are the same address.
+				if ct.IsPtr() && ct.Elem != nil && ct.Elem.Kind == core.FuncKind {
+					if fd := cg.funcDeclFor(id.Name); fd != nil {
+						return cg.constInit(id, ct)
+					}
+				}
+				// &global (including a file-scope/function-local static) is a
+				// relocated pointer constant in the global's data slot.
+				if g, ok := cg.globals[id.Name]; ok {
+					gt := core.PtrTo(g.Type)
+					if ct.Equal(gt) {
+						return &core.Value{Kind: core.VGlobal, Type: gt, Global: g}, nil
+					}
+					return nil, fmt.Errorf("address-of-global initializer has type %s, want %s", gt, ct)
 				}
 			}
 		}

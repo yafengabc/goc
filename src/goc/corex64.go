@@ -364,6 +364,27 @@ func (g *x64Gen) funcValueLabel(fn *core.Function) (string, error) {
 	return g.fnLabel(fn.Name), nil
 }
 
+// dataPointerLabel resolves a pointer-valued constant stored in global data:
+// either a function address (including an imported DLL thunk) or the address
+// of another global object. goa's dq symbol operand emits the matching PE/COFF
+// 64-bit pointer relocation.
+func (g *x64Gen) dataPointerLabel(v *core.Value) (string, error) {
+	if v == nil {
+		return "", fmt.Errorf("nil data pointer initializer")
+	}
+	switch v.Kind {
+	case core.VFunc:
+		return g.funcValueLabel(v.Func)
+	case core.VGlobal:
+		if v.Global == nil {
+			return "", fmt.Errorf("global address initializer without global")
+		}
+		return g.glbLabel(v.Global.Name), nil
+	default:
+		return "", fmt.Errorf("data pointer initializer kind %d is not relocatable", v.Kind)
+	}
+}
+
 func (g *x64Gen) storeResult(in *core.Instr, reg string) error {
 	if in.Result == nil {
 		return nil
@@ -1041,13 +1062,13 @@ func (g *x64Gen) emitGlobals() error {
 			}
 			for i, lt := range leaves {
 				v := gl.InitElems[i]
-				if v != nil && v.Kind == core.VFunc {
+				if v != nil && (v.Kind == core.VFunc || v.Kind == core.VGlobal) {
 					flushRaw()
-					fnLabel, err := g.funcValueLabel(v.Func)
+					ptrLabel, err := g.dataPointerLabel(v)
 					if err != nil {
 						return fmt.Errorf("global array @%s element %d: %w", gl.Name, i, err)
 					}
-					dataLines = append(dataLines, "dq "+fnLabel)
+					dataLines = append(dataLines, "dq "+ptrLabel)
 					continue
 				}
 				var val uint64
@@ -1085,14 +1106,14 @@ func (g *x64Gen) emitGlobals() error {
 		if gl.Type.IsStruct() {
 			return fmt.Errorf("struct global @%s not supported in M2 initial backend", gl.Name)
 		}
-		if gl.Init != nil && gl.Init.Kind == core.VFunc {
-			fnLabel, err := g.funcValueLabel(gl.Init.Func)
+		if gl.Init != nil && (gl.Init.Kind == core.VFunc || gl.Init.Kind == core.VGlobal) {
+			ptrLabel, err := g.dataPointerLabel(gl.Init)
 			if err != nil {
 				return fmt.Errorf("global @%s initializer: %w", gl.Name, err)
 			}
 			// A symbol-valued dq emits an absolute 64-bit pointer relocation;
 			// goa resolves it to a PE virtual address or a COFF ADDR64.
-			fmt.Fprintf(&data, "%s dq %s\n", label, fnLabel)
+			fmt.Fprintf(&data, "%s dq %s\n", label, ptrLabel)
 			continue
 		}
 		var val int64

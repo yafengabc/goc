@@ -445,6 +445,31 @@ int main(void) {
 	}
 }
 
+func TestCoreGenGlobalAddressInitializers(t *testing.T) {
+	src := `
+int g = 40;
+int *p = &g;
+int *arr[2] = {&g, 0};
+static int *sp = &g;
+int main(void) {
+    *p = *p + 2;
+    *arr[0] = *arr[0] + 1;
+    *sp = *sp + 3;
+    return g;
+}`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`global @g : i32 = 40`,
+		`global @p : *i32 = @g`,
+		`global @arr : [2 x *i32] = [@g, null]`,
+		`global @sp : *i32 = @g`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+}
+
 func TestCoreGenExternalImportLibrary(t *testing.T) {
 	src := `
 extern int GetCurrentProcessId(void), kernel32;

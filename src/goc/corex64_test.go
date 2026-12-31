@@ -460,6 +460,26 @@ int get(void) { return helper(); }`
 	}
 }
 
+func TestCoreX64GlobalAddressInitializers(t *testing.T) {
+	src := `
+int g = 40;
+int *p = &g;
+int *arr[2] = {&g, 0};
+static int *sp = &g;
+int main(void) {
+    *p = *p + 2;
+    *arr[0] = *arr[0] + 1;
+    *sp = *sp + 3;
+    return g;
+}`
+	coreRunExit(t, src, 46)
+	if runtime.GOOS == "windows" {
+		if got := linkCoreObjectsAndExit(t, src); got != 46 {
+			t.Fatalf("object global pointer initializer exit = %d, want 46", got)
+		}
+	}
+}
+
 func TestCoreX64GlobalWin32FuncPtrInit(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Win32 import execution is Windows-only")

@@ -258,6 +258,18 @@ __goc_iat_thunk_GetCurrentProcessId:
 - 测试：Win32 `GetCurrentProcessId`/`GetCurrentThreadId` 作为全局函数指针和函数指针
   数组初值，在 PE 可执行与 COFF 对象链接路径实际运行；coregen 校验 IR 初值和导入声明。
 
+## M2 Windows PE 数据重定位：全局对象指针初值
+
+- `coregen.constInit` 支持 `&global`（包括文件级 static 和函数内 static 对象）作为
+  指针常量初值，生成 `core.VGlobal`；`verifyConstant` 已有的对象类型匹配规则生效。
+- x64 `dataPointerLabel` 统一解析 `VFunc`/`VGlobal` 数据指针初值：标量生成
+  `global dq G_target`，数组叶子继续与 `db` 字节混合排列；goa 用绝对 64 位重定位
+  在 PE 可执行中填入虚拟地址、在 COFF 对象中输出 ADDR64。
+- 测试：`int *p = &g;`、`int *arr[2] = {&g, 0};`、`static int *sp = &g;`
+  在 PE 可执行和 COFF 对象链接路径实际运行，结果一致；coregen 校验 IR global 打印。
+- 仍明确限制：静态初始化器中的数组衰变/元素地址（如 `int *p = arr;` 或
+  `int *p = &arr[0];`）尚未实现。
+
 ## 9. 风险与控制
 
 - 最大风险是范围膨胀：每加一种 C 扩展/目标前先评估是否必须进入核心，优先做 goc/TinyOS
