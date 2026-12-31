@@ -486,6 +486,23 @@ func TestGlobalArrayDecayAddressInitializer(t *testing.T) {
 	if err := m.Verify(); err == nil || !strings.Contains(err.Error(), "does not match") {
 		t.Fatalf("misaligned offset error = %v", err)
 	}
+	// Nested array subobjects: &m[1][1] is offset 12 with pointer type *i32;
+	// &m[1] is offset 8 with pointer type *[2 x i32].
+	mat := m.NewGlobal("m", ArrayOf(ArrayOf(I32, 2), 2), 4)
+	p.Init = &Value{Kind: VGlobal, Type: PtrTo(I32), Global: mat, Offset: 12}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify nested &m[1][1]: %v", err)
+	}
+	row := m.NewGlobal("row", PtrTo(ArrayOf(I32, 2)), 0)
+	row.Init = &Value{Kind: VGlobal, Type: PtrTo(ArrayOf(I32, 2)), Global: mat, Offset: 8}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify nested row pointer &m[1]: %v", err)
+	}
+	// *[2 x i32] at offset 12 is not an array boundary and must be rejected.
+	row.Init = &Value{Kind: VGlobal, Type: PtrTo(ArrayOf(I32, 2)), Global: mat, Offset: 12}
+	if err := m.Verify(); err == nil || !strings.Contains(err.Error(), "does not match") {
+		t.Fatalf("misaligned row pointer error = %v", err)
+	}
 	// A pointer to the wrong element type is still rejected.
 	p.Init = &Value{Kind: VGlobal, Type: PtrTo(I64), Global: ga}
 	if err := m.Verify(); err == nil || !strings.Contains(err.Error(), "does not match") {

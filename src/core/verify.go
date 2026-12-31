@@ -418,28 +418,41 @@ func globalAddrTypeOK(m *Module, v *Value, g *Global) bool {
 	if v.Offset == 0 && v.Type.Equal(PtrTo(g.Type)) {
 		return true
 	}
-	if g.Type.Kind != ArrayKind || g.Type.Elem == nil || !v.Type.Equal(PtrTo(g.Type.Elem)) {
-		return false
-	}
-	if v.Offset < 0 {
+	if g.Type.Kind != ArrayKind {
 		return false
 	}
 	ti := m.Target
 	if ti == nil {
 		ti = X86_64Windows()
 	}
-	total, err := ti.SizeOf(g.Type)
-	if err != nil {
+	return arraySubobjectPtrOK(ti, g.Type, v.Offset, v.Type)
+}
+
+// arraySubobjectPtrOK checks whether want can be a pointer to a subobject of
+// array type t at byte offset off: a direct element (including one-past), or a
+// subobject nested inside an array element (e.g. &m[1][1] in [2 x [2 x i32]]).
+func arraySubobjectPtrOK(ti *TargetInfo, t *Type, off int64, want *Type) bool {
+	if t == nil || t.Kind != ArrayKind || t.Elem == nil || off < 0 {
 		return false
 	}
-	elemSize, err := ti.SizeOf(g.Type.Elem)
+	elemSize, err := ti.SizeOf(t.Elem)
 	if err != nil || elemSize <= 0 {
 		return false
 	}
-	if v.Offset > total || v.Offset%elemSize != 0 {
+	total, err := ti.SizeOf(t)
+	if err != nil || off > total {
 		return false
 	}
-	return true
+	if off%elemSize == 0 && want.Equal(PtrTo(t.Elem)) {
+		return true
+	}
+	if t.Elem.Kind == ArrayKind && off < total {
+		idx := off / elemSize
+		if idx < t.ArrayLen {
+			return arraySubobjectPtrOK(ti, t.Elem, off%elemSize, want)
+		}
+	}
+	return false
 }
 
 func checkValueKind(m *Module, v *Value, fn *Function, globals map[string]*Global) error {

@@ -517,6 +517,27 @@ int main(void) {
 	}
 }
 
+func TestCoreX64NestedAndPointerArithmeticInitializers(t *testing.T) {
+	src := `
+int m[2][2] = {{1, 2}, {3, 4}};
+int *p0 = &m[1][0];
+int *p1 = &m[1][1];
+int *p2 = &m[1][0] + 1;
+int (*row)[2] = m + 1;
+int *pa[3] = {&m[1][0], &m[1][1], m[0] + 1};
+static int *sp = &m[1][1];
+int main(void) {
+    static int *lp = &m[1][1];
+    return *p0 + *p1 + *p2 + row[0][1] + pa[0][0] + pa[1][0] + pa[2][0] + *sp + *lp;
+}`
+	coreRunExit(t, src, 32)
+	if runtime.GOOS == "windows" {
+		if got := linkCoreObjectsAndExit(t, src); got != 32 {
+			t.Fatalf("object nested/pointer-arith initializer exit = %d, want 32", got)
+		}
+	}
+}
+
 func TestCoreX64GlobalWin32FuncPtrInit(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Win32 import execution is Windows-only")

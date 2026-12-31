@@ -519,6 +519,47 @@ int main(void) {
 	}
 }
 
+func TestCoreGenNestedAndPointerArithmeticInitializers(t *testing.T) {
+	src := `
+int m[2][2] = {{1, 2}, {3, 4}};
+int *p0 = &m[1][0];
+int *p1 = &m[1][1];
+int *p2 = &m[1][0] + 1;
+int (*row)[2] = m + 1;
+int *pa[3] = {&m[1][0], &m[1][1], m[0] + 1};
+static int *sp = &m[1][1];
+int main(void) {
+    static int *lp = &m[1][1];
+    return *p0 + *p1 + *p2 + row[0][1] + pa[0][0] + pa[1][0] + pa[2][0] + *sp + *lp;
+}`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`global @p0 : *i32 = @m+8`,
+		`global @p1 : *i32 = @m+12`,
+		`global @p2 : *i32 = @m+12`,
+		`global @row : *[2 x i32] = @m+8`,
+		`global @pa : [3 x *i32] = [@m+8, @m+12, @m+4]`,
+		`global @sp : *i32 = @m+12`,
+		`global @__goc_static_0_lp : *i32 = @m+12`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+}
+
+func TestCoreGenRejectsPointerBeforeGlobal(t *testing.T) {
+	prog, err := parseCoreModule(t, `int ga[3]; int *p = &ga[0] - 1; int main(void) { return p[0]; }`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mod, err := GenCoreModule(prog, false); err == nil || mod != nil {
+		t.Fatalf("expected pointer-before-global rejection, got module=%v err=%v", mod, err)
+	} else if !strings.Contains(err.Error(), "before global") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
 func TestCoreGenRejectsOutOfRangeArrayElementStaticInit(t *testing.T) {
 	prog, err := parseCoreModule(t, `int ga[3]; int *p = &ga[4]; int main(void) { return p[0]; }`)
 	if err != nil {

@@ -500,11 +500,162 @@ func constIntExpr(e frontend.Expr) (int64, bool) {
 	return 0, false
 }
 
+// constLValueAddr evaluates a compile-time global lvalue: a global object or a
+// chain of constant array subscripts (m[1][2]). It returns the base global,
+// byte offset from that base, and the frontend type of the designated object.
+func (cg *coreGen) constLValueAddr(e frontend.Expr) (*core.Global, int64, *frontend.Type, error) {
+	switch x := e.(type) {
+	case *frontend.Ident:
+		g, ok := cg.globals[x.Name]
+		if !ok {
+			return nil, 0, nil, fmt.Errorf("%q is not a global object", x.Name)
+		}
+		ft := cg.globalTyp[x.Name]
+		if ft == nil || ft.Kind == frontend.KFunc {
+			return nil, 0, nil, fmt.Errorf("global @%s has no object type", g.Name)
+		}
+		return g, 0, ft, nil
+	case *frontend.Index:
+		g, off, baseFT, err := cg.constLValueAddr(x.Base)
+		if err != nil {
+			return nil, 0, nil, err
+		}
+		if baseFT.Kind != frontend.KArr || baseFT.Elem == nil {
+			return nil, 0, nil, fmt.Errorf("constant array address base is not an array")
+		}
+		n, ok := constIntExpr(x.Idx)
+		if !ok {
+			return nil, 0, nil, fmt.Errorf("array element address in a static initializer needs a constant index")
+		}
+		if n < 0 || n > int64(baseFT.Len) {
+			return nil, 0, nil, fmt.Errorf("array element index [%d] is out of range for array of %d elements", n, baseFT.Len)
+		}
+		ect, err := cg.convertType(baseFT.Elem)
+		if err != nil {
+			return nil, 0, nil, err
+		}
+		es, err := cg.ti.SizeOf(ect)
+		if err != nil {
+			return nil, 0, nil, err
+		}
+		return g, off + n*es, baseFT.Elem, nil
+	}
+	return nil, 0, nil, fmt.Errorf("static initializer needs an addressable global object")
+}
+
+// constPtrEval evaluates a constant object-pointer expression: array decay,
+// &global, &global[i]...[j], pointer +/- integer constant, integer + pointer,
+// and pointer casts. isPtr=false means the expression is not an object-pointer
+// constant (for example the integer literal 0, which is a null pointer).
+func (cg *coreGen) constPtrEval(e frontend.Expr) (*core.Global, int64, *core.Type, bool, error) {
+	switch x := e.(type) {
+	case *frontend.Ident:
+		g, ok := cg.globals[x.Name]
+		if !ok {
+			return nil, 0, nil, false, nil
+		}
+		ft := cg.globalTyp[x.Name]
+		if ft != nil && ft.Kind == frontend.KArr && ft.Elem != nil {
+			ect, err := cg.convertType(ft.Elem)
+			if err != nil {
+				return nil, 0, nil, false, err
+			}
+			return g, 0, core.PtrTo(ect), true, nil
+		}
+		return nil, 0, nil, false, nil
+	case *frontend.Index:
+		g, off, ft, err := cg.constLValueAddr(x)
+		if err != nil {
+			return nil, 0, nil, false, err
+		}
+		if ft != nil && ft.Kind == frontend.KArr && ft.Elem != nil {
+			ect, err := cg.convertType(ft.Elem)
+			if err != nil {
+				return nil, 0, nil, false, err
+			}
+			return g, off, core.PtrTo(ect), true, nil
+		}
+		return nil, 0, nil, false, nil
+	case *frontend.Unary:
+		if x.Op == "&" {
+			g, off, ft, err := cg.constLValueAddr(x.E)
+			if err != nil {
+				return nil, 0, nil, false, err
+			}
+			ect, err := cg.convertType(ft)
+			if err != nil {
+				return nil, 0, nil, false, err
+			}
+			return g, off, core.PtrTo(ect), true, nil
+		}
+		return nil, 0, nil, false, nil
+	case *frontend.CastExpr:
+		if x.Typ != nil && x.Typ.Kind == frontend.KPtr {
+			return cg.constPtrEval(x.E)
+		}
+		return nil, 0, nil, false, nil
+	case *frontend.Binary:
+		if x.Op != "+" && x.Op != "-" {
+			return nil, 0, nil, false, nil
+		}
+		if g, off, pct, isPtr, err := cg.constPtrEval(x.L); err != nil {
+			return nil, 0, nil, false, err
+		} else if isPtr {
+			idx, ok := constIntExpr(x.R)
+			if !ok {
+				return nil, 0, nil, false, fmt.Errorf("pointer static initializer needs an integer constant offset")
+			}
+			es, err := cg.ti.SizeOf(pct.Elem)
+			if err != nil {
+				return nil, 0, nil, false, err
+			}
+			if x.Op == "-" {
+				idx = -idx
+			}
+			return g, off + idx*es, pct, true, nil
+		}
+		if x.Op == "+" {
+			if g, off, pct, isPtr, err := cg.constPtrEval(x.R); err != nil {
+				return nil, 0, nil, false, err
+			} else if isPtr {
+				idx, ok := constIntExpr(x.L)
+				if !ok {
+					return nil, 0, nil, false, fmt.Errorf("pointer static initializer needs an integer constant offset")
+				}
+				es, err := cg.ti.SizeOf(pct.Elem)
+				if err != nil {
+					return nil, 0, nil, false, err
+				}
+				return g, off + idx*es, pct, true, nil
+			}
+		}
+	}
+	return nil, 0, nil, false, nil
+}
+
 // constInit evaluates the small constant forms accepted for global scalar
 // initializers in M1.
 func (cg *coreGen) constInit(e frontend.Expr, ct *core.Type) (*core.Value, error) {
 	if e == nil {
 		return nil, nil
+	}
+	// Object-pointer constants (array decay, &global[i]..., pointer arithmetic)
+	// are handled before scalars; function pointers keep their dedicated paths
+	// below so their VFunc representation is preserved.
+	if ct.IsPtr() && ct.Elem != nil && ct.Elem.Kind != core.FuncKind {
+		g, off, pct, isPtr, err := cg.constPtrEval(e)
+		if err != nil {
+			return nil, err
+		}
+		if isPtr {
+			if off < 0 {
+				return nil, fmt.Errorf("pointer initializer points before global @%s", g.Name)
+			}
+			if !pct.Equal(ct) {
+				return nil, fmt.Errorf("pointer initializer has type %s, want %s", pct, ct)
+			}
+			return &core.Value{Kind: core.VGlobal, Type: ct, Global: g, Offset: off}, nil
+		}
 	}
 	switch x := e.(type) {
 	case *frontend.NumLit:

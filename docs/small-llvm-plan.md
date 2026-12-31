@@ -286,6 +286,21 @@ __goc_iat_thunk_GetCurrentProcessId:
   越界/非常量下标；x64 实际运行全局/static/指针数组 `&ga[i]` 初始值，并在 PE
   可执行与 COFF 对象链接路径都验证通过；`goa`/`gocld` 原有测试保持通过。
 
+## M2 Windows PE 数据重定位：多维下标与指针常量算术
+
+- core 验证器新增递归的数组子对象指针检查：允许指向任一维元素（含 one-past），
+  例如 `[2 x [2 x i32]]` 中 `&m[1]`（`*[2 x i32]`, offset 8）与
+  `&m[1][1]`（`*i32`, offset 12），同时拒绝错位/越界类型。
+- `coregen` 新增 `constLValueAddr`（全局对象 + 多维常量下标链）与 `constPtrEval`
+  （数组衰变、`&global[i][j]`、`ptr + const`、`const + ptr`、`ptr - const`、
+  数组值下标表达式的衰变、指针 cast 透传），`constInit` 对非函数指针统一走此路径；
+  负偏移明确报错。
+- 支持例子：`int *p = &m[1][0] + 1;`、`int (*row)[2] = m + 1;`、
+  `int *pa[] = {&m[1][0], &m[1][1], m[0] + 1};`、static/局部 static 指针。
+- 测试：core 验证多维合法/错位偏移；coregen 校验 IR `@m+8/@m+12/@m+4` 及
+  负偏移拒绝；x64 在 PE 可执行和 COFF 对象链接路径实际运行多维下标/指针算术
+  初始化并得到一致结果。
+
 ## 9. 风险与控制
 
 - 最大风险是范围膨胀：每加一种 C 扩展/目标前先评估是否必须进入核心，优先做 goc/TinyOS
