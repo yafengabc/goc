@@ -47,13 +47,13 @@ because clang expands zeroing loops to `memset` calls at `-Os`.
 | matmul | 752 | **543** |
 | sieve | 432 | **338** |
 | sort | **400** | 440 |
-| spill | **80** | 1284 |
+| spill | **80** | 170 |
 | unsigned | **96** | 245 |
-| **total** | **2720** | **4786** |
+| **total** | **2720** | **3672** |
 
-Core's total `.text` is 4786 B vs clang `-Os` 2720 B (core 76% larger), and
+Core's total `.text` is 3672 B vs clang `-Os` 2720 B (core 35% larger), and
 clang `-Os` is smaller on 9 of 12 cases. Core is smaller on arith (51 vs 64 B),
-matmul (543 vs 752 B), and sieve (338 vs 432 B); the gap is largest on spill,
+matmul (543 vs 752 B), and sieve (338 vs 432 B); the gap is largest on
 ifexpr, globals, and loops.
 
 ## Speed
@@ -70,16 +70,16 @@ of the measured gap.
 | case | repeat count | clang `-Os` | core | core / clang |
 |---|---:|---:|---:|---:|
 | arith | 48,000,000 | **56** | 71 | 1.27x |
-| calls | 40,000,000 | **155** | 191 | 1.23x |
+| calls | 40,000,000 | **155** | 192 | 1.24x |
 | crc32 | 600,000 | **209** | 265 | 1.27x |
-| fib | 1,300 | **141** | 348 | 2.47x |
-| globals | 10,000,000 | **47** | 195 | 4.15x |
-| ifexpr | 60,000,000 | **68** | 151 | 2.22x |
-| loops | 14,000,000 | **118** | 372 | 3.15x |
+| fib | 1,300 | **141** | 349 | 2.48x |
+| globals | 10,000,000 | **47** | 197 | 4.19x |
+| ifexpr | 60,000,000 | **68** | 152 | 2.24x |
+| loops | 14,000,000 | **118** | 369 | 3.13x |
 | matmul | 300,000 | **48** | 247 | 5.15x |
-| sieve | 660,000 | **191** | 356 | 1.86x |
+| sieve | 660,000 | **191** | 359 | 1.88x |
 | sort | 550,000 | **123** | 311 | 2.53x |
-| spill | 2,500,000 | **7** | 211 | 30.1x |
+| spill | 2,500,000 | **7** | 27 | 3.86x |
 | unsigned | 72,000,000 | **80** | 264 | 3.30x |
 
 Both configurations produced identical scaled exit codes for every case. For

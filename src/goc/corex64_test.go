@@ -142,6 +142,18 @@ int main(void) {
 }`, 3)
 }
 
+func TestCoreX64LinearExpression(t *testing.T) {
+	coreRunExit(t, `
+int gn = 7;
+int affine(int n) {
+    int a0 = n + 1;
+    int a1 = n + 2;
+    int a2 = n + 3;
+    return a0 * 3 + a1 * 5 + a2 * 7;
+}
+int main(void) { return affine(gn); }`, 139)
+}
+
 func TestCoreX64SignedPow2DivMod(t *testing.T) {
 	coreRunExit(t, `
 int gx = -17;

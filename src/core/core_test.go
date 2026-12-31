@@ -1122,6 +1122,32 @@ func TestSimplifyConstantCasts(t *testing.T) {
 	}
 }
 
+func TestSimplifyLinearize(t *testing.T) {
+	m := NewModule("linear", X86_64Windows())
+	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{I32}, false), []string{"n"})
+	b := NewBuilder(fn)
+	n := fn.Params[0]
+	a0 := b.Add(n, b.ConstInt(1, I32))
+	a1 := b.Add(n, b.ConstInt(2, I32))
+	a2 := b.Sub(n, b.ConstInt(3, I32))
+	s0 := b.Add(b.Mul(a0, b.ConstInt(3, I32)), b.Mul(a1, b.ConstInt(5, I32)))
+	s1 := b.Add(s0, b.Mul(a2, b.ConstInt(7, I32)))
+	b.Ret(s1)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	// 3(n+1)+5(n+2)+7(n-3) = 15*n - 8
+	if countOps(fn, OpMul) != 1 || countOps(fn, OpAdd)+countOps(fn, OpSub) != 1 {
+		t.Fatalf("affine expression not collapsed to multiply+add:\n%s", fn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
 func TestSimplifySignedPow2DivMod(t *testing.T) {
 	m := NewModule("sdivpow2", X86_64Windows())
 	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{I32}, false), []string{"x"})

@@ -620,6 +620,8 @@ func simplifyFunction(fn *Function) error {
 	applyRewrites()
 	foldGEPIndexExts(fn)
 	runLICM(fn, cfg, dt)
+	runLinearize(fn, repl)
+	applyRewrites()
 	for round := 0; round < 16; round++ {
 		phiChanged := foldTrivialPhis(fn, repl, resolve)
 		if phiChanged {
