@@ -115,7 +115,8 @@ C AST (goc/frontend)
   - 每个 SSA 值/参数使用栈槽，phi 在分支边上做并行拷贝（带循环 temp 破环）
   - 支持 M1 coregen 的整数/指针/数组/控制流/递归/直接调用/全局标量
   - Win64 ABI 入口 `_start`（ExitProcess）、前 4 个参数走寄存器、其余走栈参数、16 字节栈对齐
-  - 暂限：仅 `x86_64-windows`、间接调用未实现、无对象文件模式；外部调用需在原型上给出 DLL
+  - 支持 `-c` 生成可重定位 COFF 对象；暂限：仅 `x86_64-windows`、间接调用未实现，
+    可执行模式的外部调用需在原型上给出 DLL
 - CLI：`goc -core-x64 -o app.exe prog.c` 走新核心 + 新 x64 后端；
   `goc -emit-core-ir prog.c` 输出文本 IR。
 - 测试：`corex64_test.go` 汇编并运行生成 PE，覆盖 if/call、循环/数组/指针、
@@ -182,6 +183,19 @@ C AST (goc/frontend)
   `call`（goa 转为 IAT 调用）。无 DLL 的外部调用明确报错。测试通过 kernel32
   `GetCurrentProcessId` 实际运行并与旧 goc 差分。
 - core `verify` 拒绝在已定义函数上设置导入库；printer 输出 `import "dll"`。
+
+## M2 Windows PE 对象文件：`-c` COFF
+
+- `CoreX64Options{Relocatable:true}` / `EmitCoreX64WithOptions`：对象模式不生成
+  `_start`/`ExitProcess` 入口，跨单元未声明 DLL 的原型输出裸 `extern name`，
+  带 DLL 提示的原型仍输出 `extern name, dll` 供 goa 记录导入。
+- CLI：`goc -core-x64 -c -o foo.o foo.c` 通过 `goa.AssembleObject` 写 COFF；
+  `goc main.o add.o -o app.exe` 由既有 gocld 链接并选择 `main` 为入口。
+- 多单元符号隔离：`GenCoreModuleUnit(prog, linux, unit)` 给文件内 static 函数、
+  file-scope static 全局和函数内 static 变量加单元前缀，避免不同 `.o` 的私有符号
+  冲突；CLI 自动从源文件名取 unit。
+- 测试：核心对象单元（main + add/global）和 Win32 导入对象通过 gocld 实际链接并运行；
+  多单元含同名 static 局部/全局/函数验证互不干扰；裸 extern 对象引用可链接到另一单元。
 
 ## 9. 风险与控制
 

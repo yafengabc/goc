@@ -27,14 +27,15 @@ type coreLoop struct {
 }
 
 type coreGen struct {
-	prog      *frontend.Program
-	mod       *core.Module
-	ti        *core.TargetInfo
-	funcs     map[string]*core.Function
-	protos    map[string]*frontend.FuncDecl
-	globals   map[string]*core.Global
-	globalTyp map[string]*frontend.Type
-	staticSeq int
+	prog       *frontend.Program
+	mod        *core.Module
+	ti         *core.TargetInfo
+	funcs      map[string]*core.Function
+	protos     map[string]*frontend.FuncDecl
+	globals    map[string]*core.Global
+	globalTyp  map[string]*frontend.Type
+	staticSeq  int
+	unitPrefix string
 }
 
 type funcGen struct {
@@ -50,6 +51,13 @@ type funcGen struct {
 
 // GenCoreModule lowers a checked frontend.Program to a core module.
 func GenCoreModule(prog *frontend.Program, linux bool) (*core.Module, error) {
+	return GenCoreModuleUnit(prog, linux, "")
+}
+
+// GenCoreModuleUnit is GenCoreModule with a translation-unit label used to
+// give file-local/static symbols link-unique names when objects from several
+// units are linked together. An empty unit keeps source-level names.
+func GenCoreModuleUnit(prog *frontend.Program, linux bool, unit string) (*core.Module, error) {
 	if prog == nil {
 		return nil, fmt.Errorf("nil program")
 	}
@@ -57,14 +65,19 @@ func GenCoreModule(prog *frontend.Program, linux bool) (*core.Module, error) {
 	if linux {
 		ti = core.X86_64Linux()
 	}
+	unitPrefix := ""
+	if unit != "" {
+		unitPrefix = asmIdent(unit)
+	}
 	cg := &coreGen{
-		prog:      prog,
-		mod:       core.NewModule("goc", ti),
-		ti:        ti,
-		funcs:     map[string]*core.Function{},
-		protos:    map[string]*frontend.FuncDecl{},
-		globals:   map[string]*core.Global{},
-		globalTyp: map[string]*frontend.Type{},
+		prog:       prog,
+		mod:        core.NewModule("goc", ti),
+		ti:         ti,
+		funcs:      map[string]*core.Function{},
+		protos:     map[string]*frontend.FuncDecl{},
+		globals:    map[string]*core.Global{},
+		globalTyp:  map[string]*frontend.Type{},
+		unitPrefix: unitPrefix,
 	}
 	for _, p := range prog.Prototypes {
 		if p != nil && p.Name != "" {
@@ -83,7 +96,11 @@ func GenCoreModule(prog *frontend.Program, linux bool) (*core.Module, error) {
 		if err != nil {
 			return nil, fmt.Errorf("function @%s: %w", fd.Name, err)
 		}
-		cf, err := cg.mod.NewFunction(fd.Name, ft, fd.Params)
+		linkName := fd.Name
+		if fd.Storage == "static" && unitPrefix != "" {
+			linkName = "__goc_static_fn_" + unitPrefix + "_" + fd.Name
+		}
+		cf, err := cg.mod.NewFunction(linkName, ft, fd.Params)
 		if err != nil {
 			return nil, err
 		}
@@ -231,6 +248,9 @@ func (cg *coreGen) convertType(t *frontend.Type) (*core.Type, error) {
 func (cg *coreGen) newStaticGlobal(base string, typ *core.Type) *core.Global {
 	for {
 		name := fmt.Sprintf("__goc_static_%d_%s", cg.staticSeq, base)
+		if cg.unitPrefix != "" {
+			name = fmt.Sprintf("__goc_static_%s_%d_%s", cg.unitPrefix, cg.staticSeq, base)
+		}
 		cg.staticSeq++
 		used := false
 		for _, g := range cg.mod.Globals {
@@ -259,7 +279,11 @@ func (cg *coreGen) addGlobal(g *frontend.DeclStmt) error {
 	if ct.IsVoid() || ct.Kind == core.FuncKind {
 		return fmt.Errorf("global @%s has invalid type %s", g.Name, ct)
 	}
-	cg.globals[g.Name] = cg.mod.NewGlobal(g.Name, ct, 0)
+	if g.Storage == "static" && cg.unitPrefix != "" {
+		cg.globals[g.Name] = cg.newStaticGlobal(g.Name, ct)
+	} else {
+		cg.globals[g.Name] = cg.mod.NewGlobal(g.Name, ct, 0)
+	}
 	cg.globalTyp[g.Name] = g.Typ
 	if g.Init != nil {
 		if g.Typ.Kind == frontend.KArr {

@@ -1,6 +1,7 @@
 package compiler
 
 import (
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 
 	"goa"
 	"goc/core"
+	"gocld"
 )
 
 func coreAsmFor(t *testing.T, src string) string {
@@ -305,6 +307,131 @@ int relay(int a, int b, int c, int d, int e, int f, int g) {
 int main(void) {
     return mix(1, 2, 3, 4, 5, 6, 7) + relay(1, 2, 3, 4, 5, 6, 7) * 1000;
 }`, 84140)
+}
+
+func coreRelocAsmForUnit(t *testing.T, src, unit string) string {
+	t.Helper()
+	prog, err := parseCoreModule(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod, err := GenCoreModuleUnit(prog, false, unit)
+	if err != nil {
+		t.Fatalf("GenCoreModuleUnit: %v", err)
+	}
+	asm, err := EmitCoreX64WithOptions(mod, CoreX64Options{Relocatable: true})
+	if err != nil {
+		t.Fatalf("EmitCoreX64WithOptions: %v", err)
+	}
+	return asm
+}
+
+func linkCoreObjectsAndExit(t *testing.T, srcs ...string) int {
+	t.Helper()
+	dir := t.TempDir()
+	img := gocld.NewImage(gocld.TargetPE)
+	img.DeferUndefined(true)
+	for i, src := range srcs {
+		asm := coreRelocAsmForUnit(t, src, fmt.Sprintf("unit%d", i))
+		if strings.Contains(asm, "global _start") || strings.Contains(asm, "\n_start:") {
+			t.Fatalf("relocatable unit %d unexpectedly contains _start:\n%s", i, asm)
+		}
+		objPath := filepath.Join(dir, fmt.Sprintf("u%d.o", i))
+		if _, err := goa.AssembleObject(asm, objPath, false, goa.AssembleOpts{}); err != nil {
+			t.Fatalf("AssembleObject unit %d: %v\n%s", i, err, asm)
+		}
+		data, err := os.ReadFile(objPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := img.IngestCOFFBytes(data); err != nil {
+			t.Fatalf("IngestCOFFBytes unit %d: %v", i, err)
+		}
+	}
+	if err := img.Resolve(); err != nil {
+		t.Fatalf("Resolve: %v", err)
+	}
+	img.Subsystem = 3
+	img.Entry = "main"
+	exe := filepath.Join(dir, "linked.exe")
+	if _, err := gocld.LinkObject(img, nil, exe, false); err != nil {
+		t.Fatalf("LinkObject: %v", err)
+	}
+	cmd := exec.Command(exe)
+	err := cmd.Run()
+	if err == nil {
+		return 0
+	}
+	if ee, ok := err.(*exec.ExitError); ok {
+		return ee.ExitCode()
+	}
+	if cmd.ProcessState != nil {
+		return cmd.ProcessState.ExitCode()
+	}
+	t.Fatalf("running linked exe: %v", err)
+	return -1
+}
+
+func TestCoreX64ObjectModeMultiUnit(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("linked PE execution is Windows-only")
+	}
+	addUnit := `
+int g = 10;
+int add(int a, int b) { return a + b; }
+int getg(void) { return g; }`
+	mainUnit := `
+int add(int a, int b);
+int getg(void);
+int main(void) {
+    int a[3] = {1, 2, 3};
+    return add(getg(), 30) + add(a[0], a[2]);
+}`
+	if got := linkCoreObjectsAndExit(t, mainUnit, addUnit); got != 44 {
+		t.Fatalf("linked core objects exit = %d, want 44", got)
+	}
+}
+
+func TestCoreX64ObjectModeWin32Import(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Win32 import execution is Windows-only")
+	}
+	src := `
+extern int GetCurrentProcessId(void), kernel32;
+int main(void) { return GetCurrentProcessId() > 0 ? 7 : 9; }`
+	asm := coreRelocAsmForUnit(t, src, "winapi")
+	if !strings.Contains(asm, "extern GetCurrentProcessId, kernel32") {
+		t.Fatalf("object assembly lost import hint:\n%s", asm)
+	}
+	if got := linkCoreObjectsAndExit(t, src); got != 7 {
+		t.Fatalf("linked Win32 import object exit = %d, want 7", got)
+	}
+}
+
+func TestCoreX64ObjectModeStaticLinkage(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("linked PE execution is Windows-only")
+	}
+	unitA := `
+static int sg = 5;
+static int sf(void) { return sg; }
+int a(void) { static int x = 1; x++; return x; }
+int getsg(void) { return sf(); }`
+	unitB := `
+int a(void);
+int getsg(void);
+int b(void) { static int x = 10; x++; return x; }
+int main(void) { return a() + b() + getsg(); }`
+	if got := linkCoreObjectsAndExit(t, unitA, unitB); got != 18 {
+		t.Fatalf("multi-unit static linkage exit = %d, want 18", got)
+	}
+}
+
+func TestCoreX64RelocatableBareExtern(t *testing.T) {
+	asm := coreRelocAsmForUnit(t, `int helper(int); int main(void) { return helper(1); }`, "bare")
+	if !strings.Contains(asm, "extern helper") || strings.Contains(asm, "extern helper,") {
+		t.Fatalf("bare cross-unit extern not emitted correctly:\n%s", asm)
+	}
 }
 
 func TestCoreX64MatchesOldGoc(t *testing.T) {

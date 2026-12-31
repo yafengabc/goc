@@ -433,8 +433,9 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 		}
 		return "", errors.New(b.String())
 	}
+	coreUnit := strings.TrimSuffix(filepath.Base(cfg.inputs[0]), filepath.Ext(cfg.inputs[0]))
 	if cfg.coreIR {
-		mod, err := GenCoreModule(prog, cfg.linux)
+		mod, err := GenCoreModuleUnit(prog, cfg.linux, coreUnit)
 		if err != nil {
 			return "", fmt.Errorf("core IR: %w", err)
 		}
@@ -449,11 +450,11 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 		return "", nil
 	}
 	if cfg.coreX64 {
-		mod, err := GenCoreModule(prog, cfg.linux)
+		mod, err := GenCoreModuleUnit(prog, cfg.linux, coreUnit)
 		if err != nil {
 			return "", fmt.Errorf("core IR: %w", err)
 		}
-		asm, err := EmitCoreX64(mod)
+		asm, err := EmitCoreX64WithOptions(mod, CoreX64Options{Relocatable: cfg.mode == "object"})
 		if err != nil {
 			return "", fmt.Errorf("core x64 backend: %w", err)
 		}
@@ -475,7 +476,23 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 			return "", nil
 		}
 		if cfg.mode == "object" {
-			return "", fmt.Errorf("core x64 backend does not emit objects yet; use -S or link mode")
+			objPath := outPath
+			if objPath == "" || !strings.HasSuffix(strings.ToLower(objPath), ".o") {
+				objPath = strings.TrimSuffix(objPath, filepath.Ext(objPath)) + ".o"
+			}
+			if dir := filepath.Dir(objPath); dir != "" && dir != "." {
+				if err := os.MkdirAll(dir, 0755); err != nil {
+					return "", err
+				}
+			}
+			n, err := goa.AssembleObject(asm, objPath, false, goa.AssembleOpts{})
+			if err != nil {
+				return "", fmt.Errorf("goa (core x64 object): %w", err)
+			}
+			if !isCC {
+				fmt.Printf("compiled %s -> %s (%d bytes, core x64)\n", cfg.inputs[0], objPath, n)
+			}
+			return objPath, nil
 		}
 		if err := os.MkdirAll(filepath.Dir(outPath), 0755); err != nil {
 			return "", err
