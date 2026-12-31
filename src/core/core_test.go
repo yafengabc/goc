@@ -1044,6 +1044,45 @@ func TestSimplifyLSRSkipsNarrowUnsignedIndex(t *testing.T) {
 	}
 }
 
+func TestSimplifyConstantCasts(t *testing.T) {
+	m := NewModule("castfold", X86_64Windows())
+	shiftFn, _ := m.NewFunction("shift", FuncOf(U32, nil, false), nil)
+	bs := NewBuilder(shiftFn)
+	cnt := bs.BitCast(bs.ConstInt(2, I32), U32)
+	sh := bs.Shl(bs.ConstInt(1, U32), cnt)
+	bs.Ret(sh)
+	castFn, _ := m.NewFunction("cast", FuncOf(I64, nil, false), nil)
+	bc := NewBuilder(castFn)
+	neg := bc.ConstInt(-1, I32)
+	ze := bc.ZExt(neg, I64)
+	se := bc.SExt(neg, I64)
+	bc.Ret(bc.Add(ze, se))
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	for _, fn := range []*Function{shiftFn, castFn} {
+		for _, op := range []Opcode{OpBitCast, OpShl, OpZExt, OpSExt} {
+			if n := countOps(fn, op); n != 0 {
+				t.Fatalf("@%s: constant %s survived: %d\n%s", fn.Name, op, n, fn.Dump())
+			}
+		}
+	}
+	retShift := shiftFn.Entry.Instrs[len(shiftFn.Entry.Instrs)-1]
+	if retShift == nil || retShift.Op != OpRet || len(retShift.Args) != 1 || retShift.Args[0].Kind != VConstInt || retShift.Args[0].Int != 4 {
+		t.Fatalf("shift constant fold wrong: %v\n%s", retShift, shiftFn.Dump())
+	}
+	retCast := castFn.Entry.Instrs[len(castFn.Entry.Instrs)-1]
+	if retCast == nil || retCast.Op != OpRet || len(retCast.Args) != 1 || retCast.Args[0].Kind != VConstInt || retCast.Args[0].Int != 4294967294 {
+		t.Fatalf("cast constant fold wrong: %v\n%s", retCast, castFn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
 func TestSimplifyStoreToLoadForwarding(t *testing.T) {
 	m := NewModule("memfwd", X86_64Windows())
 	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{PtrTo(I32)}, false), []string{"p"})

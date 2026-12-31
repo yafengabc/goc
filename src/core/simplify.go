@@ -368,14 +368,82 @@ func isZeroIntConst(v *Value) bool {
 	return v != nil && v.Kind == VConstInt && v.Int == 0
 }
 
+func foldIntCast(op Opcode, src, dst *Type, v int64) (int64, bool) {
+	if src == nil || dst == nil || !src.IsInt() || !dst.IsInt() ||
+		src.Bits <= 0 || src.Bits > 64 || dst.Bits <= 0 || dst.Bits > 64 {
+		return 0, false
+	}
+	var srcMask uint64 = ^uint64(0)
+	if src.Bits < 64 {
+		srcMask = (uint64(1) << uint(src.Bits)) - 1
+	}
+	raw := uint64(v) & srcMask
+	switch op {
+	case OpTrunc:
+		if dst.Bits > src.Bits {
+			return 0, false
+		}
+		return int64(raw), true
+	case OpZExt:
+		if dst.Bits < src.Bits {
+			return 0, false
+		}
+		return int64(raw), true
+	case OpSExt:
+		if dst.Bits < src.Bits {
+			return 0, false
+		}
+		if src.Bits < 64 && raw&(uint64(1)<<uint(src.Bits-1)) != 0 {
+			raw |= ^srcMask
+		}
+		return int64(raw), true
+	case OpBitCast:
+		if src.Bits != dst.Bits {
+			return 0, false
+		}
+		return int64(raw), true
+	}
+	return 0, false
+}
+
 func simplifyFunction(fn *Function) error {
 	repl := map[*Value]*Value{}
+	var resolve func(*Value) *Value
+	resolve = func(v *Value) *Value {
+		seen := 0
+		for v != nil {
+			r := repl[v]
+			if r == nil || r == v {
+				return v
+			}
+			v = r
+			seen++
+			if seen > 64 {
+				return v
+			}
+		}
+		return v
+	}
 	for _, b := range fn.Blocks {
 		for _, in := range b.Instrs {
-			if in == nil || in.Result == nil {
+			if in == nil {
+				continue
+			}
+			for i, a := range in.Args {
+				if a != nil {
+					in.Args[i] = resolve(a)
+				}
+			}
+			if in.Result == nil {
 				continue
 			}
 			switch in.Op {
+			case OpTrunc, OpZExt, OpSExt, OpBitCast:
+				if len(in.Args) == 1 && in.Args[0] != nil && in.Args[0].Kind == VConstInt {
+					if v, ok := foldIntCast(in.Op, in.Args[0].Type, in.Result.Type, in.Args[0].Int); ok {
+						repl[in.Result] = intConstValue(fn, in.Result.Type, v)
+					}
+				}
 			case OpAdd, OpSub, OpMul, OpUDiv, OpSDiv, OpURem, OpSRem,
 				OpShl, OpLShr, OpAShr, OpAnd, OpOr, OpXor:
 				if v := simplifyIntBinary(fn, in); v != nil {
@@ -442,22 +510,6 @@ func simplifyFunction(fn *Function) error {
 				}
 			}
 		}
-	}
-	var resolve func(*Value) *Value
-	resolve = func(v *Value) *Value {
-		seen := 0
-		for v != nil {
-			r := repl[v]
-			if r == nil || r == v {
-				return v
-			}
-			v = r
-			seen++
-			if seen > 64 {
-				return v
-			}
-		}
-		return v
 	}
 	applyRewrites := func() {
 		for _, b := range fn.Blocks {

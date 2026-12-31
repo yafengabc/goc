@@ -1301,6 +1301,32 @@ func (g *x64Gen) emitBinary(in *core.Instr) error {
 	// increments become `add rN, 1; movsxd rN, rNd`.
 	if in.Result.Type != nil && in.Result.Type.IsInt() {
 		if dst := g.regAlloc.colorOf(in.Result); dst != "" && gpr32Names[dst] != "" {
+			if in.Op == core.OpShl || in.Op == core.OpLShr || in.Op == core.OpAShr {
+				op := "shl"
+				if in.Op == core.OpLShr {
+					op = "shr"
+				} else if in.Op == core.OpAShr {
+					op = "sar"
+				}
+				if imm, ok := g.immOperand(in.Args[1]); ok && imm >= 0 && imm <= 63 {
+					if err := g.loadVal(in.Args[0], dst); err != nil {
+						return err
+					}
+					fmt.Fprintf(&g.out, "\t%s %s, %d\n", op, dst, imm)
+				} else {
+					// Capture a variable shift count before the destination
+					// register is overwritten by the value operand.
+					if err := g.loadVal(in.Args[1], "rcx"); err != nil {
+						return err
+					}
+					if err := g.loadVal(in.Args[0], dst); err != nil {
+						return err
+					}
+					fmt.Fprintf(&g.out, "\t%s %s, cl\n", op, dst)
+				}
+				g.canonReg(in.Result.Type, dst)
+				return nil
+			}
 			var alu string
 			switch in.Op {
 			case core.OpAdd:

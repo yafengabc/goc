@@ -689,6 +689,11 @@ __goc_iat_thunk_GetCurrentProcessId:
     到目标寄存器或从源寄存器 store，省去 `rax/xmm0` 中转（覆盖 i1/i8/i16/i32/
     i64/指针及 f32/f64，含符号/零扩展）；RIP 相对的全局标量保持 `rax` 路径，
     避免小函数代码布局回退
+  - 常量 cast 折叠与直接目的移位：Simplify 在首轮扫描中解析前序替换并折叠
+    `trunc/zext/sext/bitcast` 的整数常量（按位宽掩码/符号扩展/位型解释），
+    使 `bitcast 2 to u32` 等常量直接进入后续移位/算术常量折叠；x64 后端对已
+    分配 GPR 的 shl/lshr/ashr 直接发 `shl/shr/sar dst, imm` 或先捕获 `rcx`
+    后 `... dst, cl`，并做 `canonReg`。`arith` 全常量表达式折叠为直接常量返回
 - 测试：`TestCoreX64RegisterAllocationPressure` 在 PE 与 COFF 对象路径运行
   12 个整数和 12 个 double 的循环轮换 phi（强制 GPR/XMM 压力与 spill）、
   跨调用浮点值保活及 helper 调用，结果 42；`TestSimplifyConditionsGVNAndDCE`、
@@ -697,22 +702,23 @@ __goc_iat_thunk_GetCurrentProcessId:
   `TestSimplifyLSRPtrInduction`、`TestSimplifyLSROffset`、
   `TestSimplifyLSRSkipsNarrowUnsignedIndex`、`TestSimplifyStoreToLoadForwarding`、
   `TestSimplifyMemoryDSEChain`、`TestSimplifyMemoryDSEConservativeAlias`、
-  `TestSimplifyMemoryDSEDisjointGlobals`、`TestSimplifyMemoryCallBarrier`
-  校验条件折叠、常量代数化简、GEP 索引扩展折叠、CFG 常分支/phi 修剪、简单
-  函数内联、LSR（含窄无符号回绕跳过）、存储转发/DSE（含别名与调用屏障）、
-  GVN、DCE 与循环不变量外提；x64 端到端
+  `TestSimplifyMemoryDSEDisjointGlobals`、`TestSimplifyMemoryCallBarrier`、
+  `TestSimplifyConstantCasts`
+  校验条件折叠、常量代数化简、常量 cast 折叠、GEP 索引扩展折叠、CFG 常分支/
+  phi 修剪、简单函数内联、LSR（含窄无符号回绕跳过）、存储转发/DSE（含别名与
+  调用屏障）、GVN、DCE 与循环不变量外提；x64 端到端
   `TestCoreX64LoopStrengthReductionUnsignedWrap` 验证无符号 32 位回绕循环
   语义正确，`TestCoreX64BitFields` 回归验证位域复合赋值，
   `TestCoreX64BranchFallthrough` 校验简单循环只剩回边一条无条件跳转；
   goa `isa_test.go` 校验 `movzx/movsx` 字节寄存器编码；全量
   goa/core/goc/frontend 测试通过。
 - 基准对比（同一批无 libc 程序，预热后中位数）：
-  - 初始分配前 → 当前：`sieve 603→187ms`、`compute 145→109ms`、
+  - 初始分配前 → 当前：`sieve 603→200ms`、`compute 145→109ms`、
     `sort 366→85ms`、`fib 40→28ms`；`big` 体积 `31232→19456` 字节。
   - 对照老 goc 默认（305/112/156/33ms，big 24576B）：四项运行速度均已反超，
     `big` 体积也更小（19456 vs 24576）。
   - 对照老 `-O2`（207/110/58/27ms，big 19456B）：`compute 109 vs 110ms`、
-    `sieve 187 vs 207ms` 略快、`fib 28 vs 27ms` 接近，`sort 85 vs 58ms`
+    `sieve 200 vs 207ms` 略快、`fib 28 vs 27ms` 接近，`sort 85 vs 58ms`
     （1.47x）仍有差距；下一步继续补 move coalescing、spill 槽复用与更激进的
     CFG/分支块重排。
 
@@ -723,27 +729,27 @@ __goc_iat_thunk_GetCurrentProcessId:
   参考值一致（12/12）。
 - **代码大小**按 PE `.text` 节 `VirtualSize` 比较（不用被 512B 对齐量化的总文件
   大小），单位字节：
-  - 逐例 old / oldO2 / core：arith 638/477/254、calls 745/701/479、
-    crc32 604/404/370、fib 294/184/228、globals 1019/765/410、
-    ifexpr 1006/934/481、loops 595/291/235、matmul 997/673/555、
+  - 逐例 old / oldO2 / core：arith 638/477/51、calls 745/701/416、
+    crc32 604/404/308、fib 294/184/228、globals 1019/765/395、
+    ifexpr 1006/934/481、loops 595/291/235、matmul 997/673/546、
     sieve 731/443/338、sort 944/558/440、spill 1882/1369/1284、
-    unsigned 606/434/317。
-  - 总计：old **10061 B**、old `-O2` **7233 B**、core **5391 B**；core 比
-    老默认小 46.4%，比老 `-O2` 小 25.5%，并且每个用例都小于老默认。
+    unsigned 606/434/260。
+  - 总计：old **10061 B**、old `-O2` **7233 B**、core **4982 B**；core 比
+    老默认小 50.5%，比老 `-O2` 小 31.1%，并且每个用例都小于老默认。
     相对 oldO2 仅 fib 大 44 B，其余 11 例均更小。
 - **速度**用 `bench_main` 包装并按每例选定的重复次数扩展到每配置约
   300–650ms（预热后 3 次中位数，消除进程启动噪声；单位 ms，越短越快）：
-  - 逐例 old / oldO2 / core：arith 337/312/146、calls 519/313/202、
-    crc32 454/312/295、fib 377/345/348、globals 392/324/194、
-    ifexpr 434/300/235、loops 645/322/371、matmul 439/364/248、
-    sieve 609/317/363、sort 513/304/313、spill 508/317/209、
-    unsigned 431/301/311。
+  - 逐例 old / oldO2 / core：arith 337/312/24、calls 519/313/190、
+    crc32 454/312/269、fib 377/345/349、globals 392/324/191、
+    ifexpr 434/300/235、loops 645/322/369、matmul 439/364/249、
+    sieve 609/317/362、sort 513/304/312、spill 508/317/209、
+    unsigned 431/301/268。
   - 重复次数分别为 48M/40M/600k/1300/10M/60M/14M/300k/660k/550k/2.5M/72M；
     三配置的 scaled 退出码逐例一致，结果也与 toscc 参考一致。
-  - 分支 fall-through + 直接寄存器访存后，`globals` 199→194ms、
-    `sort` 320→313ms、`matmul` 254→248ms、`sieve` 364→363ms；
-    `arith/calls/crc32/globals/ifexpr/matmul/spill` 快于 oldO2，`fib`/`unsigned`
-    接近，`loops/sieve/sort` 仍落后；体积总计 5450→5391 B。
+  - 常量 cast 折叠 + 直接目的移位后，`arith` 折叠成常量返回（146→24ms，
+    254→51 B）、`unsigned` 311→268ms（317→260 B）、`crc32` 295→269ms、
+    `calls` 202→190ms；除 `fib/loops/sieve/sort` 外其余均快于 oldO2，
+    体积总计 5391→4982 B。
 
 ## 9. 风险与控制
 
