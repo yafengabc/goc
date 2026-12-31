@@ -103,8 +103,9 @@ C AST (goc/frontend)
   - 外部函数原型自动转为 core `declare func`
   - `GenCoreModule(prog, linux)` + `goc -emit-core-ir`（/`--emit-core-ir`）文本输出
   - 明确拒绝：Linux x86-64 的 long double（需 x87 后端）、内联汇编、
-    varargs、外部 DLL 聚合按值 ABI（goto/label、基础 struct/union（含 bit-field）、
-    窄/宽字符串、float/double 与 Windows MSVC 语义的 long double 已支持）
+    外部 DLL 聚合按值 ABI（goto/label、varargs/stdarg、基础 struct/union
+    （含 bit-field）、窄/宽字符串、float/double 与 Windows MSVC 语义的
+    long double 已支持）
   - `src/goc/coregen_test.go` 覆盖简单调用/if、循环/数组/指针、globals/外部声明/
     递归、逻辑短路/三目、零初始化指针，并验证旧 goc 路径仍可工作。
 - **M1 之后的下一步**：把 `coregen` 接入新的 x64 后端（M2），在此之前可先扩展
@@ -492,6 +493,27 @@ __goc_iat_thunk_GetCurrentProcessId:
 - 测试：coregen 校验标签块、前向/后向 goto、嵌套不可达区域标签和死块裁剪，重复标签
   报错；x64 在 PE 可执行与 COFF 对象路径运行循环 goto、标签路径 continue/break、
   跳过初始化及 return 后死代码，退出码 26。
+
+## M2 C 语言特性：可变参数与 stdarg
+
+- 内部可变参数 ABI：可变参数函数的所有实参（含命名参数与尾部可变参数）都占一个
+  原始 8 字节 GP/栈槽；Win64 的 home space 与栈实参在 `[rbp+16+8*i]` 天然连续，
+  函数序言把 rcx/rdx/r8/r9 全部溢出到 home space，再按槽位装入命名参数。
+- core IR 新增 `OpVaStart`（结果 `*i8`，仅允许在 variadic 函数中）：返回首个可变
+  参数槽地址 `rbp+16+8*len(fn.Params)`，自动计入隐藏 sret 参数。
+- coregen 实现 `va_start`/`va_end`/`va_copy` 编译器内建与 `va_arg(ap, T)`：
+  - `va_list` 仍为 `char*` 游标；`va_arg` 读 va_list 左值地址、取 8 字节槽、
+    游标加 8 写回，再按目标类型 `inttoptr`/`trunc`/`bitcast` 还原为指针、整数或浮点。
+  - 尾部可变实参做 C 默认实参提升：`float` -> `double`，`_Bool`/`char`/`short`
+    整型提升为 `int`（按源类型符号/零扩展）。
+  - `va_copy` 直接内建时先读源再写目标；Windows `<stdarg.h>` 下宏展开为指针赋值。
+  - 聚合类型可变实参明确报错；`va_arg`/`va_start` 在非可变参数函数中明确报错。
+- x64 后端可变调用统一用 GP/栈原始 8 字节槽传递；外部 DLL 可变参数函数支持
+  整数/指针实参的 Win64 槽布局，但固定浮点参数或浮点可变实参明确报错。
+- 测试：core 校验 `va_start` IR 与非可变函数拒绝；coregen 校验变参函数 IR、
+  `va_copy`/聚合实参拒绝；x64 在 PE 可执行与 COFF 对象路径运行包含 7 个实参跨栈、
+  有符号/无符号窄类型提升、float->double 提升、指针 va_arg、va_copy、固定 float
+  命名参数、函数指针间接变参调用，退出码 136；外部 DLL 浮点变参明确报错。
 
 ## 9. 风险与控制
 

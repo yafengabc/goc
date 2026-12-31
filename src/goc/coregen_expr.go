@@ -181,6 +181,10 @@ func (fg *funcGen) typeOf(e frontend.Expr) (*frontend.Type, error) {
 			}
 			return nil, fmt.Errorf("called object %q is not a function pointer", x.Name)
 		}
+		switch x.Name {
+		case "va_start", "va_end", "va_copy":
+			return frontend.IntType(), nil
+		}
 		return fg.lookupFuncReturnType(x.Name)
 	case *frontend.IndirectCall:
 		if x.UFCS != nil {
@@ -975,7 +979,9 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 		return fg.b.ConstInt(n, core.U64), ft, nil
 	case *frontend.GenericExpr:
 		return fg.evalExpr(x.Chosen)
-	case *frontend.TmpLoad, *frontend.CompoundLit, *frontend.VaArgExpr:
+	case *frontend.VaArgExpr:
+		return fg.evalVaArg(x)
+	case *frontend.TmpLoad, *frontend.CompoundLit:
 		return nil, nil, fmt.Errorf("expression %T is not implemented in M1", e)
 	}
 	return nil, nil, fmt.Errorf("unsupported expression %T", e)
@@ -1546,6 +1552,14 @@ func (fg *funcGen) evalCall(x *frontend.Call) (*core.Value, *frontend.Type, erro
 		}
 		return nil, nil, fmt.Errorf("called object %q is not a function pointer", x.Name)
 	}
+	switch x.Name {
+	case "va_start":
+		return fg.evalVaStart(x)
+	case "va_end":
+		return fg.evalVaEnd(x)
+	case "va_copy":
+		return fg.evalVaCopy(x)
+	}
 	fn, err := fg.lookupFunction(x.Name)
 	if err != nil {
 		return nil, nil, err
@@ -1604,6 +1618,11 @@ func (fg *funcGen) evalCall(x *frontend.Call) (*core.Value, *frontend.Type, erro
 			v, err = fg.convertForType(v, at, paramCts[i])
 			if err != nil {
 				return nil, nil, fmt.Errorf("call to %s arg %d: %w", x.Name, i, err)
+			}
+		} else if ft.Variadic {
+			v, _, err = fg.promoteVarArg(v, at)
+			if err != nil {
+				return nil, nil, fmt.Errorf("call to %s variadic arg %d: %w", x.Name, i, err)
 			}
 		}
 		args = append(args, v)
@@ -1679,6 +1698,11 @@ func (fg *funcGen) evalIndirectCall(callee frontend.Expr, argExprs []frontend.Ex
 			if err != nil {
 				return nil, nil, fmt.Errorf("indirect call arg %d: %w", i, err)
 			}
+		} else if ftCore.Variadic {
+			v, _, err = fg.promoteVarArg(v, at)
+			if err != nil {
+				return nil, nil, fmt.Errorf("indirect call variadic arg %d: %w", i, err)
+			}
 		}
 		args = append(args, v)
 	}
@@ -1687,4 +1711,208 @@ func (fg *funcGen) evalIndirectCall(callee frontend.Expr, argExprs []frontend.Ex
 		return sretTmp, retType, nil
 	}
 	return res, retType, nil
+}
+
+// promoteVarArg applies the C default argument promotions to an argument in a
+// variadic position: float becomes double, and bool/char/short become int.
+// Aggregate arguments have no simple flat slot representation and are rejected
+// explicitly instead of being silently miscompiled.
+func (fg *funcGen) promoteVarArg(v *core.Value, at *frontend.Type) (*core.Value, *frontend.Type, error) {
+	at = decayType(at)
+	if at == nil {
+		return nil, nil, fmt.Errorf("variadic argument has no type")
+	}
+	if isAggregateFrontendType(at) {
+		return nil, nil, fmt.Errorf("passing aggregate type by value to variadic parameters is not implemented")
+	}
+	switch at.Kind {
+	case frontend.KFloat:
+		nv, err := fg.convertValue(v, core.F64)
+		if err != nil {
+			return nil, nil, err
+		}
+		return nv, frontend.DoubleType(), nil
+	case frontend.KDouble, frontend.KLongDouble:
+		ct, err := fg.cg.convertType(at)
+		if err != nil {
+			return nil, nil, err
+		}
+		nv, err := fg.convertValue(v, ct)
+		if err != nil {
+			return nil, nil, err
+		}
+		return nv, at, nil
+	case frontend.KBool, frontend.KInt:
+		if at.Kind == frontend.KBool || at.Width < 4 {
+			nv, err := fg.convertValue(v, core.I32)
+			if err != nil {
+				return nil, nil, err
+			}
+			return nv, frontend.IntType(), nil
+		}
+		ct, err := fg.cg.convertType(at)
+		if err != nil {
+			return nil, nil, err
+		}
+		nv, err := fg.convertValue(v, ct)
+		if err != nil {
+			return nil, nil, err
+		}
+		return nv, at, nil
+	case frontend.KPtr:
+		ct, err := fg.cg.convertType(at)
+		if err != nil {
+			return nil, nil, err
+		}
+		nv, err := fg.convertValue(v, ct)
+		if err != nil {
+			return nil, nil, err
+		}
+		return nv, at, nil
+	}
+	return nil, nil, fmt.Errorf("unsupported variadic argument type %s", typeName(at))
+}
+
+func (fg *funcGen) vaListAddr(ap frontend.Expr, what string) (*core.Value, error) {
+	addr, typ, err := fg.evalLValue(ap)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", what, err)
+	}
+	if typ == nil || typ.Kind != frontend.KPtr {
+		return nil, fmt.Errorf("%s first argument must be a va_list lvalue", what)
+	}
+	ct, err := fg.cg.convertType(typ)
+	if err != nil {
+		return nil, err
+	}
+	if !ct.IsPtr() || ct.Elem == nil || !ct.Elem.Equal(core.I8) {
+		return nil, fmt.Errorf("%s requires a char* va_list cursor, got %s", what, ct)
+	}
+	if addr == nil || !addr.Type.IsPtr() || !addr.Type.Elem.Equal(ct) {
+		return nil, fmt.Errorf("%s va_list storage has unexpected type", what)
+	}
+	return addr, nil
+}
+
+func (fg *funcGen) evalVaStart(x *frontend.Call) (*core.Value, *frontend.Type, error) {
+	if !fg.fd.Variadic {
+		return nil, nil, fmt.Errorf("va_start used in a non-variadic function")
+	}
+	if len(x.Args) < 1 {
+		return nil, nil, fmt.Errorf("va_start requires a va_list argument")
+	}
+	apAddr, err := fg.vaListAddr(x.Args[0], "va_start")
+	if err != nil {
+		return nil, nil, err
+	}
+	first := fg.b.VaStart()
+	if first == nil {
+		return nil, nil, fg.b.Err()
+	}
+	fg.b.Store(apAddr, first, 0, false)
+	return fg.b.ConstInt(0, core.I32), frontend.IntType(), nil
+}
+
+func (fg *funcGen) evalVaEnd(x *frontend.Call) (*core.Value, *frontend.Type, error) {
+	if len(x.Args) < 1 {
+		return nil, nil, fmt.Errorf("va_end requires a va_list argument")
+	}
+	if _, err := fg.vaListAddr(x.Args[0], "va_end"); err != nil {
+		return nil, nil, err
+	}
+	return fg.b.ConstInt(0, core.I32), frontend.IntType(), nil
+}
+
+func (fg *funcGen) evalVaCopy(x *frontend.Call) (*core.Value, *frontend.Type, error) {
+	if len(x.Args) < 2 {
+		return nil, nil, fmt.Errorf("va_copy requires destination and source va_list arguments")
+	}
+	// Evaluate the source before the destination, matching the builtin's
+	// read-then-write contract (and tolerating va_copy(a, a)).
+	srcAddr, err := fg.vaListAddr(x.Args[1], "va_copy")
+	if err != nil {
+		return nil, nil, err
+	}
+	src, _, err := fg.loadLValue(srcAddr, frontend.PtrType(frontend.CharType()))
+	if err != nil {
+		return nil, nil, err
+	}
+	dstAddr, err := fg.vaListAddr(x.Args[0], "va_copy")
+	if err != nil {
+		return nil, nil, err
+	}
+	dstCt, err := fg.cg.convertType(frontend.PtrType(frontend.CharType()))
+	if err != nil {
+		return nil, nil, err
+	}
+	v, err := fg.convertValue(src, dstCt)
+	if err != nil {
+		return nil, nil, err
+	}
+	fg.b.Store(dstAddr, v, 0, false)
+	return fg.b.ConstInt(0, core.I32), frontend.IntType(), nil
+}
+
+// evalVaArg lowers va_arg(ap, T) using the flat 8-byte argument-slot cursor:
+// load the cursor from the va_list lvalue, read one 8-byte slot, advance the
+// cursor by 8, store it back, and reinterpret the raw bits as T.
+func (fg *funcGen) evalVaArg(x *frontend.VaArgExpr) (*core.Value, *frontend.Type, error) {
+	if x == nil || x.Typ == nil {
+		return nil, nil, fmt.Errorf("va_arg has no target type")
+	}
+	if !fg.fd.Variadic {
+		return nil, nil, fmt.Errorf("va_arg used in a non-variadic function")
+	}
+	if x.Typ.Kind == frontend.KStruct || x.Typ.Kind == frontend.KUnion ||
+		x.Typ.Kind == frontend.KArr || x.Typ.Kind == frontend.KFunc || x.Typ.Kind == frontend.KVoid {
+		return nil, nil, fmt.Errorf("va_arg of type %s is not implemented", typeName(x.Typ))
+	}
+	ct, err := fg.cg.convertType(x.Typ)
+	if err != nil {
+		return nil, nil, err
+	}
+	apAddr, err := fg.vaListAddr(x.Ap, "va_arg")
+	if err != nil {
+		return nil, nil, err
+	}
+	cursor := fg.b.Load(apAddr, 0, false)
+	if cursor == nil {
+		return nil, nil, fg.b.Err()
+	}
+	slotPtr := fg.b.BitCast(cursor, core.PtrTo(core.I64))
+	raw := fg.b.Load(slotPtr, 0, false)
+	next := fg.b.GEP(cursor, fg.b.ConstInt(8, core.I64))
+	if raw == nil || next == nil {
+		return nil, nil, fg.b.Err()
+	}
+	fg.b.Store(apAddr, next, 0, false)
+
+	var val *core.Value
+	switch {
+	case ct.IsPtr():
+		val = fg.b.IntToPtr(raw, ct)
+	case ct.IsInt():
+		if ct.Bits == 64 {
+			if raw.Type.Equal(ct) {
+				val = raw
+			} else {
+				val = fg.b.BitCast(raw, ct)
+			}
+		} else {
+			val = fg.b.Trunc(raw, ct)
+		}
+	case ct.IsFloat():
+		if ct.Bits == 64 {
+			val = fg.b.BitCast(raw, ct)
+		} else {
+			low := fg.b.Trunc(raw, core.I32)
+			val = fg.b.BitCast(low, ct)
+		}
+	default:
+		return nil, nil, fmt.Errorf("va_arg of core type %s is not implemented", ct)
+	}
+	if val == nil {
+		return nil, nil, fg.b.Err()
+	}
+	return val, x.Typ, nil
 }

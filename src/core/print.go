@@ -214,6 +214,8 @@ func formatInstr(in *Instr) string {
 			s += fmt.Sprintf(", align %d", in.Align)
 		}
 		return s
+	case OpVaStart:
+		return pre + "va_start"
 	case OpLoad:
 		s := fmt.Sprintf("%sload %s, %s", pre, in.Result.Type, formatOperand(in.Args[0]))
 		if in.Volatile {

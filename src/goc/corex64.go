@@ -662,22 +662,36 @@ func (g *x64Gen) emitFunction(fn *core.Function) error {
 	g.emitStackAlloc(g.frame)
 	argRegs := []string{"rcx", "rdx", "r8", "r9"}
 	xmmArgRegs := []string{"xmm0", "xmm1", "xmm2", "xmm3"}
-	for i, p := range fn.Params {
-		off := g.slots[p]
-		if i < len(argRegs) {
-			if p.Type != nil && p.Type.IsFloat() {
-				if p.Type.Bits == 32 {
-					fmt.Fprintf(&g.out, "\tmovss [rbp%d], %s\n", off, xmmArgRegs[i])
+	if fn.Type != nil && fn.Type.Variadic {
+		// Internal variadic ABI: every argument travels as one raw 8-byte
+		// GP/stack slot. Win64's 32-byte home area followed by the caller's
+		// stack arguments is already a contiguous array of 8-byte slots at
+		// [rbp+16+8*i], so va_start points into it and va_arg can walk it.
+		for i, reg := range argRegs {
+			fmt.Fprintf(&g.out, "\tmov [rbp+%d], %s\n", 16+8*i, reg)
+		}
+		for i, p := range fn.Params {
+			off := g.slots[p]
+			fmt.Fprintf(&g.out, "\tmov rax, [rbp+%d]\n\tmov [rbp%d], rax\n", 16+8*i, off)
+		}
+	} else {
+		for i, p := range fn.Params {
+			off := g.slots[p]
+			if i < len(argRegs) {
+				if p.Type != nil && p.Type.IsFloat() {
+					if p.Type.Bits == 32 {
+						fmt.Fprintf(&g.out, "\tmovss [rbp%d], %s\n", off, xmmArgRegs[i])
+					} else {
+						fmt.Fprintf(&g.out, "\tmovsd [rbp%d], %s\n", off, xmmArgRegs[i])
+					}
 				} else {
-					fmt.Fprintf(&g.out, "\tmovsd [rbp%d], %s\n", off, xmmArgRegs[i])
+					fmt.Fprintf(&g.out, "\tmov [rbp%d], %s\n", off, argRegs[i])
 				}
 			} else {
-				fmt.Fprintf(&g.out, "\tmov [rbp%d], %s\n", off, argRegs[i])
+				// Win64 home space occupies [rbp+16..+47]; stack arguments start
+				// at [rbp+48] (5th parameter) and continue upward.
+				fmt.Fprintf(&g.out, "\tmov rax, [rbp+%d]\n\tmov [rbp%d], rax\n", 48+8*(i-4), off)
 			}
-		} else {
-			// Win64 home space occupies [rbp+16..+47]; stack arguments start
-			// at [rbp+48] (5th parameter) and continue upward.
-			fmt.Fprintf(&g.out, "\tmov rax, [rbp+%d]\n\tmov [rbp%d], rax\n", 48+8*(i-4), off)
 		}
 	}
 	for _, b := range fn.Blocks {
@@ -754,6 +768,14 @@ func (g *x64Gen) emitInstr(fn *core.Function, b *core.Block, in *core.Instr) err
 			return fmt.Errorf("alloca has no frame object")
 		}
 		fmt.Fprintf(&g.out, "\tlea rax, [rbp%d]\n", off)
+		return g.storeResult(in, "rax")
+	case core.OpVaStart:
+		if g.curFn == nil || g.curFn.Type == nil || !g.curFn.Type.Variadic {
+			return fmt.Errorf("va_start is only valid in a variadic function")
+		}
+		// First variadic slot follows all fixed core parameters (including a
+		// hidden sret pointer if present) in the contiguous home/stack area.
+		fmt.Fprintf(&g.out, "\tlea rax, [rbp+%d]\n", 16+8*len(g.curFn.Params))
 		return g.storeResult(in, "rax")
 	case core.OpLoad:
 		return g.emitLoad(in)
@@ -1257,6 +1279,29 @@ func (g *x64Gen) emitCall(in *core.Instr) error {
 			return err
 		}
 	}
+	var calleeType *core.Type
+	if in.Callee != nil {
+		calleeType = in.Callee.Type
+	} else if in.Indirect != nil && in.Indirect.Type != nil {
+		calleeType = in.Indirect.Type.Elem
+	}
+	variadic := calleeType != nil && calleeType.Variadic
+	if variadic && in.Callee != nil && in.Callee.External && in.Callee.ImportLibrary != "" {
+		// External Win64 variadic calls use the same flat GP slot layout for
+		// integer/pointer arguments, but floating-point fixed parameters live
+		// in XMM registers and FP varargs need MSVC's duplicate-register
+		// convention. Reject the unsupported cases rather than miscompiling.
+		for _, pt := range calleeType.Params {
+			if pt != nil && pt.IsFloat() {
+				return fmt.Errorf("external variadic call @%s with floating-point fixed parameters is not implemented", in.Callee.Name)
+			}
+		}
+		for _, a := range in.Args {
+			if a.Type != nil && a.Type.IsFloat() {
+				return fmt.Errorf("external variadic call @%s with floating-point arguments is not implemented", in.Callee.Name)
+			}
+		}
+	}
 	// Win64 ABI: argument positions 0..3 use rcx/rdx/r8/r9 for integer or
 	// pointer arguments, or xmm0..xmm3 for float/double arguments; arguments
 	// from position 4 onward live above the 32-byte home space at
@@ -1269,39 +1314,60 @@ func (g *x64Gen) emitCall(in *core.Instr) error {
 	argRegs := []string{"rcx", "rdx", "r8", "r9"}
 	xmmArgRegs := []string{"xmm0", "xmm1", "xmm2", "xmm3"}
 	fmt.Fprintf(&g.out, "\tsub rsp, %d\n", callAlloc)
-	// Stack arguments first, using scratch registers rax/xmm4 so they cannot
-	// clobber the incoming register-argument slots.
-	for i := 4; i < len(in.Args); i++ {
-		a := in.Args[i]
-		slot := 32 + 8*(i-4)
-		if a.Type != nil && a.Type.IsFloat() {
-			if err := g.loadFloat(a, "xmm4"); err != nil {
+	if variadic {
+		// Internal variadic ABI: every argument occupies one raw 8-byte GP or
+		// stack slot (matching the callee's contiguous save area). This also
+		// matches MSVC x64's flat slot representation for integer/pointer
+		// arguments to external variadic functions.
+		for i := 4; i < len(in.Args); i++ {
+			if err := g.loadVal(in.Args[i], "rax"); err != nil {
 				return err
 			}
-			if a.Type.Bits == 32 {
-				fmt.Fprintf(&g.out, "\tmovss [rsp+%d], xmm4\n", slot)
-			} else {
-				fmt.Fprintf(&g.out, "\tmovsd [rsp+%d], xmm4\n", slot)
+			fmt.Fprintf(&g.out, "\tmov [rsp+%d], rax\n", 32+8*(i-4))
+		}
+		for i, a := range in.Args {
+			if i >= len(argRegs) {
+				break
 			}
-			continue
-		}
-		if err := g.loadVal(a, "rax"); err != nil {
-			return err
-		}
-		fmt.Fprintf(&g.out, "\tmov [rsp+%d], rax\n", slot)
-	}
-	for i, a := range in.Args {
-		if i >= len(argRegs) {
-			break
-		}
-		if a.Type != nil && a.Type.IsFloat() {
-			if err := g.loadFloat(a, xmmArgRegs[i]); err != nil {
+			if err := g.loadVal(a, argRegs[i]); err != nil {
 				return err
 			}
-			continue
 		}
-		if err := g.loadVal(a, argRegs[i]); err != nil {
-			return err
+	} else {
+		// Stack arguments first, using scratch registers rax/xmm4 so they cannot
+		// clobber the incoming register-argument slots.
+		for i := 4; i < len(in.Args); i++ {
+			a := in.Args[i]
+			slot := 32 + 8*(i-4)
+			if a.Type != nil && a.Type.IsFloat() {
+				if err := g.loadFloat(a, "xmm4"); err != nil {
+					return err
+				}
+				if a.Type.Bits == 32 {
+					fmt.Fprintf(&g.out, "\tmovss [rsp+%d], xmm4\n", slot)
+				} else {
+					fmt.Fprintf(&g.out, "\tmovsd [rsp+%d], xmm4\n", slot)
+				}
+				continue
+			}
+			if err := g.loadVal(a, "rax"); err != nil {
+				return err
+			}
+			fmt.Fprintf(&g.out, "\tmov [rsp+%d], rax\n", slot)
+		}
+		for i, a := range in.Args {
+			if i >= len(argRegs) {
+				break
+			}
+			if a.Type != nil && a.Type.IsFloat() {
+				if err := g.loadFloat(a, xmmArgRegs[i]); err != nil {
+					return err
+				}
+				continue
+			}
+			if err := g.loadVal(a, argRegs[i]); err != nil {
+				return err
+			}
 		}
 	}
 	if in.Indirect != nil {

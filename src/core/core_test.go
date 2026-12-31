@@ -689,3 +689,30 @@ func TestPassManager(t *testing.T) {
 		t.Fatalf("pipeline: %v", err)
 	}
 }
+
+func TestVaStartIR(t *testing.T) {
+	m := NewModule("va", X86_64Windows())
+	fn, _ := m.NewFunction("sum", FuncOf(I32, []*Type{I32}, true), []string{"n"})
+	b := NewBuilder(fn)
+	p := b.VaStart()
+	if p == nil || !p.Type.Equal(PtrTo(I8)) {
+		t.Fatalf("va_start result = %v", p)
+	}
+	b.Ret(b.ConstInt(0, I32))
+	if err := m.Verify(); err != nil {
+		t.Fatalf("variadic va_start verify: %v", err)
+	}
+	if text := fn.Dump(); !strings.Contains(text, "va_start") {
+		t.Errorf("va_start missing from IR dump:\n%s", text)
+	}
+
+	// va_start is only meaningful in a variadic function.
+	m2 := NewModule("bad", X86_64Windows())
+	f2, _ := m2.NewFunction("f", FuncOf(I32, nil, false), nil)
+	b2 := NewBuilder(f2)
+	b2.VaStart()
+	b2.Ret(b2.ConstInt(0, I32))
+	if err := m2.Verify(); err == nil || !strings.Contains(err.Error(), "va_start") {
+		t.Fatalf("non-variadic va_start error = %v", err)
+	}
+}

@@ -231,6 +231,16 @@ func (b *Builder) Alloca(allocType *Type, align int) *Value {
 	return in.Result
 }
 
+// VaStart yields the address of the first variadic argument slot in a
+// variadic function. The front end stores this pointer into its va_list
+// cursor; va_arg then loads 8-byte argument slots through it.
+func (b *Builder) VaStart() *Value {
+	in := &Instr{Op: OpVaStart}
+	in.Result = b.result(PtrTo(I8), "")
+	b.append(in)
+	return in.Result
+}
+
 // AllocaAt inserts an alloca at the beginning of block (before any existing
 // terminator, so it dominates the whole function when block is the entry).
 // Coregen uses this to hoist local objects to entry so goto/label control flow

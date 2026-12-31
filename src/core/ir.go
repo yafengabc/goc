@@ -205,6 +205,10 @@ const (
 	OpStore
 	OpGEP
 
+	// Variadic argument access: result is a pointer to the first variadic
+	// argument slot in the current variadic function's frame argument area.
+	OpVaStart
+
 	// SSA/control flow.
 	OpPhi
 	OpSelect
@@ -227,7 +231,8 @@ var opNames = map[Opcode]string{
 	OpSIToFP: "sitofp", OpUIToFP: "uitofp", OpFPToSI: "fptosi", OpFPToUI: "fptoui",
 	OpFPExt: "fpext", OpFPTrunc: "fptrunc",
 	OpAlloca: "alloca", OpLoad: "load", OpStore: "store", OpGEP: "gep",
-	OpPhi: "phi", OpSelect: "select", OpCall: "call",
+	OpVaStart: "va_start",
+	OpPhi:     "phi", OpSelect: "select", OpCall: "call",
 	OpBr: "br", OpCondBr: "condbr", OpSwitch: "switch", OpRet: "ret",
 	OpUnreachable: "unreachable",
 }

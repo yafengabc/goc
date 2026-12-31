@@ -791,6 +791,57 @@ L:
 	}
 }
 
+func TestCoreGenVarArgsBuiltins(t *testing.T) {
+	src := `
+int mix(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    int s = 0;
+    s += va_arg(ap, int);
+    s += va_arg(ap, double) > 0.0 ? 1 : 0;
+    int *p = va_arg(ap, int *);
+    s += *p;
+    va_end(ap);
+    return s + n;
+}
+int copy(int n, ...) {
+    va_list a, b;
+    va_start(a, n);
+    va_copy(b, a);
+    int x = va_arg(a, int);
+    int y = va_arg(b, int);
+    va_end(a);
+    return x * 10 + y;
+}
+int main(void) {
+    int v = 3;
+    return mix(2, 5, 1.5f, &v) + copy(2, 4, 7);
+}`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`func @mix(i32 %n, ...) -> i32 {`,
+		`va_start`,
+		`bitcast`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+}
+
+func TestCoreGenRejectsAggregateVarArg(t *testing.T) {
+	prog, err := parseCoreModule(t, `
+struct P { int x; };
+int f(int n, ...);
+int main(void) { struct P p = {1}; return f(1, p); }`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := GenCoreModule(prog, false); err == nil || !strings.Contains(err.Error(), "aggregate") {
+		t.Fatalf("aggregate vararg error = %v", err)
+	}
+}
+
 func TestCoreGenWideStrings(t *testing.T) {
 	src := `
 unsigned short *wp = L"hi";

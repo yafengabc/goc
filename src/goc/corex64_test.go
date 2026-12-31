@@ -935,6 +935,81 @@ again:
 	}
 }
 
+func TestCoreX64VarArgs(t *testing.T) {
+	src := `#include <stdarg.h>
+int mix(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    int s = 0;
+    s += va_arg(ap, int);
+    s += va_arg(ap, int);
+    s += va_arg(ap, int);
+    s += va_arg(ap, int);
+    s += (int)va_arg(ap, double);
+    int *p = va_arg(ap, int *);
+    s += *p;
+    s += va_arg(ap, int);
+    va_end(ap);
+    return s;
+}
+int copy_sum(int n, ...) {
+    va_list a, b;
+    va_start(a, n);
+    va_copy(b, a);
+    int x = va_arg(a, int);
+    int y = va_arg(b, int);
+    int z = va_arg(b, int);
+    va_end(a);
+    va_end(b);
+    return x * 100 + y * 10 + z;
+}
+double fixed_float(float f, int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    double s = f;
+    for (int i = 0; i < n; i++) s += va_arg(ap, double);
+    va_end(ap);
+    return s;
+}
+int indirect_sum(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    int s = 0;
+    while (n-- > 0) s = s * 10 + va_arg(ap, int);
+    va_end(ap);
+    return s;
+}
+int main(void) {
+    int v = 7;
+    int a = mix(7, (signed char)-3, (unsigned char)200, (short)1000, -5, 2.75f, &v, 40);
+    int b = copy_sum(3, 1, 2, 3);
+    int c = (int)(fixed_float(1.5f, 3, 2.5, 3.5, 4.0) * 2);
+    int (*fp)(int, ...) = indirect_sum;
+    int d = fp(4, 9, 8, 7, 6);
+    return (a - 1240) + b + c + (d - 9876);
+}`
+	coreRunExit(t, src, 136)
+	if runtime.GOOS == "windows" {
+		if got := linkCoreObjectsAndExit(t, src); got != 136 {
+			t.Fatalf("object varargs exit = %d, want 136", got)
+		}
+	}
+}
+
+func TestCoreX64RejectsExternalVariadicFloat(t *testing.T) {
+	prog, err := parseCoreModule(t, `extern int f(char *s, ...), kernel32; int main(void) { return f("x", 1.5); }`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod, err := GenCoreModule(prog, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := EmitCoreX64(mod); err == nil || !strings.Contains(err.Error(), "external variadic") {
+		t.Fatalf("external variadic float error = %v", err)
+	}
+}
+
 func TestCoreX64WideStrings(t *testing.T) {
 	src := `
 unsigned short *wp = L"hi";

@@ -837,6 +837,14 @@ func verifyInstr(m *Module, fn *Function, b *Block, in *Instr, blocks map[*Block
 			return err
 		}
 		return checkResult(rt)
+	case OpVaStart:
+		if err := checkArgCount(0); err != nil {
+			return err
+		}
+		if fn.Type == nil || !fn.Type.Variadic {
+			return fmt.Errorf("va_start is only valid in a variadic function")
+		}
+		return checkResult(PtrTo(I8))
 	case OpPhi:
 		// Dominance and incoming edges checked in verifyPhi.
 		if in.Result == nil || in.Result.Type.IsVoid() {
