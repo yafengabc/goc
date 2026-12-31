@@ -661,6 +661,28 @@ __goc_iat_thunk_GetCurrentProcessId:
     `sort 79 vs 58ms`（1.36x）仍有差距；下一步继续补真正 move coalescing、
     spill 槽复用、循环 LSR/强度削减与窥孔。
 
+## toscc 标量 benchmark 对照（12 例）
+
+- 将 `TinyOS/toscc/tests/cases/` 的 12 个标量基准复制到 `bench/toscc/` 作为
+  跨实现对照语料；老 goc 默认、老 goc `-O2`、新 core x64 的结果全部与 toscc
+  参考值一致（12/12）。
+- 原始小程序 PE 体积（`.exe` 字节，受节对齐影响）：
+  - 新 core 12 例全部与老 `-O2` 相同，总计 **22016 B**；老默认总计 25088 B
+    （新 core 小约 12%）。逐例：arith 1536、calls 2048、crc32 1536、fib 1536、
+    globals 2048、ifexpr 2048、loops 1536、matmul 2048、sieve 1536、sort 2048、
+    spill 2560、unsigned 1536。
+- 为避免 Windows 进程启动开销淹没毫秒级程序，用 `bench_main` 包装并按固定次数
+  重复运行（预热后取稳定值；单位 ms，越短越快）：
+  - `crc32`：old 41.5 / oldO2 30.5 / core 41.5
+  - `fib`：old 118.5 / oldO2 109.5 / core 110.5
+  - `matmul`：old 48 / oldO2 40 / core 37.5（core 快于 oldO2）
+  - `sieve`：old 31.5 / oldO2 17.5 / core 26.5
+  - `sort`：old 32 / oldO2 21.5 / core 29.5
+  - `spill`：old 24 / oldO2 16 / core 15.5（core 略快于 oldO2）
+  - 其余极短用例（arith/calls/globals/ifexpr/loops/unsigned）稳定在约 4–13ms，
+    主要由重复循环/进程固定开销决定，三者差异不具判别性；scaled 输出与
+    toscc 参考一致的退出码也验证了结果正确性。
+
 ## 9. 风险与控制
 
 - 最大风险是范围膨胀：每加一种 C 扩展/目标前先评估是否必须进入核心，优先做 goc/TinyOS
