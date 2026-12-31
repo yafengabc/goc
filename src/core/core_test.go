@@ -589,6 +589,26 @@ func TestUnionLayoutAndIR(t *testing.T) {
 	}
 }
 
+func TestGlobalStructInitBytes(t *testing.T) {
+	m := NewModule("sbytes", X86_64Windows())
+	st := StructOf("P", Field{"x", I32}, Field{"y", I32})
+	g := m.NewGlobal("gp", st, 4)
+	g.InitBytes = []byte{3, 0, 0, 0, 4, 0, 0, 0}
+	fn, _ := m.NewFunction("main", FuncOf(I32, nil, false), nil)
+	b := NewBuilder(fn)
+	b.Ret(b.ConstInt(0, I32))
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify struct InitBytes: %v", err)
+	}
+	if text := m.String(); !strings.Contains(text, `global @gp : @P {x: i32, y: i32} align 4 = bytes [3, 0, 0, 0, 4, 0, 0, 0]`) {
+		t.Errorf("struct InitBytes print:\n%s", text)
+	}
+	g.InitBytes = []byte{1, 2}
+	if err := m.Verify(); err == nil || !strings.Contains(err.Error(), "InitBytes") {
+		t.Fatalf("wrong struct InitBytes size error = %v", err)
+	}
+}
+
 func TestImportLibraryHint(t *testing.T) {
 	m := NewModule("imp", X86_64Windows())
 	decl, err := m.NewDeclaration("GetCurrentProcessId", FuncOf(I32, nil, false))

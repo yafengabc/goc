@@ -820,6 +820,15 @@ func (fg *funcGen) evalAssign(lhs, rhs frontend.Expr, op string, wantValue bool)
 	if lt.Kind == frontend.KArr {
 		return nil, nil, fmt.Errorf("assignment to array is not supported")
 	}
+	if lt.Kind == frontend.KStruct || lt.Kind == frontend.KUnion {
+		if op != "" {
+			return nil, nil, fmt.Errorf("compound assignment to aggregate is not supported")
+		}
+		if err := fg.emitAggregateAssign(addr, lt, rhs); err != nil {
+			return nil, nil, err
+		}
+		return addr, lt, nil
+	}
 	dct, err := fg.cg.convertType(lt)
 	if err != nil {
 		return nil, nil, err

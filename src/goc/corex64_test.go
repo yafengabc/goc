@@ -722,6 +722,33 @@ func TestCoreX64RejectsStructByValue(t *testing.T) {
 	}
 }
 
+func TestCoreX64AggregateCopyAndGlobalInit(t *testing.T) {
+	src := `
+struct P { int x; int y; };
+struct Q { char c; double d; int a[2]; };
+union U { int i; double d; };
+struct P gp = {3, 4};
+struct Q gq = {.c = 'A', .d = 1.5, .a = {7, 8}};
+union U gu = {.i = 42};
+int main(void) {
+    static struct P sp = {5, 6};
+    struct P p = gp;
+    struct P q;
+    q = p;
+    struct Q qq = gq;
+    union U u = gu;
+    struct P arr[2] = {{1, 2}, {3, 4}};
+    struct P z = arr[1];
+    return q.x + q.y + p.x + (int)qq.d + qq.a[1] + u.i + gu.i + z.y + sp.x;
+}`
+	coreRunExit(t, src, 112)
+	if runtime.GOOS == "windows" {
+		if got := linkCoreObjectsAndExit(t, src); got != 112 {
+			t.Fatalf("object aggregate copy/init exit = %d, want 112", got)
+		}
+	}
+}
+
 func TestCoreX64Unions(t *testing.T) {
 	src := `
 union U { int i; float f; unsigned int u; };

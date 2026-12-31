@@ -87,8 +87,27 @@ func (m *Module) Verify() error {
 				}
 			}
 		} else {
-			if len(g.InitElems) != 0 || len(g.InitBytes) != 0 {
+			if len(g.InitElems) != 0 {
 				return fmt.Errorf("global @%s: non-array global has array initializer", g.Name)
+			}
+			if len(g.InitBytes) != 0 {
+				if g.Type.Kind != StructKind {
+					return fmt.Errorf("global @%s: non-array global has byte initializer", g.Name)
+				}
+				if g.Init != nil {
+					return fmt.Errorf("global @%s: struct has both Init and InitBytes", g.Name)
+				}
+				ti := m.Target
+				if ti == nil {
+					ti = X86_64Windows()
+				}
+				sz, err := ti.SizeOf(g.Type)
+				if err != nil {
+					return fmt.Errorf("global @%s: initializer: %v", g.Name, err)
+				}
+				if int64(len(g.InitBytes)) != sz {
+					return fmt.Errorf("global @%s: InitBytes has %d bytes, want %d", g.Name, len(g.InitBytes), sz)
+				}
 			}
 			if g.Init != nil {
 				if err := verifyConstant(m, g.Init, g.Type); err != nil {

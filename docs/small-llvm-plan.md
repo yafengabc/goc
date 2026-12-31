@@ -355,8 +355,8 @@ __goc_iat_thunk_GetCurrentProcessId:
   支持嵌套成员、结构体数组、指向结构体的指针以及 `&s.member`。
 - 局部 struct 支持位置/指定 `.field =` 花括号初始化：先递归清零所有标量叶子（含
   嵌套 struct、数组、浮点/指针），再按源顺序写入字段；支持 struct 数组嵌套括号初始化。
-- 零初始化全局/static struct 进入 `.bss`；struct 按值赋值、按值参数/返回以及全局
-  struct 花括号常量初始化尚未实现并明确报错。
+- 零初始化全局/static struct 进入 `.bss`；全局/static struct 花括号常量初始化和
+  struct 整体拷贝赋值见后续章节；struct 按值参数/返回仍明确报错。
 - 测试：PE 可执行与 COFF 对象路径运行 `struct Point p = {3,4};`、`->`、全局 struct、
   嵌套 struct/浮点字段和 struct 数组初始化。
 
@@ -386,11 +386,27 @@ __goc_iat_thunk_GetCurrentProcessId:
   （支持第一个成员默认、`.member =` 指定成员）、union 内嵌 struct/数组/浮点字段；
   零初始化全局/static union 进入 `.bss`；union 字节位型在不同成员间按原始字节读写
   （`a.f = 1.0f; a.u == 0x3f800000` 验证通过）。
-- 仍明确限制：union 按值参数/返回/赋值、全局 union 花括号常量初始化、bit-field 和
-  匿名成员提升仍不支持。
+- 仍明确限制：union 按值参数/返回、bit-field 和匿名成员提升仍不支持；全局 union
+  花括号常量初始化和 union 整体拷贝赋值见后续章节。
 - 测试：core union 布局/打印/类型区分；coregen IR 全局 union 和 struct 内嵌 union；
   x64 在 PE 可执行与 COFF 对象路径运行 union 成员重解释、局部/全局/指针访问及
   struct 内嵌 union 初始化。
+
+## M2 C 语言特性：聚合常量初始化与整体拷贝
+
+- 全局/static struct/union 花括号常量初始化：`constAggregateInitBytes` 按 core
+  `TargetInfo` 布局递归展开为精确字节（含 padding 自动补零），支持位置/指定成员、
+  嵌套 struct/union、数组、字符串 char 数组、整数/浮点/空指针字段；含需要重定位的
+  指针字段（`&global`/函数指针/字符串指针）的全局聚合初始化仍明确报错。
+- `core.Global` 的 `InitBytes` 现在也允许 struct/union 对象（长度必须等于布局大小），
+  x64 后端写入 `.data` 的 `db` 序列；零初始化聚合仍进入 `.bss`。
+- 局部/全局/静态聚合整体拷贝：`emitAggregateCopy` 将对象指针 bitcast 为 `*i8`，逐字节
+  load/store 复制（含 padding），用于 `q = p;`、`struct P q = p;`、`union U u = gu;`
+  和局部聚合数组元素拷贝；不同聚合类型赋值明确报错。
+- 测试：core struct InitBytes 验证/打印/大小错误；coregen 校验全局 struct/union
+  初始化字节（含 padding 与 double 字段）、static struct 初值和 bitcast 拷贝 IR；
+  x64 在 PE 可执行与 COFF 对象路径运行全局/static 聚合初值、数组/union 拷贝，
+  结果一致。
 
 ## 9. 风险与控制
 

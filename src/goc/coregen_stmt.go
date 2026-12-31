@@ -138,11 +138,13 @@ func (fg *funcGen) emitLocalDecl(d *frontend.DeclStmt) error {
 		if d.Init == nil {
 			return nil
 		}
-		bi, ok := d.Init.(*frontend.BraceInit)
-		if !ok {
-			return fmt.Errorf("local aggregate %s initializer must use braces in M1", d.Name)
+		if bi, ok := d.Init.(*frontend.BraceInit); ok {
+			if err := fg.emitStructBraceInit(addr, d.Typ, bi); err != nil {
+				return fmt.Errorf("local aggregate %s initializer: %w", d.Name, err)
+			}
+			return nil
 		}
-		if err := fg.emitStructBraceInit(addr, d.Typ, bi); err != nil {
+		if err := fg.emitAggregateAssign(addr, d.Typ, d.Init); err != nil {
 			return fmt.Errorf("local aggregate %s initializer: %w", d.Name, err)
 		}
 		return nil
@@ -233,6 +235,60 @@ func (fg *funcGen) structFieldAddr(addr *core.Value, idx int) *core.Value {
 
 // zeroTypedObject zeroes a local object of scalar, array, or struct type by
 // issuing stores to every scalar leaf.
+// emitAggregateCopy copies ct's object bytes from srcAddr to dstAddr. The
+// backend has no aggregate SSA values, so this is an explicit byte copy via
+// bitcast *i8 pointers; it also copies padding (harmless and deterministic).
+func (fg *funcGen) emitAggregateCopy(dstAddr, srcAddr *core.Value, ct *core.Type) error {
+	sz, err := fg.cg.ti.SizeOf(ct)
+	if err != nil {
+		return err
+	}
+	if sz <= 0 {
+		return nil
+	}
+	dstP := fg.b.BitCast(dstAddr, core.PtrTo(core.I8))
+	srcP := fg.b.BitCast(srcAddr, core.PtrTo(core.I8))
+	for off := int64(0); off < sz; off++ {
+		idx := fg.b.ConstInt(off, core.I64)
+		sa := fg.b.GEP(srcP, idx)
+		v := fg.b.Load(sa, 1, false)
+		da := fg.b.GEP(dstP, idx)
+		fg.b.Store(da, v, 1, false)
+	}
+	return nil
+}
+
+// emitAggregateAssign copies a same-typed aggregate lvalue expression into
+// dstAddr (struct/union assignment or initialization from another object).
+func (fg *funcGen) emitAggregateAssign(dstAddr *core.Value, dstType *frontend.Type, rhs frontend.Expr) error {
+	if dstType == nil || (dstType.Kind != frontend.KStruct && dstType.Kind != frontend.KUnion) {
+		return fmt.Errorf("aggregate assignment target is not struct/union")
+	}
+	rhsType, err := fg.typeOf(rhs)
+	if err != nil {
+		return err
+	}
+	if rhsType.Kind != frontend.KStruct && rhsType.Kind != frontend.KUnion {
+		return fmt.Errorf("cannot assign %s to aggregate type", rhsType)
+	}
+	dct, err := fg.cg.convertType(dstType)
+	if err != nil {
+		return err
+	}
+	rct, err := fg.cg.convertType(rhsType)
+	if err != nil {
+		return err
+	}
+	if !dct.Equal(rct) {
+		return fmt.Errorf("aggregate assignment between incompatible types")
+	}
+	srcAddr, _, err := fg.evalLValue(rhs)
+	if err != nil {
+		return fmt.Errorf("aggregate copy source must be an lvalue in M1: %w", err)
+	}
+	return fg.emitAggregateCopy(dstAddr, srcAddr, dct)
+}
+
 func (fg *funcGen) zeroTypedObject(addr *core.Value, typ *frontend.Type) error {
 	if typ == nil {
 		return fmt.Errorf("nil zero-initializer type")
@@ -502,9 +558,16 @@ func (fg *funcGen) emitStaticLocal(d *frontend.DeclStmt, ct *core.Type) error {
 	g := fg.cg.newStaticGlobal(d.Name, ct)
 	if d.Init != nil {
 		if d.Typ.Kind == frontend.KStruct || d.Typ.Kind == frontend.KUnion {
-			return fmt.Errorf("static local aggregate %q initializer is not implemented in M1", d.Name)
-		}
-		if isArray {
+			bi, ok := d.Init.(*frontend.BraceInit)
+			if !ok {
+				return fmt.Errorf("static local aggregate %q initializer must use braces in M1", d.Name)
+			}
+			raw, err := fg.cg.constAggregateInitBytes(d.Typ, bi)
+			if err != nil {
+				return fmt.Errorf("static local %q initializer: %w", d.Name, err)
+			}
+			g.InitBytes = raw
+		} else if isArray {
 			if sl, ok := d.Init.(*frontend.StrLit); ok {
 				raw, err := fg.cg.stringArrayInitBytes(d.Typ, sl)
 				if err != nil {

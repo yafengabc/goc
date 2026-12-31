@@ -635,6 +635,39 @@ int main(void) {
 	}
 }
 
+func TestCoreGenGlobalAggregateInitializers(t *testing.T) {
+	src := `
+struct P { int x; int y; };
+struct Q { char c; double d; int a[2]; };
+union U { int i; double d; };
+struct P gp = {3, 4};
+struct Q gq = {.c = 'A', .d = 1.5, .a = {7, 8}};
+union U gu = {.i = 42};
+int main(void) {
+    static struct P sp = {5, 6};
+    struct P p = gp;
+    struct P q;
+    q = p;
+    struct Q qq = gq;
+    union U u = gu;
+    struct P arr[2] = {{1, 2}, {3, 4}};
+    struct P z = arr[1];
+    return q.x + q.y + p.x + (int)qq.d + qq.a[1] + u.i + gu.i + z.y + sp.x;
+}`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`global @gp : @P {x: i32, y: i32} = bytes [3, 0, 0, 0, 4, 0, 0, 0]`,
+		`global @gq : @Q {c: i8, d: f64, a: [2 x i32]} = bytes [65, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 248, 63, 7, 0, 0, 0, 8, 0, 0, 0]`,
+		`global @gu : @U union{i: i32, d: f64} = bytes [42, 0, 0, 0, 0, 0, 0, 0]`,
+		`global @__goc_static_0_sp : @P {x: i32, y: i32} = bytes [5, 0, 0, 0, 6, 0, 0, 0]`,
+		`bitcast %t1 to *i8`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+}
+
 func TestCoreGenExternalImportLibrary(t *testing.T) {
 	src := `
 extern int GetCurrentProcessId(void), kernel32;

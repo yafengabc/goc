@@ -1591,12 +1591,23 @@ func (g *x64Gen) emitGlobals() error {
 			continue
 		}
 		if gl.Type.IsStruct() {
-			if gl.Init != nil || len(gl.InitElems) != 0 || len(gl.InitBytes) != 0 {
-				return fmt.Errorf("global struct @%s initializer is not implemented in M2", gl.Name)
+			if gl.Init != nil || len(gl.InitElems) != 0 {
+				return fmt.Errorf("global aggregate @%s has unsupported scalar initializer", gl.Name)
 			}
 			sz, err := g.ti.SizeOf(gl.Type)
 			if err != nil {
 				return err
+			}
+			if len(gl.InitBytes) > 0 {
+				if int64(len(gl.InitBytes)) != sz {
+					return fmt.Errorf("global aggregate @%s InitBytes has %d bytes, want %d", gl.Name, len(gl.InitBytes), sz)
+				}
+				parts := make([]string, len(gl.InitBytes))
+				for i, b := range gl.InitBytes {
+					parts[i] = strconv.Itoa(int(b))
+				}
+				fmt.Fprintf(&data, "%s db %s\n", label, strings.Join(parts, ", "))
+				continue
 			}
 			fmt.Fprintf(&bss, "%s resb %d\n", label, sz)
 			continue

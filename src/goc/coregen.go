@@ -2,6 +2,7 @@ package compiler
 
 import (
 	"fmt"
+	"math"
 	"strings"
 
 	"goc/core"
@@ -369,7 +370,15 @@ func (cg *coreGen) addGlobal(g *frontend.DeclStmt) error {
 				}
 			}
 		} else if g.Typ.Kind == frontend.KStruct || g.Typ.Kind == frontend.KUnion {
-			return fmt.Errorf("global @%s: aggregate initializer is not implemented in M1", g.Name)
+			bi, ok := g.Init.(*frontend.BraceInit)
+			if !ok {
+				return fmt.Errorf("global @%s: aggregate initializer must use braces in M1", g.Name)
+			}
+			raw, err := cg.constAggregateInitBytes(g.Typ, bi)
+			if err != nil {
+				return fmt.Errorf("global @%s initializer: %w", g.Name, err)
+			}
+			cg.globals[g.Name].InitBytes = raw
 		} else {
 			initExpr := g.Init
 			if bi, ok := initExpr.(*frontend.BraceInit); ok {
@@ -481,6 +490,186 @@ func (cg *coreGen) constArrayBraceInit(typ *frontend.Type, bi *frontend.BraceIni
 		vals[off] = v
 	}
 	return vals, nil
+}
+
+// constAggregateInitBytes folds a constant brace initializer for a struct,
+// union, or array object into the exact raw bytes of its target layout.
+func (cg *coreGen) constAggregateInitBytes(typ *frontend.Type, bi *frontend.BraceInit) ([]byte, error) {
+	if bi == nil {
+		return nil, fmt.Errorf("nil aggregate initializer")
+	}
+	ct, err := cg.convertType(typ)
+	if err != nil {
+		return nil, err
+	}
+	sz, err := cg.ti.SizeOf(ct)
+	if err != nil {
+		return nil, err
+	}
+	if sz < 0 || sz > 1<<20 {
+		return nil, fmt.Errorf("aggregate initializer size %d is not supported", sz)
+	}
+	raw := make([]byte, sz)
+	if err := cg.writeConstObjectBytes(ct, typ, bi, raw, 0); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+func (cg *coreGen) writeConstObjectBytes(ct *core.Type, ft *frontend.Type, e frontend.Expr, raw []byte, off int64) error {
+	if bi, ok := e.(*frontend.BraceInit); ok {
+		switch ft.Kind {
+		case frontend.KArr:
+			hasDesig, hasPos := false, false
+			for _, el := range bi.Elems {
+				if el.Desig != "" {
+					return fmt.Errorf("member designator %q is only valid in a struct/union initializer", el.Desig)
+				}
+				if el.DesigIdx >= 0 {
+					hasDesig = true
+				} else {
+					hasPos = true
+				}
+			}
+			if hasDesig && hasPos {
+				return fmt.Errorf("cannot mix positional and designated initializers")
+			}
+			elemCt := ct.Elem
+			stride, err := cg.ti.SizeOf(elemCt)
+			if err != nil {
+				return err
+			}
+			for i, el := range bi.Elems {
+				idx := i
+				if el.DesigIdx >= 0 {
+					idx = el.DesigIdx
+				}
+				if idx < 0 || idx >= ft.Len {
+					if hasDesig {
+						return fmt.Errorf("designator index %d out of range for array of %d elements", idx, ft.Len)
+					}
+					continue
+				}
+				if err := cg.writeConstObjectBytes(elemCt, ft.Elem, el.E, raw, off+int64(idx)*stride); err != nil {
+					return err
+				}
+			}
+			return nil
+		case frontend.KStruct:
+			lay, err := cg.ti.LayoutStruct(ct)
+			if err != nil {
+				return err
+			}
+			for i, el := range bi.Elems {
+				if el.DesigIdx >= 0 {
+					return fmt.Errorf("array designator \"[%d] =\" is only valid in an array initializer", el.DesigIdx)
+				}
+				idx := i
+				if el.Desig != "" {
+					idx = frontend.MemberIndex(ft, el.Desig)
+					if idx < 0 {
+						return fmt.Errorf("struct has no member %q", el.Desig)
+					}
+				}
+				if idx < 0 || idx >= len(ft.Members) {
+					continue
+				}
+				if err := cg.writeConstObjectBytes(ct.Fields[idx].Type, ft.Members[idx].Type, el.E, raw, off+lay.Offsets[idx]); err != nil {
+					return err
+				}
+			}
+			return nil
+		case frontend.KUnion:
+			if len(bi.Elems) == 0 {
+				return nil
+			}
+			if len(bi.Elems) > 1 {
+				return fmt.Errorf("too many initializers for union (at most one member)")
+			}
+			el := bi.Elems[0]
+			if el.DesigIdx >= 0 {
+				return fmt.Errorf("array designator \"[%d] =\" is only valid in an array initializer", el.DesigIdx)
+			}
+			idx := 0
+			if el.Desig != "" {
+				idx = frontend.MemberIndex(ft, el.Desig)
+				if idx < 0 {
+					return fmt.Errorf("union has no member %q", el.Desig)
+				}
+			}
+			if idx >= len(ft.Members) {
+				return nil
+			}
+			return cg.writeConstObjectBytes(ct.Fields[idx].Type, ft.Members[idx].Type, el.E, raw, off)
+		default:
+			return fmt.Errorf("braced initializer for scalar type %s", ft)
+		}
+	}
+	if ft.Kind == frontend.KArr {
+		if sl, ok := e.(*frontend.StrLit); ok && ft.Elem != nil && ft.Elem.IsChar() {
+			return cg.writeConstStringBytes(ct, sl, raw, off)
+		}
+		return fmt.Errorf("array field in a global aggregate initializer needs braces or a string literal")
+	}
+	if ft.Kind == frontend.KStruct || ft.Kind == frontend.KUnion {
+		return fmt.Errorf("aggregate field in a global aggregate initializer needs nested braces")
+	}
+	v, err := cg.constInit(e, ct)
+	if err != nil {
+		return err
+	}
+	return cg.encodeConstBytes(v, ct, raw, off)
+}
+
+func (cg *coreGen) writeConstStringBytes(ct *core.Type, sl *frontend.StrLit, raw []byte, off int64) error {
+	if sl.Wide {
+		return fmt.Errorf("wide string array initializer is not implemented in M1")
+	}
+	sz, err := cg.ti.SizeOf(ct)
+	if err != nil {
+		return err
+	}
+	if int64(len(sl.Bytes)+1) > sz || off+sz > int64(len(raw)) {
+		return fmt.Errorf("string literal does not fit in char array field")
+	}
+	copy(raw[off:off+sz], sl.Bytes)
+	return nil
+}
+
+func (cg *coreGen) encodeConstBytes(v *core.Value, ct *core.Type, raw []byte, off int64) error {
+	if v == nil || ct == nil {
+		return fmt.Errorf("nil aggregate constant")
+	}
+	sz, err := cg.ti.SizeOf(ct)
+	if err != nil {
+		return err
+	}
+	if off < 0 || off+sz > int64(len(raw)) {
+		return fmt.Errorf("aggregate initializer field exceeds object size")
+	}
+	switch v.Kind {
+	case core.VConstInt:
+		u := uint64(v.Int)
+		for i := int64(0); i < sz; i++ {
+			raw[off+i] = byte(u >> (8 * uint(i)))
+		}
+		return nil
+	case core.VConstFloat:
+		var bits uint64
+		if ct.Bits == 32 {
+			bits = uint64(math.Float32bits(float32(v.Float)))
+		} else {
+			bits = math.Float64bits(v.Float)
+		}
+		for i := int64(0); i < sz; i++ {
+			raw[off+i] = byte(bits >> (8 * uint(i)))
+		}
+		return nil
+	case core.VConstNull:
+		return nil
+	default:
+		return fmt.Errorf("relocated/pointer field in a global aggregate initializer is not implemented in M1")
+	}
 }
 
 // stringArrayInitBytes builds the exact byte initializer for a global/static
