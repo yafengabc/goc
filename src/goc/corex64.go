@@ -1168,12 +1168,25 @@ func (g *x64Gen) emitBinary(in *core.Instr) error {
 			immOp = "add"
 		case core.OpSub:
 			immOp = "sub"
+		case core.OpMul:
+			immOp = "imul"
 		case core.OpAnd:
 			immOp = "and"
 		case core.OpOr:
 			immOp = "or"
 		case core.OpXor:
 			immOp = "xor"
+		case core.OpShl:
+			immOp = "shl"
+		case core.OpLShr:
+			immOp = "shr"
+		case core.OpAShr:
+			immOp = "sar"
+		}
+		if immOp == "shl" || immOp == "shr" || immOp == "sar" {
+			if imm < 0 || imm > 63 {
+				immOp = ""
+			}
 		}
 	}
 	if immOp != "" {

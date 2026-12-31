@@ -736,6 +736,39 @@ func TestSimplifyConditionsGVNAndDCE(t *testing.T) {
 	}
 }
 
+func TestSimplifyAlgebraicAndConstants(t *testing.T) {
+	m := NewModule("alg", X86_64Windows())
+	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{I32, I32}, false), []string{"x", "y"})
+	b := NewBuilder(fn)
+	x, y := fn.Params[0], fn.Params[1]
+	sum := b.Add(x, b.ConstInt(0, I32))                // -> x
+	c := b.Add(b.ConstInt(3, I32), b.ConstInt(4, I32)) // -> 7
+	mul := b.Mul(sum, b.ConstInt(8, I32))              // -> shl x, 3
+	div := b.UDiv(y, b.ConstInt(4, I32))               // -> lshr y, 2
+	rem := b.URem(y, b.ConstInt(4, I32))               // -> and y, 3
+	cmp := b.ICmp(CmpEq, x, x)                         // -> true
+	t1 := b.Add(mul, div)
+	t2 := b.Add(t1, rem)
+	t3 := b.Add(t2, c)
+	ret := b.Add(t3, b.ZExt(cmp, I32))
+	b.Ret(ret)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	if countOps(fn, OpMul) != 0 || countOps(fn, OpUDiv) != 0 || countOps(fn, OpURem) != 0 || countOps(fn, OpICmp) != 0 {
+		t.Errorf("algebraic/constant ops survived:\n%s", fn.Dump())
+	}
+	if countOps(fn, OpShl) != 1 || countOps(fn, OpLShr) != 1 || countOps(fn, OpAnd) != 1 {
+		t.Errorf("strength reductions missing:\n%s", fn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
 func TestSimplifyLICM(t *testing.T) {
 	m := NewModule("licm", X86_64Windows())
 	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{I32, I32, I32}, false), []string{"x", "y", "n"})

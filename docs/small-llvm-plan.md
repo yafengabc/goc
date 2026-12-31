@@ -635,6 +635,10 @@ __goc_iat_thunk_GetCurrentProcessId:
   - 支配树作用域 GVN：对纯算术/比较/转换/GEP/select 做全局值编号，复用支配位置
     已有的相同表达式；同时对非 volatile load 做 load CSE（store/call/inline asm 清除
     可用 load 集合）
+  - 整数常量折叠与代数化简：常量算术/比较、`x+0`/`x-0`/`x*0`/`x*1`/
+    `x&0`/`x|0`/`x^0`/`x-x`/`x^x`/`x&x`/`x|x`、`icmp x,x`；
+    `mul pow2` → `shl`、`udiv pow2` → `lshr`、`urem pow2` → `and`；
+    x64 后端支持 `imul rax, imm` 与立即数移位（`shl/shr/sar rax, imm`）
   - 传递删除无使用的纯指令并清理函数值表
   - 自然循环 LICM：`runLICM` 识别自然循环和唯一 preheader，按内到外顺序把纯、
     无陷阱且操作数在循环外定义的指令（算术/比较/转换/GEP/select）提升到 preheader，
@@ -679,13 +683,15 @@ __goc_iat_thunk_GetCurrentProcessId:
     上仍大于 oldO2。
 - **速度**用 `bench_main` 包装并按每例选定的重复次数扩展到每配置约
   300–650ms（预热后 3 次中位数，消除进程启动噪声；单位 ms，越短越快）：
-  - 逐例 old / oldO2 / core：arith 333/311/370、calls 522/312/426、
-    crc32 459/334/454、fib 375/346/350、globals 392/326/307、
-    ifexpr 435/305/629、loops 645/321/616、matmul 438/365/339、
-    sieve 610/311/498、sort 512/304/471、spill 511/318/307、
-    unsigned 432/304/371。
+  - 逐例 old / oldO2 / core：arith 337/312/236、calls 519/313/427、
+    crc32 454/312/424、fib 377/345/350、globals 392/324/300、
+    ifexpr 434/300/640、loops 645/322/617、matmul 439/364/336、
+    sieve 609/317/505、sort 513/304/450、spill 508/317/291、
+    unsigned 431/301/372。
   - 重复次数分别为 48M/40M/600k/1300/10M/60M/14M/300k/660k/550k/2.5M/72M；
     三配置的 scaled 退出码逐例一致，结果也与 toscc 参考一致。
+  - 新增常量代数化简后 `arith` 的常量表达式被折叠，core 236ms；`matmul`/
+    `spill`/`globals` 等也快于 oldO2，`ifexpr`/`loops`/`sieve`/`sort` 仍落后。
 
 ## 9. 风险与控制
 

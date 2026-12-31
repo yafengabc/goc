@@ -54,18 +54,18 @@ rough work estimates so every configuration stays in the 300-650 ms range.
 
 | case | repeat count | old default | old `-O2` | core |
 |---|---:|---:|---:|---:|
-| arith | 48,000,000 | 333 | 311 | 370 |
-| calls | 40,000,000 | 522 | 312 | 426 |
-| crc32 | 600,000 | 459 | 334 | 454 |
-| fib | 1,300 | 375 | 346 | 350 |
-| globals | 10,000,000 | 392 | 326 | 307 |
-| ifexpr | 60,000,000 | 435 | 305 | 629 |
-| loops | 14,000,000 | 645 | 321 | 616 |
-| matmul | 300,000 | 438 | 365 | 339 |
-| sieve | 660,000 | 610 | 311 | 498 |
-| sort | 550,000 | 512 | 304 | 471 |
-| spill | 2,500,000 | 511 | 318 | 307 |
-| unsigned | 72,000,000 | 432 | 304 | 371 |
+| arith | 48,000,000 | 337 | 312 | **236** |
+| calls | 40,000,000 | 519 | 313 | 427 |
+| crc32 | 600,000 | 454 | 312 | 424 |
+| fib | 1,300 | 377 | 345 | 350 |
+| globals | 10,000,000 | 392 | 324 | **300** |
+| ifexpr | 60,000,000 | 434 | 300 | 640 |
+| loops | 14,000,000 | 645 | 322 | 617 |
+| matmul | 300,000 | 439 | 364 | **336** |
+| sieve | 660,000 | 609 | 317 | 505 |
+| sort | 550,000 | 513 | 304 | 450 |
+| spill | 2,500,000 | 508 | 317 | **291** |
+| unsigned | 72,000,000 | 431 | 301 | 372 |
 
 All three configurations also produced identical scaled exit codes for every
 case. For the scaled wrapper, `main` accumulates `int` return values; on

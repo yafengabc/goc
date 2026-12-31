@@ -12,6 +12,8 @@ import (
 //   - folds boolean comparisons of the form `icmp ne (zext i1 %x), 0` to %x
 //     (the pattern produced by lowering C conditions through an i32 boolean)
 //   - folds selects with constant conditions
+//   - folds integer constants and algebraic identities, strength-reduces
+//     multiply/unsigned divide/remainder by powers of two
 //   - dominator-scoped GVN for pure scalar/address expressions and
 //     non-volatile loads (loads are invalidated by stores, calls and asm)
 //   - natural-loop LICM for pure non-trapping instructions
@@ -36,6 +38,287 @@ func Simplify(m *Module) error {
 	}
 	if err := m.Verify(); err != nil {
 		return fmt.Errorf("simplify output: %w", err)
+	}
+	return nil
+}
+
+func canonicalInt64(v int64, t *Type) int64 {
+	if t == nil || !t.IsInt() || t.Bits <= 0 || t.Bits >= 64 {
+		return v
+	}
+	mask := (uint64(1) << uint(t.Bits)) - 1
+	u := uint64(v) & mask
+	if t.Signed && u&(uint64(1)<<uint(t.Bits-1)) != 0 {
+		u |= ^mask
+	}
+	return int64(u)
+}
+
+func intConstValue(fn *Function, t *Type, v int64) *Value {
+	c := fn.newValue(VConstInt, t, "")
+	c.Int = canonicalInt64(v, t)
+	return c
+}
+
+func powerOfTwo64(v int64) (int, bool) {
+	if v <= 0 {
+		return 0, false
+	}
+	u := uint64(v)
+	if u&(u-1) != 0 {
+		return 0, false
+	}
+	k := 0
+	for u > 1 {
+		u >>= 1
+		k++
+	}
+	return k, true
+}
+
+func foldIntBinary(op Opcode, t *Type, a, b int64) (int64, bool) {
+	if t == nil || !t.IsInt() || t.Bits <= 0 || t.Bits > 64 {
+		return 0, false
+	}
+	a = canonicalInt64(a, t)
+	b = canonicalInt64(b, t)
+	bits := t.Bits
+	var mask uint64 = ^uint64(0)
+	if bits < 64 {
+		mask = (uint64(1) << uint(bits)) - 1
+	}
+	var raw uint64
+	switch op {
+	case OpAdd:
+		raw = uint64(a) + uint64(b)
+	case OpSub:
+		raw = uint64(a) - uint64(b)
+	case OpMul:
+		raw = uint64(a) * uint64(b)
+	case OpAnd:
+		raw = uint64(a) & uint64(b)
+	case OpOr:
+		raw = uint64(a) | uint64(b)
+	case OpXor:
+		raw = uint64(a) ^ uint64(b)
+	case OpShl:
+		if b < 0 || b >= int64(bits) {
+			return 0, false
+		}
+		raw = uint64(a) << uint(b)
+	case OpLShr:
+		if b < 0 || b >= int64(bits) {
+			return 0, false
+		}
+		raw = (uint64(a) & mask) >> uint(b)
+	case OpAShr:
+		if b < 0 || b >= int64(bits) {
+			return 0, false
+		}
+		raw = uint64(a >> uint(b))
+	case OpUDiv:
+		if b == 0 {
+			return 0, false
+		}
+		raw = (uint64(a) & mask) / (uint64(b) & mask)
+	case OpURem:
+		if b == 0 {
+			return 0, false
+		}
+		raw = (uint64(a) & mask) % (uint64(b) & mask)
+	case OpSDiv:
+		if b == 0 {
+			return 0, false
+		}
+		if bits < 64 {
+			min := -(int64(1) << uint(bits-1))
+			if a == min && b == -1 {
+				return 0, false
+			}
+		}
+		return canonicalInt64(a/b, t), true
+	case OpSRem:
+		if b == 0 {
+			return 0, false
+		}
+		if bits < 64 {
+			min := -(int64(1) << uint(bits-1))
+			if a == min && b == -1 {
+				return 0, true
+			}
+		}
+		return canonicalInt64(a%b, t), true
+	default:
+		return 0, false
+	}
+	return canonicalInt64(int64(raw), t), true
+}
+
+func foldICmpConst(pred CmpPred, t *Type, a, b int64) (int64, bool) {
+	if t == nil || !t.IsInt() || t.Bits <= 0 || t.Bits > 64 {
+		return 0, false
+	}
+	a = canonicalInt64(a, t)
+	b = canonicalInt64(b, t)
+	sa, sb := a, b
+	ua, ub := uint64(a), uint64(b)
+	var r bool
+	switch pred {
+	case CmpEq:
+		r = a == b
+	case CmpNe:
+		r = a != b
+	case CmpSlt:
+		r = sa < sb
+	case CmpSle:
+		r = sa <= sb
+	case CmpSgt:
+		r = sa > sb
+	case CmpSge:
+		r = sa >= sb
+	case CmpUlt:
+		r = ua < ub
+	case CmpUle:
+		r = ua <= ub
+	case CmpUgt:
+		r = ua > ub
+	case CmpUge:
+		r = ua >= ub
+	default:
+		return 0, false
+	}
+	if r {
+		return 1, true
+	}
+	return 0, true
+}
+
+func simplifyIntBinary(fn *Function, in *Instr) *Value {
+	if fn == nil || in == nil || len(in.Args) != 2 || in.Result == nil {
+		return nil
+	}
+	t := in.Result.Type
+	if t == nil || !t.IsInt() || t.Bits <= 0 || t.Bits > 64 {
+		return nil
+	}
+	a, b := in.Args[0], in.Args[1]
+	if a == nil || b == nil {
+		return nil
+	}
+	if a.Kind == VConstInt && b.Kind == VConstInt {
+		if v, ok := foldIntBinary(in.Op, t, a.Int, b.Int); ok {
+			return intConstValue(fn, t, v)
+		}
+		return nil
+	}
+	isZero := func(v *Value) bool { return v != nil && v.Kind == VConstInt && v.Int == 0 }
+	isOne := func(v *Value) bool { return v != nil && v.Kind == VConstInt && v.Int == 1 }
+	zero := func() *Value { return intConstValue(fn, t, 0) }
+	switch in.Op {
+	case OpAdd:
+		if isZero(b) {
+			return a
+		}
+		if isZero(a) {
+			return b
+		}
+	case OpSub:
+		if isZero(b) {
+			return a
+		}
+		if a == b {
+			return zero()
+		}
+	case OpMul:
+		if isZero(a) || isZero(b) {
+			return zero()
+		}
+		if isOne(b) {
+			return a
+		}
+		if isOne(a) {
+			return b
+		}
+		var pv *Value
+		if b.Kind == VConstInt {
+			pv = b
+		} else if a.Kind == VConstInt {
+			pv = a
+		}
+		if pv != nil {
+			if k, ok := powerOfTwo64(pv.Int); ok && k > 0 && k < t.Bits {
+				in.Op = OpShl
+				if pv == a {
+					in.Args[0], in.Args[1] = b, intConstValue(fn, t, int64(k))
+				} else {
+					in.Args[1] = intConstValue(fn, t, int64(k))
+				}
+				return nil
+			}
+		}
+	case OpAnd:
+		if isZero(a) || isZero(b) {
+			return zero()
+		}
+		if a == b {
+			return a
+		}
+	case OpOr:
+		if a == b {
+			return a
+		}
+		if isZero(b) {
+			return a
+		}
+		if isZero(a) {
+			return b
+		}
+	case OpXor:
+		if a == b {
+			return zero()
+		}
+		if isZero(b) {
+			return a
+		}
+		if isZero(a) {
+			return b
+		}
+	case OpShl, OpLShr, OpAShr:
+		if b.Kind == VConstInt {
+			if b.Int == 0 {
+				return a
+			}
+			// C shift counts are modulo-width undefined when >= width; only
+			// keep values that the target shift instruction handles cleanly.
+			if b.Int < 0 || b.Int >= int64(t.Bits) {
+				in.Args[1] = intConstValue(fn, t, b.Int%int64(t.Bits))
+			}
+		}
+	case OpUDiv:
+		if isOne(b) {
+			return a
+		}
+		if b.Kind == VConstInt {
+			if k, ok := powerOfTwo64(b.Int); ok && k < t.Bits {
+				in.Op = OpLShr
+				in.Args[1] = intConstValue(fn, t, int64(k))
+			}
+		}
+	case OpURem:
+		if b.Kind == VConstInt {
+			if k, ok := powerOfTwo64(b.Int); ok && k < t.Bits {
+				in.Op = OpAnd
+				in.Args[1] = intConstValue(fn, t, b.Int-1)
+			}
+		}
+	case OpSDiv:
+		if isOne(b) {
+			return a
+		}
+	case OpSRem:
+		if isOne(b) {
+			return zero()
+		}
 	}
 	return nil
 }
@@ -89,8 +372,29 @@ func simplifyFunction(fn *Function) error {
 				continue
 			}
 			switch in.Op {
+			case OpAdd, OpSub, OpMul, OpUDiv, OpSDiv, OpURem, OpSRem,
+				OpShl, OpLShr, OpAShr, OpAnd, OpOr, OpXor:
+				if v := simplifyIntBinary(fn, in); v != nil {
+					repl[in.Result] = v
+				}
 			case OpICmp:
 				if len(in.Args) != 2 || !in.Result.Type.Equal(I1) {
+					continue
+				}
+				if in.Args[0] != nil && in.Args[1] != nil &&
+					in.Args[0].Kind == VConstInt && in.Args[1].Kind == VConstInt && in.Args[0].Type != nil {
+					if v, ok := foldICmpConst(in.Pred, in.Args[0].Type, in.Args[0].Int, in.Args[1].Int); ok {
+						repl[in.Result] = intConstValue(fn, I1, v)
+						continue
+					}
+				}
+				if in.Args[0] != nil && in.Args[0] == in.Args[1] {
+					v := int64(0)
+					switch in.Pred {
+					case CmpEq, CmpSle, CmpSge, CmpUle, CmpUge:
+						v = 1
+					}
+					repl[in.Result] = intConstValue(fn, I1, v)
 					continue
 				}
 				if in.Pred == CmpNe {
