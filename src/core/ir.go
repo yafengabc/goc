@@ -50,10 +50,11 @@ func (v *Value) String() string {
 
 // Global is a module-level object. Init is nil for zero-initialized data.
 type Global struct {
-	Name  string
-	Type  *Type
-	Align int
-	Init  *Value // scalar initializer, or nil for zeroinitializer
+	Name     string
+	Type     *Type
+	Align    int
+	Internal bool   // internal linkage (C file-scope or local static)
+	Init     *Value // scalar initializer, or nil for zeroinitializer
 	// InitElems holds a flat row-major array initializer: one entry per scalar
 	// leaf (see ArrayLeafTypes), with a nil entry meaning that leaf is zero.
 	// For non-array globals it is empty and Init is used instead.
@@ -74,6 +75,7 @@ type Function struct {
 	Type     *Type // FuncKind
 	Module   *Module
 	External bool // declaration only: no blocks/entry
+	Internal bool // internal linkage (C static function)
 	// ImportLibrary is an optional link hint for an External declaration
 	// (for example "kernel32" on a PE target). It is ignored for defined
 	// functions and target backends decide whether/how to use it.
@@ -292,6 +294,26 @@ func (in *Instr) Successors() []*Block {
 		return out
 	}
 	return nil
+}
+
+// InternalSymbols returns the names of globals/functions with internal
+// linkage. Object emitters use this to mark COFF symbols static.
+func (m *Module) InternalSymbols() map[string]bool {
+	out := map[string]bool{}
+	if m == nil {
+		return out
+	}
+	for _, g := range m.Globals {
+		if g != nil && g.Internal && g.Name != "" {
+			out[g.Name] = true
+		}
+	}
+	for _, f := range m.Functions {
+		if f != nil && !f.External && f.Internal && f.Name != "" {
+			out[f.Name] = true
+		}
+	}
+	return out
 }
 
 // NewModule returns an empty module for target.

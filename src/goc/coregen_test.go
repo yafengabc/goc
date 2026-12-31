@@ -376,6 +376,30 @@ int main(void) {
 	}
 }
 
+func TestCoreGenInternalLinkageMetadata(t *testing.T) {
+	src := `
+static int sg = 5;
+static int sf(void) { return sg; }
+int pub(void) { static int local = 2; return sf() + local; }`
+	prog, err := parseCoreModule(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod, err := GenCoreModuleUnit(prog, false, "u")
+	if err != nil {
+		t.Fatal(err)
+	}
+	internals := mod.InternalSymbols()
+	for _, name := range []string{"__goc_static_u_0_sg", "__goc_static_fn_u_sf", "__goc_static_u_1_local"} {
+		if !internals[name] {
+			t.Errorf("internal symbol %q missing from %v", name, internals)
+		}
+	}
+	if internals["pub"] {
+		t.Errorf("public function pub incorrectly marked internal")
+	}
+}
+
 func TestCoreGenFunctionPointerInitializers(t *testing.T) {
 	src := `
 int add(int a, int b) { return a + b; }

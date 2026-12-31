@@ -7,6 +7,7 @@ import (
 	"goc/common"
 	"goc/frontend"
 	"gocld"
+	"hash/fnv"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -433,7 +434,7 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 		}
 		return "", errors.New(b.String())
 	}
-	coreUnit := strings.TrimSuffix(filepath.Base(cfg.inputs[0]), filepath.Ext(cfg.inputs[0]))
+	coreUnit := coreUnitLabel(cfg.inputs[0])
 	if cfg.coreIR {
 		mod, err := GenCoreModuleUnit(prog, cfg.linux, coreUnit)
 		if err != nil {
@@ -485,7 +486,9 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 					return "", err
 				}
 			}
-			n, err := goa.AssembleObject(asm, objPath, false, goa.AssembleOpts{})
+			n, err := goa.AssembleObject(asm, objPath, false, goa.AssembleOpts{
+				InternalSyms: CoreX64InternalSymbols(mod),
+			})
 			if err != nil {
 				return "", fmt.Errorf("goa (core x64 object): %w", err)
 			}
@@ -965,6 +968,17 @@ func parseArgs(args []string) (buildCfg, bool) {
 //
 //	An explicit name ending in .o is used verbatim for the object, so
 //	`-c -o build/a.o` lands where it says.
+//
+// coreUnitLabel gives each translation-unit path a stable, link-unique suffix
+// for internal symbol names (so two util.c files in different directories do
+// not share generated static labels).
+func coreUnitLabel(path string) string {
+	base := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(path))
+	return fmt.Sprintf("%s_%08x", base, h.Sum32())
+}
+
 func outputPaths(srcPath, outFile string, linux, asmMode bool) (asmPath, outPath string) {
 	if outFile == "" {
 		base := strings.TrimSuffix(srcPath, filepath.Ext(srcPath))

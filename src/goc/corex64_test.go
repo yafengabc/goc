@@ -309,7 +309,7 @@ int main(void) {
 }`, 84140)
 }
 
-func coreRelocAsmForUnit(t *testing.T, src, unit string) string {
+func coreRelocAsmInternalsForUnit(t *testing.T, src, unit string) (string, map[string]bool) {
 	t.Helper()
 	prog, err := parseCoreModule(t, src)
 	if err != nil {
@@ -323,21 +323,36 @@ func coreRelocAsmForUnit(t *testing.T, src, unit string) string {
 	if err != nil {
 		t.Fatalf("EmitCoreX64WithOptions: %v", err)
 	}
+	return asm, CoreX64InternalSymbols(mod)
+}
+
+func coreRelocAsmForUnit(t *testing.T, src, unit string) string {
+	t.Helper()
+	asm, _ := coreRelocAsmInternalsForUnit(t, src, unit)
 	return asm
 }
 
 func linkCoreObjectsAndExit(t *testing.T, srcs ...string) int {
 	t.Helper()
+	return linkCoreObjectsWithUnits(t, false, srcs...)
+}
+
+func linkCoreObjectsWithUnits(t *testing.T, sameUnit bool, srcs ...string) int {
+	t.Helper()
 	dir := t.TempDir()
 	img := gocld.NewImage(gocld.TargetPE)
 	img.DeferUndefined(true)
 	for i, src := range srcs {
-		asm := coreRelocAsmForUnit(t, src, fmt.Sprintf("unit%d", i))
+		unit := fmt.Sprintf("unit%d", i)
+		if sameUnit {
+			unit = "same"
+		}
+		asm, internals := coreRelocAsmInternalsForUnit(t, src, unit)
 		if strings.Contains(asm, "global _start") || strings.Contains(asm, "\n_start:") {
 			t.Fatalf("relocatable unit %d unexpectedly contains _start:\n%s", i, asm)
 		}
 		objPath := filepath.Join(dir, fmt.Sprintf("u%d.o", i))
-		if _, err := goa.AssembleObject(asm, objPath, false, goa.AssembleOpts{}); err != nil {
+		if _, err := goa.AssembleObject(asm, objPath, false, goa.AssembleOpts{InternalSyms: internals}); err != nil {
 			t.Fatalf("AssembleObject unit %d: %v\n%s", i, err, asm)
 		}
 		data, err := os.ReadFile(objPath)
@@ -420,6 +435,29 @@ int main(void) {
     static int (*fp)(int, int) = add;
     return gp(1, 2) + gops[1](3, 4) + sp(2, 3) + fp(4, 5);
 }`, 30)
+}
+
+func TestCoreX64ObjectModeInternalSymbols(t *testing.T) {
+	src := `
+static int secret = 5;
+static int helper(void) { return secret; }
+int get(void) { return helper(); }`
+	asm, internals := coreRelocAsmInternalsForUnit(t, src, "u")
+	for _, name := range []string{"G___goc_static_u_0_secret", "__goc_static_fn_u_helper"} {
+		if !internals[name] {
+			t.Errorf("internal symbol %q missing from %v", name, internals)
+		}
+		if !strings.Contains(asm, name) {
+			t.Errorf("assembly missing internal symbol %q:\n%s", name, asm)
+		}
+	}
+	if internals["get"] {
+		t.Errorf("externally visible function get incorrectly marked internal")
+	}
+	objPath := filepath.Join(t.TempDir(), "internal.o")
+	if _, err := goa.AssembleObject(asm, objPath, false, goa.AssembleOpts{InternalSyms: internals}); err != nil {
+		t.Fatalf("AssembleObject with internal symbols: %v\n%s", err, asm)
+	}
 }
 
 func TestCoreX64ObjectModeGlobalFuncPtr(t *testing.T) {

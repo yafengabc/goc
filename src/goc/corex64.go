@@ -40,6 +40,28 @@ type CoreX64Options struct {
 	Relocatable bool
 }
 
+// CoreX64InternalSymbols returns the emitted assembly symbol names for core
+// globals/functions marked Internal. Globals get the backend's G_ prefix;
+// functions use the sanitized function name. Object emission passes this map
+// to goa.AssembleOpts.InternalSyms so COFF marks them IMAGE_SYM_CLASS_STATIC.
+func CoreX64InternalSymbols(m *core.Module) map[string]bool {
+	out := map[string]bool{}
+	if m == nil {
+		return out
+	}
+	for _, g := range m.Globals {
+		if g != nil && g.Internal && g.Name != "" {
+			out["G_"+asmIdent(g.Name)] = true
+		}
+	}
+	for _, fn := range m.Functions {
+		if fn != nil && !fn.External && fn.Internal && fn.Name != "" {
+			out[asmIdent(fn.Name)] = true
+		}
+	}
+	return out
+}
+
 // EmitCoreX64 emits a complete Win64 PE assembly program for m.
 func EmitCoreX64(m *core.Module) (string, error) {
 	return EmitCoreX64WithOptions(m, CoreX64Options{})
@@ -250,6 +272,13 @@ func (g *x64Gen) loadVal(v *core.Value, reg string) error {
 		}
 		fmt.Fprintf(&g.out, "\tlea %s, [rip+%s]\n", reg, g.glbLabel(v.Global.Name))
 	case core.VFunc:
+		if v.Func != nil && v.Func.External && v.Func.ImportLibrary != "" {
+			// Imported DLL function address: read the pointer from its IAT slot.
+			// goa resolves the IAT:name fixup to the import address table entry
+			// in both a PE executable and an object carrying the import hint.
+			fmt.Fprintf(&g.out, "\tmov %s, [rip+IAT:%s]\n", reg, g.fnLabel(v.Func.Name))
+			return nil
+		}
 		label, err := g.funcAddrLabel(v.Func)
 		if err != nil {
 			return err

@@ -207,7 +207,8 @@ C AST (goc/frontend)
 - coregen：函数标识符/`&func` 求值为函数指针；`*fp` 作为函数指示符不再错误 load；
   `fp(args)`、`(*fp)(args)`、函数指针参数/返回值、全局/局部函数指针变量、函数指针
   数组初始化都通过 `Builder.CallIndirect` 降低；变量会按 C 语义遮蔽同名函数。
-- 仍明确拒绝：外部 DLL 函数的地址取值（IAT 地址装载尚未实现）。
+- 运行期取外部 DLL 函数地址通过 `mov reg, [rip+IAT:name]` 支持（PE 与 COFF 对象均可）；
+  外部 DLL 函数地址作为全局/static 常量初始值的重定位仍未实现。
 - 测试：core IR 验证/打印；coregen IR 检查；x64 实际运行 `fp`/`*fp`/函数指针参数、
   函数指针数组、全局函数指针、6 参数间接调用；多单元 COFF 对象用外部函数地址
   跨单元链接，并与旧 goc 差分。
@@ -225,6 +226,21 @@ C AST (goc/frontend)
   字节和 `dq func` 符号，支持全部或部分初始化、嵌套数组和指定初始化。
 - 测试：全局/static 函数指针和函数指针数组初始化实际运行；多单元 COFF 对象中
   `unitB` 的全局函数指针指向 `unitA` 定义函数，经 ADDR64 重定位链接并运行。
+
+## M2 Windows PE 加固：IAT 取地址与 COFF 内部链接
+
+- 外部 DLL 函数地址：x64 `VFunc` 在函数带 `ImportLibrary` 时生成
+  `mov reg, [rip+IAT:name]`，经 goa/gocld 解析到导入地址表槽；实际运行
+  `int (*fp)(void) = GetCurrentProcessId; fp()` 在 PE 可执行和 COFF 对象链接路径均通过。
+- core `Global`/`Function` 新增通用 `Internal bool`；`Module.InternalSymbols` 返回语义
+  名称。coregen 将 C 的 static 函数、file-scope static 全局和函数内 static 变量标为
+  Internal；x64 后端提供 `CoreX64InternalSymbols`（映射到实际汇编标签），CLI 的
+  `goa.AssembleObject` 通过 `InternalSyms` 让 COFF 输出 `IMAGE_SYM_CLASS_STATIC`。
+- CLI 的单元前缀改为“源文件名 + 完整路径 FNV32”，避免不同目录下同名源文件的
+  生成静态标签冲突（gocld 仍按名字处理 COFF 静态符号，前缀作为额外保险）。
+- 仍明确限制：外部 DLL 函数地址作为全局/static 常量初始值（数据重定位到 IAT）未实现。
+- 测试：外部 Win32 函数指针在 exe/object 路径运行；内部符号元数据与汇编标签映射；
+  多单元对象链接。
 
 ## 9. 风险与控制
 

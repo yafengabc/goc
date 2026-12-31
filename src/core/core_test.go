@@ -427,6 +427,27 @@ func TestGlobalFunctionPointerInitializer(t *testing.T) {
 	}
 }
 
+func TestInternalSymbols(t *testing.T) {
+	m := NewModule("internal", X86_64Windows())
+	gs := m.NewGlobal("secret", I32, 4)
+	gs.Internal = true
+	m.NewGlobal("public_g", I32, 4)
+	priv, _ := m.NewFunction("helper", FuncOf(I32, nil, false), nil)
+	priv.Internal = true
+	bp := NewBuilder(priv)
+	bp.Ret(bp.ConstInt(1, I32))
+	pub, _ := m.NewFunction("get", FuncOf(I32, nil, false), nil)
+	bpub := NewBuilder(pub)
+	bpub.Ret(bpub.Call(priv))
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	got := m.InternalSymbols()
+	if !got["secret"] || !got["helper"] || len(got) != 2 {
+		t.Errorf("InternalSymbols = %v, want secret and helper only", got)
+	}
+}
+
 func TestImportLibraryHint(t *testing.T) {
 	m := NewModule("imp", X86_64Windows())
 	decl, err := m.NewDeclaration("GetCurrentProcessId", FuncOf(I32, nil, false))

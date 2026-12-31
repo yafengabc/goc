@@ -104,6 +104,9 @@ func GenCoreModuleUnit(prog *frontend.Program, linux bool, unit string) (*core.M
 		if err != nil {
 			return nil, err
 		}
+		if fd.Storage == "static" {
+			cf.Internal = true
+		}
 		cg.funcs[fd.Name] = cf
 	}
 	// Globals.
@@ -260,7 +263,9 @@ func (cg *coreGen) newStaticGlobal(base string, typ *core.Type) *core.Global {
 			}
 		}
 		if !used {
-			return cg.mod.NewGlobal(name, typ, 0)
+			g := cg.mod.NewGlobal(name, typ, 0)
+			g.Internal = true
+			return g
 		}
 	}
 }
@@ -282,7 +287,11 @@ func (cg *coreGen) addGlobal(g *frontend.DeclStmt) error {
 	if g.Storage == "static" && cg.unitPrefix != "" {
 		cg.globals[g.Name] = cg.newStaticGlobal(g.Name, ct)
 	} else {
-		cg.globals[g.Name] = cg.mod.NewGlobal(g.Name, ct, 0)
+		gl := cg.mod.NewGlobal(g.Name, ct, 0)
+		if g.Storage == "static" {
+			gl.Internal = true
+		}
+		cg.globals[g.Name] = gl
 	}
 	cg.globalTyp[g.Name] = g.Typ
 	if g.Init != nil {
