@@ -119,12 +119,36 @@ func (fg *funcGen) emitLocalDecl(d *frontend.DeclStmt) error {
 		return nil
 	}
 	if v.isArray {
-		return fmt.Errorf("local array initializer for %s is not implemented in M1", d.Name)
+		bi, ok := d.Init.(*frontend.BraceInit)
+		if !ok {
+			if _, isStr := d.Init.(*frontend.StrLit); isStr {
+				return fmt.Errorf("local array %s string initializer is not implemented in M1", d.Name)
+			}
+			return fmt.Errorf("local array initializer for %s is not implemented in M1", d.Name)
+		}
+		if err := fg.emitArrayBraceInit(addr, d.Typ, bi); err != nil {
+			return fmt.Errorf("local array %s initializer: %w", d.Name, err)
+		}
+		return nil
 	}
-	if _, braced := d.Init.(*frontend.BraceInit); braced {
-		return fmt.Errorf("brace initializer for local %s is not implemented in M1", d.Name)
+	initExpr := d.Init
+	if bi, braced := initExpr.(*frontend.BraceInit); braced {
+		// C23 {} zero-initialises a scalar; the single-element braced form is
+		// a normal scalar initializer.
+		if len(bi.Elems) == 0 {
+			z, err := fg.zeroValueForType(ct)
+			if err != nil {
+				return fmt.Errorf("local %s initializer: %w", d.Name, err)
+			}
+			fg.b.Store(addr, z, 0, false)
+			return nil
+		}
+		if len(bi.Elems) != 1 || bi.Elems[0].Desig != "" || bi.Elems[0].DesigIdx >= 0 {
+			return fmt.Errorf("invalid braced initializer for local %s", d.Name)
+		}
+		initExpr = bi.Elems[0].E
 	}
-	iv, it, err := fg.evalExpr(d.Init)
+	iv, it, err := fg.evalExpr(initExpr)
 	if err != nil {
 		return fmt.Errorf("local %s initializer: %w", d.Name, err)
 	}
@@ -136,6 +160,131 @@ func (fg *funcGen) emitLocalDecl(d *frontend.DeclStmt) error {
 	return nil
 }
 
+func (fg *funcGen) zeroValueForType(t *core.Type) (*core.Value, error) {
+	switch {
+	case t == nil:
+		return nil, fmt.Errorf("nil zero-initializer type")
+	case t.IsPtr():
+		return fg.b.ConstNull(t), nil
+	case t.IsInt():
+		return fg.b.ConstInt(0, t), nil
+	default:
+		return nil, fmt.Errorf("zero initializer for type %s is not implemented in M1", t)
+	}
+}
+
+func (fg *funcGen) arrayElemAddr(addr *core.Value, idx int) *core.Value {
+	zero := fg.b.ConstInt(0, core.I64)
+	i := fg.b.ConstInt(int64(idx), core.I64)
+	return fg.b.GEP(addr, zero, i)
+}
+
+// zeroArray stores zero into every scalar leaf of a local array object. This
+// is the C rule that unspecified elements/bytes in a braced initializer are
+// zero even for partial or designated initializers.
+func (fg *funcGen) zeroArray(addr *core.Value, typ *frontend.Type) error {
+	if typ == nil || typ.Kind != frontend.KArr {
+		return fmt.Errorf("zeroArray needs an array type")
+	}
+	for i := 0; i < typ.Len; i++ {
+		elemAddr := fg.arrayElemAddr(addr, i)
+		if typ.Elem.Kind == frontend.KArr {
+			if err := fg.zeroArray(elemAddr, typ.Elem); err != nil {
+				return err
+			}
+			continue
+		}
+		ct, err := fg.cg.convertType(typ.Elem)
+		if err != nil {
+			return err
+		}
+		z, err := fg.zeroValueForType(ct)
+		if err != nil {
+			return err
+		}
+		fg.b.Store(elemAddr, z, 0, false)
+	}
+	return nil
+}
+
+// emitArrayBraceInit zeroes the whole local array, then stores each explicit
+// element from the braced initializer in source order. Nested arrays require
+// nested braces (matching the frontend checker).
+func (fg *funcGen) emitArrayBraceInit(addr *core.Value, typ *frontend.Type, bi *frontend.BraceInit) error {
+	if typ == nil || typ.Kind != frontend.KArr {
+		return fmt.Errorf("brace initializer target is not an array")
+	}
+	if bi == nil {
+		return nil
+	}
+	if err := fg.zeroArray(addr, typ); err != nil {
+		return err
+	}
+	return fg.writeArrayBraceElems(addr, typ, bi)
+}
+
+func (fg *funcGen) writeArrayBraceElems(addr *core.Value, typ *frontend.Type, bi *frontend.BraceInit) error {
+	if bi == nil {
+		return nil
+	}
+	hasDesig, hasPos := false, false
+	for _, el := range bi.Elems {
+		if el.Desig != "" {
+			return fmt.Errorf("member designator %q is only valid in a struct/union initializer", el.Desig)
+		}
+		if el.DesigIdx >= 0 {
+			hasDesig = true
+		} else {
+			hasPos = true
+		}
+	}
+	if hasDesig && hasPos {
+		return fmt.Errorf("cannot mix positional and designated (\"[i] =\") initializers")
+	}
+	for i, el := range bi.Elems {
+		idx := i
+		if el.DesigIdx >= 0 {
+			idx = el.DesigIdx
+		}
+		if idx < 0 || idx >= typ.Len {
+			if hasDesig {
+				return fmt.Errorf("designator index %d out of range for array of %d element(s)", idx, typ.Len)
+			}
+			continue // excess positional elements are ignored, as in old goc
+		}
+		elemAddr := fg.arrayElemAddr(addr, idx)
+		if nbi, ok := el.E.(*frontend.BraceInit); ok {
+			if typ.Elem.Kind != frontend.KArr {
+				return fmt.Errorf("braced initializer for scalar array element type %s", typ.Elem)
+			}
+			if err := fg.writeArrayBraceElems(elemAddr, typ.Elem, nbi); err != nil {
+				return err
+			}
+			continue
+		}
+		if typ.Elem.Kind == frontend.KArr {
+			if _, isStr := el.E.(*frontend.StrLit); isStr {
+				return fmt.Errorf("string literal array initializer is not implemented in M1")
+			}
+			return fmt.Errorf("nested array element requires a braced initializer in M1")
+		}
+		ect, err := fg.cg.convertType(typ.Elem)
+		if err != nil {
+			return err
+		}
+		iv, it, err := fg.evalExpr(el.E)
+		if err != nil {
+			return err
+		}
+		iv, err = fg.convertForType(iv, it, ect)
+		if err != nil {
+			return err
+		}
+		fg.b.Store(elemAddr, iv, 0, false)
+	}
+	return nil
+}
+
 // emitStaticLocal lowers a function-local static variable to a module-level
 // core Global. Static storage has static lifetime, so the initializer is folded
 // at compile time; zero-initialized objects (including arrays) need no Init.
@@ -144,10 +293,19 @@ func (fg *funcGen) emitStaticLocal(d *frontend.DeclStmt, ct *core.Type) error {
 	g := fg.cg.newStaticGlobal(d.Name, ct)
 	if d.Init != nil {
 		if isArray {
-			// An empty brace initializer is still a zero initializer. Non-empty
-			// aggregate initializers remain unsupported in M1.
-			if bi, ok := d.Init.(*frontend.BraceInit); !ok || len(bi.Elems) != 0 {
+			bi, ok := d.Init.(*frontend.BraceInit)
+			if !ok {
+				if _, isStr := d.Init.(*frontend.StrLit); isStr {
+					return fmt.Errorf("static local array %q string initializer is not implemented in M1", d.Name)
+				}
 				return fmt.Errorf("static local array %q initializer is not implemented in M1", d.Name)
+			}
+			vals, err := fg.cg.constArrayBraceInit(d.Typ, bi)
+			if err != nil {
+				return fmt.Errorf("static local %q initializer: %w", d.Name, err)
+			}
+			if arrayInitHasValue(vals) {
+				g.InitElems = vals
 			}
 		} else {
 			initExpr := d.Init

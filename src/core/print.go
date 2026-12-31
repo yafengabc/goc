@@ -39,7 +39,22 @@ func formatGlobal(g *Global) string {
 	if g.Align > 0 {
 		fmt.Fprintf(&sb, " align %d", g.Align)
 	}
-	if g.Init != nil {
+	if len(g.InitElems) > 0 {
+		leafTypes, err := ArrayLeafTypes(g.Type)
+		parts := make([]string, len(g.InitElems))
+		for i, v := range g.InitElems {
+			if v == nil {
+				if err == nil && i < len(leafTypes) && leafTypes[i].IsPtr() {
+					parts[i] = "null"
+				} else {
+					parts[i] = "0"
+				}
+			} else {
+				parts[i] = formatOperand(v)
+			}
+		}
+		fmt.Fprintf(&sb, " = [%s]", strings.Join(parts, ", "))
+	} else if g.Init != nil {
 		fmt.Fprintf(&sb, " = %s", formatOperand(g.Init))
 	} else {
 		sb.WriteString(" = zeroinitializer")

@@ -103,7 +103,7 @@ C AST (goc/frontend)
   - 外部函数原型自动转为 core `declare func`
   - `GenCoreModule(prog, linux)` + `goc -emit-core-ir`（/`--emit-core-ir`）文本输出
   - M1 明确拒绝：浮点、struct/union、字符串字面量、goto/label、内联汇编、
-    间接调用、varargs、数组初始化器
+    间接调用、varargs
   - `src/goc/coregen_test.go` 覆盖简单调用/if、循环/数组/指针、globals/外部声明/
     递归、逻辑短路/三目、零初始化指针，并验证旧 goc 路径仍可工作。
 - **M1 之后的下一步**：把 `coregen` 接入新的 x64 后端（M2），在此之前可先扩展
@@ -157,6 +157,20 @@ C AST (goc/frontend)
 - 测试：`coregen_test.go` 校验生成 Global 名称/初值/零初始化数组及非空数组拒绝；
   `corex64_test.go` 验证标量计数、同名 static 在不同函数中互不干扰、静态数组跨调用
   持久化，并与旧 goc 差分。
+
+## M2 数据切片：数组花括号初始化器
+
+- 局部数组：`emitArrayBraceInit` 先递归把每个标量叶子（含嵌套数组）清零，再按源顺序
+  写入显式元素；支持 `int a[5] = {1,2,3}`、`int b[] = {...}`（前端已推断长度）、
+  嵌套 `{{...},{...}}` 和 `[i] =` 指定初始化；支持标量 `{x}` 与 C23 `{}` 零初始化。
+- 全局/static 数组：`core.Global` 新增 `InitElems []*Value`（行主序平坦叶子，`nil`
+  表示零），`core.ArrayLeafTypes` 提供叶子类型；`constArrayBraceInit` 折叠常量
+  （支持嵌套/指定初始化），零初始化数组仍进入 `.bss`。
+- x64 后端：带初值数组按目标布局以 `db` 字节序列写入 `.data`；标量全局仍用 `dq`。
+- 前端 `coregen` 明确拒绝字符串字面量数组初始化与非恒定 static/global 初始化器。
+- 测试：`core_test.go` 覆盖 `ArrayLeafTypes`、平坦初值打印/验证/错误；`coregen_test.go`
+  覆盖局部/全局/static/嵌套/指定/零初始化与拒绝用例；`corex64_test.go` 运行生成 PE
+  验证局部、全局、static 数组初始化，并与旧 goc 差分。
 
 ## 9. 风险与控制
 

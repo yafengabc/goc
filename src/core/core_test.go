@@ -320,6 +320,50 @@ func TestVerifyRejectsBadIR(t *testing.T) {
 	})
 }
 
+func TestArrayLeafTypesAndGlobalInit(t *testing.T) {
+	mat := ArrayOf(ArrayOf(I32, 3), 2)
+	leaves, err := ArrayLeafTypes(mat)
+	if err != nil {
+		t.Fatalf("ArrayLeafTypes: %v", err)
+	}
+	if len(leaves) != 6 {
+		t.Fatalf("matrix leaves = %d, want 6", len(leaves))
+	}
+	for _, lt := range leaves {
+		if !lt.Equal(I32) {
+			t.Errorf("matrix leaf type = %s, want i32", lt)
+		}
+	}
+	if _, err := ArrayLeafTypes(I32); err == nil {
+		t.Errorf("non-array accepted by ArrayLeafTypes")
+	}
+
+	m := NewModule("arr", X86_64Windows())
+	g := m.NewGlobal("a", ArrayOf(I32, 3), 4)
+	v1 := &Value{Kind: VConstInt, Type: I32, Int: 1}
+	v3 := &Value{Kind: VConstInt, Type: I32, Int: 3}
+	g.InitElems = []*Value{v1, nil, v3}
+	fn, _ := m.NewFunction("f", FuncOf(I32, nil, false), nil)
+	b := NewBuilder(fn)
+	b.Ret(b.ConstInt(0, I32))
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify array global: %v", err)
+	}
+	if text := m.String(); !strings.Contains(text, `global @a : [3 x i32] align 4 = [1, 0, 3]`) {
+		t.Errorf("unexpected global print:\n%s", text)
+	}
+
+	// Wrong leaf count and element type are rejected.
+	g.InitElems = []*Value{v1, nil}
+	if err := m.Verify(); err == nil || !strings.Contains(err.Error(), "leaves") {
+		t.Fatalf("wrong leaf count error = %v", err)
+	}
+	g.InitElems = []*Value{v1, nil, &Value{Kind: VConstInt, Type: I64, Int: 3}}
+	if err := m.Verify(); err == nil || !strings.Contains(err.Error(), "array element 2") {
+		t.Fatalf("wrong element type error = %v", err)
+	}
+}
+
 func TestPassManager(t *testing.T) {
 	m := buildSumModule(t)
 	pm := Pipeline(VerifyPass{})

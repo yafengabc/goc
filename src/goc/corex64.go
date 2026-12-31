@@ -3,6 +3,7 @@ package compiler
 import (
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 
 	"goc/core"
@@ -814,10 +815,51 @@ func (g *x64Gen) emitGlobals() error {
 			if err != nil {
 				return err
 			}
-			if gl.Init != nil {
-				return fmt.Errorf("global array @%s initializer not supported in M2 initial backend", gl.Name)
+			if len(gl.InitElems) == 0 {
+				// Zero-initialized arrays live in .bss (including static arrays
+				// without an initializer and all-zero brace initializers).
+				fmt.Fprintf(&bss, "%s resb %d\n", label, sz)
+				continue
 			}
-			fmt.Fprintf(&bss, "%s resb %d\n", label, sz)
+			if gl.Init != nil {
+				return fmt.Errorf("global array @%s has both scalar and aggregate initializer", gl.Name)
+			}
+			leaves, err := core.ArrayLeafTypes(gl.Type)
+			if err != nil {
+				return err
+			}
+			if len(leaves) != len(gl.InitElems) {
+				return fmt.Errorf("global array @%s initializer has %d leaves, want %d", gl.Name, len(gl.InitElems), len(leaves))
+			}
+			var raw []byte
+			for i, lt := range leaves {
+				var val uint64
+				if v := gl.InitElems[i]; v != nil {
+					switch v.Kind {
+					case core.VConstInt:
+						val = uint64(v.Int)
+					case core.VConstNull:
+						val = 0
+					default:
+						return fmt.Errorf("global array @%s element %d initializer kind not supported", gl.Name, i)
+					}
+				}
+				leafSize, err := g.ti.SizeOf(lt)
+				if err != nil {
+					return err
+				}
+				if leafSize < 1 || leafSize > 8 {
+					return fmt.Errorf("global array @%s element type %s size %d is not supported", gl.Name, lt, leafSize)
+				}
+				for b := int64(0); b < leafSize; b++ {
+					raw = append(raw, byte(val>>(8*uint(b))))
+				}
+			}
+			parts := make([]string, len(raw))
+			for i, b := range raw {
+				parts[i] = strconv.Itoa(int(b))
+			}
+			fmt.Fprintf(&data, "%s db %s\n", label, strings.Join(parts, ", "))
 			continue
 		}
 		if gl.Type.IsStruct() {

@@ -278,14 +278,74 @@ int main(void) {
 	}
 }
 
-func TestCoreGenRejectsStaticLocalComplexInit(t *testing.T) {
-	prog, err := parseCoreModule(t, `int main(void) { static int a[2] = {1, 2}; return a[0]; }`)
+func TestCoreGenLocalArrayInitializers(t *testing.T) {
+	src := `
+int main(void) {
+    int a[5] = {1, 2, 3};
+    int b[] = {10, 20, 30, 40};
+    int m[2][2] = {{1, 2}, {[1] = 5}};
+    int z[3] = {};
+    int x = {7};
+    int y = {};
+    return a[0] + b[3] + m[1][1] + z[0] + x + y;
+}`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`alloca [5 x i32]`,
+		`alloca [4 x i32]`,
+		`alloca [2 x [2 x i32]]`,
+		`store i32 1,`,
+		`store i32 3,`,
+		`store i32 5,`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+}
+
+func TestCoreGenGlobalAndStaticArrayInitializers(t *testing.T) {
+	src := `
+int ga[5] = {1, 2, 3};
+int gb[5] = {[2] = 9, [4] = 10};
+int gm[2][2] = {{1, 2}, {[1] = 7}};
+int gz[3] = {};
+int sf(void) { static int s[4] = {5, 6}; return s[2]; }
+int main(void) { return ga[0] + gb[2] + gm[1][1] + gz[0] + sf(); }`
+	ir := coreIRFor(t, src)
+	for _, want := range []string{
+		`global @ga : [5 x i32] = [1, 2, 3, 0, 0]`,
+		`global @gb : [5 x i32] = [0, 0, 9, 0, 10]`,
+		`global @gm : [2 x [2 x i32]] = [1, 2, 0, 7]`,
+		`global @gz : [3 x i32] = zeroinitializer`,
+		`global @__goc_static_0_s : [4 x i32] = [5, 6, 0, 0]`,
+	} {
+		if !strings.Contains(ir, want) {
+			t.Errorf("IR missing %q:\n%s", want, ir)
+		}
+	}
+}
+
+func TestCoreGenRejectsNonConstantStaticArrayInit(t *testing.T) {
+	prog, err := parseCoreModule(t, `int g(void) { return 1; } int main(void) { static int a[2] = {g(), 2}; return a[0]; }`)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if mod, err := GenCoreModule(prog, false); err == nil || mod != nil {
-		t.Fatalf("expected static array initializer rejection, got module=%v err=%v", mod, err)
-	} else if !strings.Contains(err.Error(), "static local array") {
+		t.Fatalf("expected non-constant static array initializer rejection, got module=%v err=%v", mod, err)
+	} else if !strings.Contains(err.Error(), "initializer") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestCoreGenRejectsStringArrayInit(t *testing.T) {
+	prog, err := parseCoreModule(t, `int main(void) { char s[4] = "abc"; return s[0]; }`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mod, err := GenCoreModule(prog, false); err == nil || mod != nil {
+		t.Fatalf("expected string array initializer rejection, got module=%v err=%v", mod, err)
+	} else if !strings.Contains(err.Error(), "string initializer") {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }

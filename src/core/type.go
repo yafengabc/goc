@@ -218,6 +218,40 @@ func (t *Type) String() string {
 	return "<unknown-type>"
 }
 
+// ArrayLeafTypes returns the scalar leaf types of an array type in row-major
+// order. For example [2 x [3 x i32]] yields six i32 types. It rejects
+// non-array types and arrays whose leaves are aggregates/functions/void.
+func ArrayLeafTypes(t *Type) ([]*Type, error) {
+	if t == nil || t.Kind != ArrayKind || t.Elem == nil {
+		return nil, fmt.Errorf("array leaf types need an array type")
+	}
+	if err := t.Validate(); err != nil {
+		return nil, err
+	}
+	if t.Elem.Kind == ArrayKind {
+		sub, err := ArrayLeafTypes(t.Elem)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]*Type, 0, int(t.ArrayLen)*len(sub))
+		for i := int64(0); i < t.ArrayLen; i++ {
+			out = append(out, sub...)
+		}
+		return out, nil
+	}
+	switch t.Elem.Kind {
+	case StructKind:
+		return nil, fmt.Errorf("array leaf type %s is an aggregate", t.Elem)
+	case FuncKind, VoidKind:
+		return nil, fmt.Errorf("array leaf type %s is not a value type", t.Elem)
+	}
+	out := make([]*Type, 0, int(t.ArrayLen))
+	for i := int64(0); i < t.ArrayLen; i++ {
+		out = append(out, t.Elem)
+	}
+	return out, nil
+}
+
 // Validate performs a local structural check of a type.
 func (t *Type) Validate() error {
 	if t == nil {

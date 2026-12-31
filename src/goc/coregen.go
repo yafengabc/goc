@@ -263,15 +263,131 @@ func (cg *coreGen) addGlobal(g *frontend.DeclStmt) error {
 	cg.globalTyp[g.Name] = g.Typ
 	if g.Init != nil {
 		if g.Typ.Kind == frontend.KArr {
-			return fmt.Errorf("global @%s: non-zero array initializer is not implemented in M1", g.Name)
+			bi, ok := g.Init.(*frontend.BraceInit)
+			if !ok {
+				if _, isStr := g.Init.(*frontend.StrLit); isStr {
+					return fmt.Errorf("global @%s: string literal array initializer is not implemented in M1", g.Name)
+				}
+				return fmt.Errorf("global @%s: array initializer must use braces in core IR M1", g.Name)
+			}
+			vals, err := cg.constArrayBraceInit(g.Typ, bi)
+			if err != nil {
+				return fmt.Errorf("global @%s initializer: %w", g.Name, err)
+			}
+			if arrayInitHasValue(vals) {
+				cg.globals[g.Name].InitElems = vals
+			}
+		} else {
+			initExpr := g.Init
+			if bi, ok := initExpr.(*frontend.BraceInit); ok {
+				if len(bi.Elems) == 0 {
+					initExpr = nil // C23 {} on a scalar: zeroinitializer
+				} else if len(bi.Elems) == 1 && bi.Elems[0].Desig == "" && bi.Elems[0].DesigIdx < 0 {
+					initExpr = bi.Elems[0].E
+				} else {
+					return fmt.Errorf("global @%s: invalid braced scalar initializer", g.Name)
+				}
+			}
+			if initExpr != nil {
+				v, err := cg.constInit(initExpr, ct)
+				if err != nil {
+					return fmt.Errorf("global @%s initializer: %w", g.Name, err)
+				}
+				cg.globals[g.Name].Init = v
+			}
 		}
-		v, err := cg.constInit(g.Init, ct)
-		if err != nil {
-			return fmt.Errorf("global @%s initializer: %w", g.Name, err)
-		}
-		cg.globals[g.Name].Init = v
 	}
 	return nil
+}
+
+// arrayLeafCount returns the number of scalar leaves in a frontend array type
+// (row-major). Used to size flat constant initializers.
+func (cg *coreGen) arrayLeafCount(t *frontend.Type) int {
+	if t == nil || t.Kind != frontend.KArr {
+		return 1
+	}
+	if t.Elem != nil && t.Elem.Kind == frontend.KArr {
+		return t.Len * cg.arrayLeafCount(t.Elem)
+	}
+	return t.Len
+}
+
+func arrayInitHasValue(vals []*core.Value) bool {
+	for _, v := range vals {
+		if v != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// constArrayBraceInit folds a global/static array brace initializer into a flat
+// row-major slice of scalar constant Values, with nil entries meaning zero.
+// Designated indices and nested arrays with their own braces are supported.
+func (cg *coreGen) constArrayBraceInit(typ *frontend.Type, bi *frontend.BraceInit) ([]*core.Value, error) {
+	if typ == nil || typ.Kind != frontend.KArr || typ.Elem == nil {
+		return nil, fmt.Errorf("array initializer target is not an array")
+	}
+	if bi == nil {
+		return nil, nil
+	}
+	vals := make([]*core.Value, cg.arrayLeafCount(typ))
+	hasDesig, hasPos := false, false
+	for _, el := range bi.Elems {
+		if el.Desig != "" {
+			return nil, fmt.Errorf("member designator %q is only valid in a struct/union initializer", el.Desig)
+		}
+		if el.DesigIdx >= 0 {
+			hasDesig = true
+		} else {
+			hasPos = true
+		}
+	}
+	if hasDesig && hasPos {
+		return nil, fmt.Errorf("cannot mix positional and designated (\"[i] =\") initializers")
+	}
+	elemStride := cg.arrayLeafCount(typ.Elem)
+	for i, el := range bi.Elems {
+		idx := i
+		if el.DesigIdx >= 0 {
+			idx = el.DesigIdx
+		}
+		if idx < 0 || idx >= typ.Len {
+			if hasDesig {
+				return nil, fmt.Errorf("designator index %d out of range for array of %d element(s)", idx, typ.Len)
+			}
+			continue
+		}
+		off := idx * elemStride
+		if typ.Elem.Kind == frontend.KArr {
+			nbi, ok := el.E.(*frontend.BraceInit)
+			if !ok {
+				if _, isStr := el.E.(*frontend.StrLit); isStr {
+					return nil, fmt.Errorf("string literal array initializer is not implemented in M1")
+				}
+				return nil, fmt.Errorf("nested array element requires a braced initializer in M1")
+			}
+			sub, err := cg.constArrayBraceInit(typ.Elem, nbi)
+			if err != nil {
+				return nil, err
+			}
+			copy(vals[off:off+elemStride], sub)
+			continue
+		}
+		if _, isBrace := el.E.(*frontend.BraceInit); isBrace {
+			return nil, fmt.Errorf("braced initializer for scalar array element type %s", typ.Elem)
+		}
+		ect, err := cg.convertType(typ.Elem)
+		if err != nil {
+			return nil, err
+		}
+		v, err := cg.constInit(el.E, ect)
+		if err != nil {
+			return nil, err
+		}
+		vals[off] = v
+	}
+	return vals, nil
 }
 
 // constInit evaluates the small constant forms accepted for global scalar

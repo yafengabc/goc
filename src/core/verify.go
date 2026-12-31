@@ -49,9 +49,35 @@ func (m *Module) Verify() error {
 		if g.Align < 0 || (g.Align > 0 && !isPow2(g.Align)) {
 			return fmt.Errorf("global @%s: invalid alignment %d", g.Name, g.Align)
 		}
-		if g.Init != nil {
-			if err := verifyConstant(m, g.Init, g.Type); err != nil {
-				return fmt.Errorf("global @%s: initializer: %v", g.Name, err)
+		if g.Type.Kind == ArrayKind {
+			if g.Init != nil {
+				return fmt.Errorf("global @%s: array initializer must use InitElems", g.Name)
+			}
+			if g.InitElems != nil {
+				leafTypes, err := ArrayLeafTypes(g.Type)
+				if err != nil {
+					return fmt.Errorf("global @%s: initializer: %v", g.Name, err)
+				}
+				if len(g.InitElems) != len(leafTypes) {
+					return fmt.Errorf("global @%s: array initializer has %d leaves, want %d", g.Name, len(g.InitElems), len(leafTypes))
+				}
+				for i, v := range g.InitElems {
+					if v == nil {
+						continue // zero leaf
+					}
+					if err := verifyConstant(m, v, leafTypes[i]); err != nil {
+						return fmt.Errorf("global @%s: array element %d: %v", g.Name, i, err)
+					}
+				}
+			}
+		} else {
+			if len(g.InitElems) != 0 {
+				return fmt.Errorf("global @%s: non-array global has array initializer", g.Name)
+			}
+			if g.Init != nil {
+				if err := verifyConstant(m, g.Init, g.Type); err != nil {
+					return fmt.Errorf("global @%s: initializer: %v", g.Name, err)
+				}
 			}
 		}
 		globals[g.Name] = g

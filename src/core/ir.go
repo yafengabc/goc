@@ -49,6 +49,10 @@ type Global struct {
 	Type  *Type
 	Align int
 	Init  *Value // scalar initializer, or nil for zeroinitializer
+	// InitElems holds a flat row-major array initializer: one entry per scalar
+	// leaf (see ArrayLeafTypes), with a nil entry meaning that leaf is zero.
+	// For non-array globals it is empty and Init is used instead.
+	InitElems []*Value
 }
 
 // Module is one translation unit/IR module.

@@ -250,6 +250,50 @@ int main(void) {
 }`, 22333)
 }
 
+func TestCoreX64LocalArrayInitializers(t *testing.T) {
+	coreRunExit(t, `
+int sum(int *p, int n) {
+    int s = 0;
+    int i;
+    for (i = 0; i < n; i++) s += p[i];
+    return s;
+}
+int main(void) {
+    int a[5] = {1, 2, 3};
+    int b[] = {10, 20, 30, 40};
+    int m[2][2] = {{1, 2}, {[1] = 5}};
+    int x = {7};
+    int z = {};
+    return sum(a, 5) + sum(b, 4) * 10 +
+           m[0][0] + m[0][1] * 2 + m[1][0] * 3 + m[1][1] * 4 +
+           x * 10000 + z;
+}`, 71031)
+}
+
+func TestCoreX64GlobalAndStaticArrayInitializers(t *testing.T) {
+	coreRunExit(t, `
+int ga[5] = {1, 2, 3};
+int gb[5] = {[2] = 9, [4] = 10};
+int gm[2][2] = {{1, 2}, {[1] = 7}};
+int gz[3] = {};
+int sum(int *p, int n) {
+    int s = 0;
+    int i;
+    for (i = 0; i < n; i++) s += p[i];
+    return s;
+}
+int sf(void) {
+    static int s[4] = {5, 6};
+    s[2] += 1;
+    return s[0] + s[1] + s[2] + s[3];
+}
+int main(void) {
+    return sum(ga, 5) + sum(gb, 5) * 10 +
+           gm[0][0] + gm[0][1] * 2 + gm[1][0] * 3 + gm[1][1] * 4 +
+           sum(gz, 3) + sf() * 1000 + sf() * 10000;
+}`, 142229)
+}
+
 func TestCoreX64MatchesOldGoc(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Win64 PE execution is Windows-only in this slice")
@@ -261,6 +305,7 @@ func TestCoreX64MatchesOldGoc(t *testing.T) {
 		`int sub(int a, int b) { return a - b; } int main(void) { int x = sub(50, 8); return x + (x > 40) * 2; }`,
 		`int sw(int x) { int s = 0; switch (x) { case 1: s += 1; case 2: s += 2; break; case 3: s = 10; default: s += 5; } return s; } int main(void) { return sw(1) + sw(2) + sw(3) + sw(9); }`,
 		`int n(void) { static int k = 3; k += 2; return k; } int main(void) { return n() + n() * 10; }`,
+		`int a[4] = {1, 2}; int b[2][2] = {{3, 4}, {[1] = 6}}; int main(void) { int c[3] = {[1] = 5}; return a[0] + a[1] + a[3] + b[0][0] + b[1][1] + c[1]; }`,
 	}
 	for i, src := range srcs {
 		oldAsm := genAsm(t, src)
