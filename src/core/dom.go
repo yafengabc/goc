@@ -74,6 +74,42 @@ func (dt *DominatorTree) Dominates(a, b *Block) bool {
 	return dt.Dom[b][a]
 }
 
+// DominanceFrontiers computes the dominance frontier of every reachable block.
+func DominanceFrontiers(fn *Function, cfg *CFG, dt *DominatorTree) map[*Block][]*Block {
+	df := map[*Block][]*Block{}
+	seen := map[*Block]map[*Block]bool{}
+	add := func(b, x *Block) {
+		if seen[b] == nil {
+			seen[b] = map[*Block]bool{}
+		}
+		if !seen[b][x] {
+			seen[b][x] = true
+			df[b] = append(df[b], x)
+		}
+	}
+	for _, b := range fn.Blocks {
+		if len(cfg.Preds[b]) < 2 {
+			continue
+		}
+		idom := dt.IDom[b]
+		for _, p := range cfg.Preds[b] {
+			if !dt.Dom[p][fn.Entry] && p != fn.Entry {
+				// unreachable predecessors are excluded by verifier; keep guard
+				// for passes running on temporarily unreachable IR.
+				if _, ok := dt.Dom[p]; !ok {
+					continue
+				}
+			}
+			runner := p
+			for runner != nil && runner != idom {
+				add(runner, b)
+				runner = dt.IDom[runner]
+			}
+		}
+	}
+	return df
+}
+
 // Dominators computes block dominators for all reachable blocks using the
 // classic iterative dataflow algorithm. Unreachable blocks are not inserted
 // (the verifier rejects them first).

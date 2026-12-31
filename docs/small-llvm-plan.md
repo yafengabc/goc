@@ -122,6 +122,19 @@ C AST (goc/frontend)
   globals/递归、逻辑短路/三目、for/while/do/break/continue，并在 Windows 上与旧 goc
   可执行文件退出码差分对比；外部调用按预期拒绝。所有 `src/goc` 测试保持通过。
 
+## M2 优化切片：mem2reg
+
+- `src/core/mem2reg.go`：第一个核心优化 pass `PromoteAllocas`。
+  - 将地址未逃逸的标量/指针 `alloca` 提升为 SSA 值，在迭代支配边界插入 PHI，
+    删除对应的 load/store/alloca；数组、volatile 访问、GEP/传参/phi 等逃逸地址保留在内存。
+  - 重命名沿支配树进行，PHI 入边与并行拷贝按确定性顺序生成；无效输入在入口/出口
+    `Verify` 中拒绝。入口前无写入路径的局部值使用确定性零初值（C 未初始化读为 UB）。
+- `src/core/dom.go`：新增 `DominanceFrontiers`。
+- `src/goc/corex64.go`：`EmitCoreX64` 在降级前运行 `PromoteAllocas`，后端直接消费 SSA PHI；
+  该 pass 可重复运行（幂等）。
+- 测试：`src/core/mem2reg_test.go` 覆盖支配边界、菱形分支 PHI、循环双 PHI、逃逸/数组
+  保留、纯死存储删除与非法模块拒绝；`corex64_test.go` 校验后端确实消除了标量 alloca。
+
 ## 9. 风险与控制
 
 - 最大风险是范围膨胀：每加一种 C 扩展/目标前先评估是否必须进入核心，优先做 goc/TinyOS

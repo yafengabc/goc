@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"goa"
+	"goc/core"
 )
 
 func coreAsmFor(t *testing.T, src string) string {
@@ -163,6 +164,60 @@ func TestCoreX64MatchesOldGoc(t *testing.T) {
 		if oldCode != coreCode {
 			t.Errorf("case %d: old goc exit %d != core x64 exit %d", i, oldCode, coreCode)
 		}
+	}
+}
+
+func TestCoreX64PromotesScalarAllocas(t *testing.T) {
+	prog, err := parseCoreModule(t, `
+int pick(int c) {
+    int x = 1;
+    if (c) x = 10; else x = 20;
+    return x;
+}
+int main(void) { return pick(1); }`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod, err := GenCoreModule(prog, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := 0
+	for _, fn := range mod.Functions {
+		for _, b := range fn.Blocks {
+			for _, in := range b.Instrs {
+				if in.Op == core.OpAlloca {
+					before++
+				}
+			}
+		}
+	}
+	if before == 0 {
+		t.Fatal("test source did not produce scalar allocas")
+	}
+	if _, err := EmitCoreX64(mod); err != nil {
+		t.Fatalf("EmitCoreX64: %v", err)
+	}
+	afterAlloca, afterMem, phis := 0, 0, 0
+	for _, fn := range mod.Functions {
+		for _, b := range fn.Blocks {
+			for _, in := range b.Instrs {
+				switch in.Op {
+				case core.OpAlloca:
+					afterAlloca++
+				case core.OpLoad, core.OpStore:
+					afterMem++
+				case core.OpPhi:
+					phis++
+				}
+			}
+		}
+	}
+	if afterAlloca != 0 || afterMem != 0 {
+		t.Errorf("scalar memory ops survived backend mem2reg: alloca=%d mem=%d", afterAlloca, afterMem)
+	}
+	if phis == 0 {
+		t.Errorf("expected a phi after promoting if/else local")
 	}
 }
 
