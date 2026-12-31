@@ -842,6 +842,79 @@ func TestSimplifyCFGConstantBranches(t *testing.T) {
 	}
 }
 
+func TestSimplifyCFGMemoryForwarding(t *testing.T) {
+	m := NewModule("cfgmem", X86_64Windows())
+	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{PtrTo(I32), I1}, false), []string{"p", "c"})
+	p, c := fn.Params[0], fn.Params[1]
+	left := fn.NewBlock("left")
+	right := fn.NewBlock("right")
+	merge := fn.NewBlock("merge")
+	b := NewBuilder(fn)
+	b.CondBr(c, left, right)
+	b.SetBlock(left)
+	b.Store(p, b.ConstInt(42, I32), 0, false)
+	b.Br(merge)
+	b.SetBlock(right)
+	b.Store(p, b.ConstInt(42, I32), 0, false)
+	b.Br(merge)
+	b.SetBlock(merge)
+	v := b.Load(p, 0, false)
+	b.Ret(v)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	if n := countOps(fn, OpLoad); n != 0 {
+		t.Fatalf("cross-block load not forwarded: %d\n%s", n, fn.Dump())
+	}
+	var ret *Instr
+	for _, blk := range fn.Blocks {
+		for _, in := range blk.Instrs {
+			if in != nil && in.Op == OpRet {
+				ret = in
+			}
+		}
+	}
+	if ret == nil || len(ret.Args) != 1 || ret.Args[0].Kind != VConstInt || ret.Args[0].Int != 42 {
+		t.Fatalf("wrong forwarded value: %v\n%s", ret, fn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
+func TestSimplifyCFGMemoryCallBarrier(t *testing.T) {
+	m := NewModule("cfgmemcall", X86_64Windows())
+	ext, err := m.NewDeclaration("ext", FuncOf(VoidType, nil, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{PtrTo(I32)}, false), []string{"p"})
+	p := fn.Params[0]
+	mid := fn.NewBlock("mid")
+	b := NewBuilder(fn)
+	b.Store(p, b.ConstInt(42, I32), 0, false)
+	b.Br(mid)
+	b.SetBlock(mid)
+	b.Call(ext)
+	v := b.Load(p, 0, false)
+	b.Ret(v)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	if n := countOps(fn, OpLoad); n != 1 {
+		t.Fatalf("call barrier load was incorrectly forwarded: %d\n%s", n, fn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
 func TestSimplifyMergeLinearBlocks(t *testing.T) {
 	m := NewModule("merge", X86_64Windows())
 	fn, _ := m.NewFunction("f", FuncOf(I32, nil, false), nil)

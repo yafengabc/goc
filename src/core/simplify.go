@@ -745,6 +745,10 @@ func simplifyFunction(fn *Function) error {
 			changed = true
 			applyRewrites()
 		}
+		if runCFGMemoryOpt(fn, repl, resolve) {
+			changed = true
+			applyRewrites()
+		}
 		if runGVN(fn, repl, resolve) {
 			changed = true
 			applyRewrites()
