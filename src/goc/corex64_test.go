@@ -500,6 +500,45 @@ int main(void) {
 	}
 }
 
+func TestCoreX64ObjectModeExternGlobals(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("linked PE execution is Windows-only")
+	}
+	dataUnit := `
+int shared_value = 3;
+int shared_arr[3] = {4, 5, 6};
+struct Pair { int a; int b; };
+struct Pair shared_pair = {7, 8};
+int *shared_ptr = &shared_value;
+int bump(int x) { shared_value += x; return shared_value; }`
+	mainUnit := `
+extern int shared_value;
+extern int shared_arr[3];
+struct Pair { int a; int b; };
+extern struct Pair shared_pair;
+extern int *shared_ptr;
+int bump(int x);
+int main(void) {
+    if (shared_value != 3) return 11;
+    shared_value = 10;
+    if (shared_value != 10) return 12;
+    shared_arr[1] = shared_arr[1] + 2;
+    if (shared_arr[1] != 7) return 13;
+    shared_pair.b = shared_pair.a + shared_pair.b;
+    if (shared_pair.b != 15) return 14;
+    *shared_ptr = 20;
+    if (shared_value != 20) return 15;
+    shared_value += 1000;
+    if (shared_value != 1020) return 16;
+    if (bump(5) != 1025) return 17;
+    if (shared_value != 1025) return 18;
+    return 0;
+}`
+	if got := linkCoreObjectsAndExit(t, mainUnit, dataUnit); got != 0 {
+		t.Fatalf("linked core objects with extern globals exit = %d, want 0", got)
+	}
+}
+
 func TestCoreX64ObjectModeWin32Import(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Win32 import execution is Windows-only")

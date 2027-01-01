@@ -124,12 +124,30 @@ func GenCoreModuleUnit(prog *frontend.Program, linux bool, unit string) (*core.M
 		}
 		cg.funcs[fd.Name] = cf
 	}
-	// Globals.
+	// Globals. An extern declaration that has a sibling definition in the
+	// same program is represented by that definition; an unresolved extern
+	// becomes a declaration-only module global that the x64 emitter references
+	// as an external symbol (resolved by gocld when object files are linked).
+	definedGlobals := map[string]bool{}
+	for _, g := range prog.Globals {
+		if g != nil && g.Storage != "extern" {
+			definedGlobals[g.Name] = true
+		}
+	}
 	for _, g := range prog.Globals {
 		if g == nil {
 			continue
 		}
 		if g.Storage == "extern" {
+			if definedGlobals[g.Name] {
+				continue
+			}
+			if _, exists := cg.globals[g.Name]; exists {
+				continue // repeated extern declaration of the same object
+			}
+			if err := cg.addExternGlobal(g); err != nil {
+				return nil, err
+			}
 			continue
 		}
 		if err := cg.addGlobal(g); err != nil {
@@ -589,6 +607,27 @@ func (cg *coreGen) newStaticGlobal(base string, typ *core.Type) *core.Global {
 			return g
 		}
 	}
+}
+
+func (cg *coreGen) addExternGlobal(g *frontend.DeclStmt) error {
+	if g.Name == "" {
+		return fmt.Errorf("global with empty name")
+	}
+	if _, dup := cg.globals[g.Name]; dup {
+		return fmt.Errorf("duplicate global @%s", g.Name)
+	}
+	ct, err := cg.convertType(g.Typ)
+	if err != nil {
+		return fmt.Errorf("extern global @%s: %w", g.Name, err)
+	}
+	if ct.IsVoid() || ct.Kind == core.FuncKind {
+		return fmt.Errorf("extern global @%s has invalid type %s", g.Name, ct)
+	}
+	gl := cg.mod.NewGlobal(g.Name, ct, 0)
+	gl.External = true
+	cg.globals[g.Name] = gl
+	cg.globalTyp[g.Name] = g.Typ
+	return nil
 }
 
 func (cg *coreGen) addGlobal(g *frontend.DeclStmt) error {

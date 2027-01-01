@@ -372,6 +372,54 @@ func cloneAddendFixed(secs []*Section, secNum map[int]int32, img *Image) []*Sect
 	return out
 }
 
+// cloneRelAddendFixed stores the addend of each 32-bit PC-relative fixup in
+// the displacement field. COFF REL32 has no addend field: the linker reads A
+// from the field's unrelocated bytes and computes S + A - (P + 4). goa also
+// tracks instruction bytes that follow the displacement before the real RIP
+// (RipAdjust), so the object must carry A = Fixup.Addend - RipAdjust or the
+// link-time value lands RipAdjust bytes past the target. This matters for
+// RIP-relative instructions with an immediate trailer, such as
+// `mov dword [rip+sym], imm32` and `add dword [rip+sym], imm32`.
+func cloneRelAddendFixed(secs []*Section, secNum map[int]int32, img *Image) []*Section {
+	needs := false
+	for _, f := range img.Fixups {
+		if f.Short || f.Absolute || f.Sym2 != "" || (f.Addend == 0 && f.RipAdjust == 0) {
+			continue
+		}
+		if _, ok := secNum[f.Sect]; ok {
+			needs = true
+			break
+		}
+	}
+	if !needs {
+		return secs
+	}
+	out := append([]*Section(nil), secs...)
+	cloned := map[int]bool{}
+	for _, f := range img.Fixups {
+		if f.Short || f.Absolute || f.Sym2 != "" || (f.Addend == 0 && f.RipAdjust == 0) {
+			continue
+		}
+		n, ok := secNum[f.Sect]
+		if !ok {
+			continue
+		}
+		i := int(n - 1)
+		if !cloned[i] {
+			cp := *out[i]
+			cp.Data = append([]byte(nil), out[i].Data...)
+			out[i] = &cp
+			cloned[i] = true
+		}
+		s := out[i]
+		if f.Off < 0 || f.Off+4 > len(s.Data) {
+			continue
+		}
+		binary.LittleEndian.PutUint32(s.Data[f.Off:], uint32(int32(f.Addend-f.RipAdjust)))
+	}
+	return out
+}
+
 // WriteCOFFObject writes img as a relocatable COFF object and returns the bytes.
 //
 // The Image must be unlinked -- its fixups are expected to be pending, because
@@ -418,6 +466,11 @@ func WriteCOFFObject(img *Image) []byte {
 	// site. Write Fixup.Addend there (without mutating the caller's Image,
 	// which may still be linked directly).
 	secs = cloneAddendFixed(secs, secNum, img)
+	// Relative fields carry their addend the same way. In particular a
+	// RIP-relative instruction whose immediate follows the disp32 records a
+	// non-zero RipAdjust, which has to be folded into A or the linked
+	// displacement is off by the size of the immediate.
+	secs = cloneRelAddendFixed(secs, secNum, img)
 
 	// The symbol table opens with a file-name pseudo symbol, then one
 	// section-definition symbol per section. The section definitions are what

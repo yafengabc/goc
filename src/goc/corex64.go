@@ -192,6 +192,18 @@ func EmitCoreX64WithOptions(m *core.Module, opts CoreX64Options) (string, error)
 		}
 		imports[label] = fn.ImportLibrary
 	}
+	// Reference-only globals (C extern declarations without a definition in
+	// this module) are external data symbols resolved by the linker. Emit a
+	// bare extern for them; emitGlobals deliberately allocates no storage.
+	for _, gl := range m.Globals {
+		if gl == nil || !gl.External || gl.Name == "" {
+			continue
+		}
+		label := g.glbLabel(gl.Name)
+		if _, exists := imports[label]; !exists {
+			imports[label] = ""
+		}
+	}
 	importNames := make([]string, 0, len(imports))
 	for name := range imports {
 		importNames = append(importNames, name)
@@ -3400,6 +3412,9 @@ func (g *x64Gen) emitGlobals() error {
 		bss.WriteString("__goc_core_args_ptrs resq 8193\n")
 	}
 	for _, gl := range g.mod.Globals {
+		if gl == nil || gl.External {
+			continue
+		}
 		label := g.glbLabel(gl.Name)
 		if gl.Type == nil {
 			return fmt.Errorf("global @%s has nil type", gl.Name)

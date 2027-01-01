@@ -1129,3 +1129,25 @@ func TestCoreGenRejectsLinuxLongDouble(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+func TestCoreGenExternGlobalDeclarations(t *testing.T) {
+	ir := coreIRFor(t, `
+extern int shared_value;
+int read(void) { return shared_value; }`)
+	if !strings.Contains(ir, `declare global @shared_value : i32`) {
+		t.Errorf("IR missing external global declaration:\n%s", ir)
+	}
+
+	// A definition in the same program wins; no conflicting declaration is
+	// emitted alongside it.
+	ir = coreIRFor(t, `
+extern int shared_value;
+int shared_value = 3;
+int read(void) { return shared_value; }`)
+	if strings.Contains(ir, `declare global @shared_value`) {
+		t.Errorf("definition should suppress external declaration:\n%s", ir)
+	}
+	if !strings.Contains(ir, `global @shared_value : i32 = 3`) {
+		t.Errorf("IR missing definition:\n%s", ir)
+	}
+}

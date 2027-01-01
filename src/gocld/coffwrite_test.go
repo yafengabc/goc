@@ -53,7 +53,7 @@ func testImage() *Image {
 
 	img.Fixups = []Fixup{
 		{Sect: 0, Off: 4, Sym: "helper"},                               // call
-		{Sect: 0, Off: 9, Sym: "table", RipAdjust: 4},                  // rip-relative
+		{Sect: 0, Off: 9, Sym: "table"},                                // rip-relative
 		{Sect: 0, Off: 16, Sym: "counter", Absolute: true, Wide: true}, // movabs
 	}
 	img.Entry = "main"
@@ -392,6 +392,37 @@ func TestCOFFObjectAgreesWithObjdump(t *testing.T) {
 // the fixup produced an object that linked cleanly and jumped to the code
 // generator's placeholder, which is how `jmp short` came to land one instruction
 // past its target with nothing in the diagnostics.
+// TestCOFFObjectRipAdjustAddend checks that a RIP-relative fixup with an
+// instruction trailer folds -RipAdjust into the COFF relocation's addend.
+// COFF REL32 has no addend field, so the linker reads A from the bytes at the
+// relocation site; leaving them zero links `mov [rip+sym], imm32` four bytes
+// past the symbol.
+func TestCOFFObjectRipAdjustAddend(t *testing.T) {
+	img := NewImage(TargetPE)
+	text := newSection(img, ".text", false, true)
+	// c7 05 00 00 00 00 05 00 00 00  mov dword [rip+G_value], 5
+	text.Data = []byte{0xc7, 0x05, 0, 0, 0, 0, 5, 0, 0, 0}
+	text.VSize = len(text.Data)
+	data := newSection(img, ".data", true, false)
+	data.Data = []byte{3, 0, 0, 0}
+	data.VSize = len(data.Data)
+	img.Syms["G_value"] = SymLoc{Sect: 1, Off: 0}
+	img.Fixups = []Fixup{{Sect: 0, Off: 2, Sym: "G_value", RipAdjust: 4}}
+
+	obj := WriteCOFFObject(img)
+	got, err := parseCOFF(obj)
+	if err != nil {
+		t.Fatalf("parseCOFF: %v", err)
+	}
+	a := int32(rd32(got.secs[0].data, 2))
+	if a != -4 {
+		t.Errorf("REL32 addend in object = %d, want -4 (trailing imm32)", a)
+	}
+	if src := img.Sections[0].Data; !bytes.Equal(src, []byte{0xc7, 0x05, 0, 0, 0, 0, 5, 0, 0, 0}) {
+		t.Errorf("WriteCOFFObject mutated the source image: %x", src)
+	}
+}
+
 func TestCOFFObjectShortJumpHasNoRelocation(t *testing.T) {
 	img := NewImage(TargetPE)
 	text := newSection(img, ".text", false, true)

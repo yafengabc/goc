@@ -35,6 +35,10 @@ func (m *Module) String() string {
 
 func formatGlobal(g *Global) string {
 	var sb strings.Builder
+	if g.External {
+		fmt.Fprintf(&sb, "declare global @%s : %s", g.Name, g.Type)
+		return sb.String()
+	}
 	fmt.Fprintf(&sb, "global @%s : %s", g.Name, g.Type)
 	if g.Align > 0 {
 		fmt.Fprintf(&sb, " align %d", g.Align)

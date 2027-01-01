@@ -49,9 +49,18 @@ func (m *Module) Verify() error {
 		if g.Align < 0 || (g.Align > 0 && !isPow2(g.Align)) {
 			return fmt.Errorf("global @%s: invalid alignment %d", g.Name, g.Align)
 		}
+		if g.External && g.Internal {
+			return fmt.Errorf("global @%s: external declaration cannot have internal linkage", g.Name)
+		}
 		globals[g.Name] = g
 	}
 	for _, g := range m.Globals {
+		if g.External {
+			if g.Init != nil || len(g.InitElems) != 0 || len(g.InitBytes) != 0 || len(g.InitPtrs) != 0 {
+				return fmt.Errorf("global @%s: external declaration cannot have an initializer", g.Name)
+			}
+			continue
+		}
 		if g.Type.Kind == ArrayKind {
 			if g.Init != nil {
 				return fmt.Errorf("global @%s: array initializer must use InitElems/InitBytes", g.Name)

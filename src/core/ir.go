@@ -56,11 +56,14 @@ func (v *Value) String() string {
 }
 
 // Global is a module-level object. Init is nil for zero-initialized data.
+// External marks a declaration only: the object has no storage in this module
+// and must be resolved to a definition in another object at link time.
 type Global struct {
 	Name     string
 	Type     *Type
 	Align    int
 	Internal bool   // internal linkage (C file-scope or local static)
+	External bool   // declaration only: no storage, resolved by the linker
 	Init     *Value // scalar initializer, or nil for zeroinitializer
 	// InitElems holds a flat row-major array initializer: one entry per scalar
 	// leaf (see ArrayLeafTypes), with a nil entry meaning that leaf is zero.
