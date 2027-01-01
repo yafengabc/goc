@@ -18,8 +18,10 @@ type textChunk struct {
 
 // coffTextFuncStarts returns the distinct function starts in one COFF .text
 // section. goa's local labels are qualified ("func.Lblock") or start with
-// ".L"; the section symbol itself is skipped by isSectionSymbol. Everything
-// else filed in .text is a top-level function or a static helper.
+// ".L"; inline assembly labels are also qualified ("func.next_arg"). The
+// section symbol itself is skipped by isSectionSymbol. Top-level function and
+// static helper symbols generated from C identifiers never contain a dot, so
+// anything with a dot is a local label belonging to the preceding function.
 func coffTextFuncStarts(o *coffObj, si, size int) []int {
 	if size <= 0 {
 		return nil
@@ -29,7 +31,7 @@ func coffTextFuncStarts(o *coffObj, si, size int) []int {
 		if s.name == "" || int(s.secNum) != si || s.class == scnClassFile {
 			continue
 		}
-		if o.isSectionSymbol(s) || strings.Contains(s.name, ".L") {
+		if o.isSectionSymbol(s) || strings.Contains(s.name, ".") {
 			continue
 		}
 		off := int(s.value)
