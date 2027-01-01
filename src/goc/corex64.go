@@ -3247,6 +3247,24 @@ func (g *x64Gen) emitStore(in *core.Instr) error {
 		}
 		return g.storeFloatValueTo(in, mem, xmm)
 	}
+	// Select a direct memory-immediate store when the constant fits the
+	// encoding; this avoids materializing it in a scratch register first.
+	if t != nil {
+		if imm, width, ok := storeImmediateValue(in.Args[1], t); ok &&
+			!(imm == 0 && width >= 4) {
+			switch width {
+			case 1:
+				fmt.Fprintf(&g.out, "\tmov byte %s, %d\n", mem, imm)
+			case 2:
+				fmt.Fprintf(&g.out, "\tmov word %s, %d\n", mem, imm)
+			case 4:
+				fmt.Fprintf(&g.out, "\tmov dword %s, %d\n", mem, imm)
+			default:
+				fmt.Fprintf(&g.out, "\tmov %s, %d\n", mem, imm)
+			}
+			return nil
+		}
+	}
 	src := ""
 	if !strings.HasPrefix(mem, "[rip+") {
 		src = g.gprOf(in.Args[1])
@@ -3280,6 +3298,43 @@ func (g *x64Gen) emitStore(in *core.Instr) error {
 		return fmt.Errorf("store of type %s is not supported in M2 initial backend", t)
 	}
 	return nil
+}
+
+// storeImmediateValue reports whether v can be written directly to memory as
+// an immediate of the stored type, returning the encoded immediate and width.
+func storeImmediateValue(v *core.Value, t *core.Type) (int64, int, bool) {
+	if v == nil || t == nil {
+		return 0, 0, false
+	}
+	if v.Kind == core.VConstNull {
+		if t.IsPtr() {
+			return 0, 8, true
+		}
+		if t.IsInt() && t.Bits >= 32 {
+			return 0, t.Bits / 8, true
+		}
+		return 0, 0, false
+	}
+	if v.Kind != core.VConstInt || !t.IsInt() {
+		return 0, 0, false
+	}
+	raw := coreIntConstBits(v)
+	switch t.Bits {
+	case 1, 8:
+		return int64(raw & 0xff), 1, true
+	case 16:
+		return int64(raw & 0xffff), 2, true
+	case 32:
+		return int64(int32(raw)), 4, true
+	case 64:
+		// x86-64 mov r/m64, imm32 sign-extends the 32-bit immediate.
+		sv := int64(raw)
+		if sv != int64(int32(sv)) {
+			return 0, 0, false
+		}
+		return sv, 8, true
+	}
+	return 0, 0, false
 }
 
 func (g *x64Gen) emitGEP(in *core.Instr) error {
