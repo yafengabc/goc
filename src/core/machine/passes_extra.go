@@ -152,21 +152,35 @@ func FoldTrivialPhis(fn *Function) int {
 	}
 }
 
-func evalCond(c Cond, a, b int64) bool {
-	ua, ub := uint64(uint32(a)), uint64(uint32(b))
+func evalCond(c Cond, a, b int64, width int) bool {
+	if width <= 0 || width > 64 {
+		return false
+	}
+	var ua, ub uint64
+	var sa, sb int64
+	if width == 64 {
+		ua, ub = uint64(a), uint64(b)
+		sa, sb = a, b
+	} else {
+		mask := (uint64(1) << uint(width)) - 1
+		ua, ub = uint64(a)&mask, uint64(b)&mask
+		sa, sb = int64(ua), int64(ub)
+		shift := uint(64 - width)
+		sa, sb = sa<<shift>>shift, sb<<shift>>shift
+	}
 	switch c {
 	case CondEq:
-		return uint32(a) == uint32(b)
+		return ua == ub
 	case CondNe:
-		return uint32(a) != uint32(b)
+		return ua != ub
 	case CondLt:
-		return int64(int32(a)) < int64(int32(b))
+		return sa < sb
 	case CondLe:
-		return int64(int32(a)) <= int64(int32(b))
+		return sa <= sb
 	case CondGt:
-		return int64(int32(a)) > int64(int32(b))
+		return sa > sb
 	case CondGe:
-		return int64(int32(a)) >= int64(int32(b))
+		return sa >= sb
 	case CondLtu:
 		return ua < ub
 	case CondLeu:
@@ -180,13 +194,17 @@ func evalCond(c Cond, a, b int64) bool {
 }
 
 // SimplifyBranches folds conditional branches with identical targets or two
-// immediate operands into unconditional branches.
+// immediate operands (using the branch's explicit comparison width) into
+// unconditional branches, updates phi incoming edges, and prunes unreachable
+// blocks so the CFG remains verifier-valid.
 func SimplifyBranches(fn *Function) int {
 	if fn == nil {
 		return 0
 	}
 	changes := 0
-	for _, b := range fn.Blocks {
+	type lostEdge struct{ from, to int }
+	var lost []lostEdge
+	for bi, b := range fn.Blocks {
 		if b == nil {
 			continue
 		}
@@ -202,11 +220,13 @@ func SimplifyBranches(fn *Function) int {
 				changes++
 				continue
 			}
-			if len(in.Args) == 2 && in.Args[0].Kind == OpndImm && in.Args[1].Kind == OpndImm {
-				target := in.False
-				if evalCond(in.Cond, in.Args[0].Imm, in.Args[1].Imm) {
-					target = in.True
+			if in.Width > 0 && len(in.Args) == 2 &&
+				in.Args[0].Kind == OpndImm && in.Args[1].Kind == OpndImm {
+				target, dropped := in.False, in.True
+				if evalCond(in.Cond, in.Args[0].Imm, in.Args[1].Imm, in.Width) {
+					target, dropped = in.True, in.False
 				}
+				lost = append(lost, lostEdge{from: bi, to: dropped})
 				in.Op = OpBr
 				in.Target = target
 				in.True, in.False = -1, -1
@@ -214,6 +234,30 @@ func SimplifyBranches(fn *Function) int {
 				changes++
 			}
 		}
+	}
+	for _, le := range lost {
+		if le.to < 0 || le.to >= len(fn.Blocks) {
+			continue
+		}
+		tb := fn.Blocks[le.to]
+		if tb == nil {
+			continue
+		}
+		for _, in := range tb.Instrs {
+			if in == nil || in.Op != OpPhi {
+				continue
+			}
+			kept := in.Phi[:0]
+			for _, inc := range in.Phi {
+				if inc.Block != le.from {
+					kept = append(kept, inc)
+				}
+			}
+			in.Phi = kept
+		}
+	}
+	if changes > 0 {
+		changes += PruneUnreachable(fn)
 	}
 	return changes
 }

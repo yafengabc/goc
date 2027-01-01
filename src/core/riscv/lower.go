@@ -15,7 +15,7 @@ import (
 const TargetName = "riscv32"
 
 func newInstr(op machine.Op) *machine.Instr {
-	return &machine.Instr{Op: op, Dst: -1, Target: -1, True: -1, False: -1}
+	return &machine.Instr{Op: op, Dst: -1, Target: -1, True: -1, False: -1, Default: -1}
 }
 
 func LowerModule(m *core.Module) (*machine.Module, error) {
@@ -915,6 +915,12 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 					return fmt.Errorf("unsupported branch predicate %s", cond.Pred)
 				}
 				cb.Cond = c
+				if cond.Args[0] != nil && cond.Args[0].Type != nil {
+					cb.Width = cond.Args[0].Type.BitWidthOf(32)
+				}
+				if cb.Width == 0 {
+					cb.Width = 32
+				}
 				a, err := l.regOperand(cond.Args[0])
 				if err != nil {
 					return err
@@ -926,6 +932,7 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 				cb.Args = []machine.Operand{machine.Reg(a), machine.Reg(b)}
 			} else {
 				cb.Cond = machine.CondNe
+				cb.Width = 32
 				r, err := l.regOperand(in.Args[0])
 				if err != nil {
 					return err
@@ -979,34 +986,16 @@ func (l *lowerer) lowerSwitch(in *core.Instr) error {
 	if !ok {
 		return fmt.Errorf("switch default target unknown")
 	}
-	if len(in.Cases) == 0 {
-		br := newInstr(machine.OpBr)
-		br.Target = defIdx
-		l.emit(br)
-		return nil
-	}
-	testBlocks := make([]*machine.Block, len(in.Cases))
-	for i := range in.Cases {
-		testBlocks[i] = l.mir.NewBlock(fmt.Sprintf("%s_swtest%d", l.cur.Name, i))
-	}
-	br := newInstr(machine.OpBr)
-	br.Target = testBlocks[0].Index
-	l.emit(br)
-	for i, c := range in.Cases {
-		l.cur = testBlocks[i]
+	sw := newInstr(machine.OpSwitch)
+	sw.Args = []machine.Operand{machine.Reg(val)}
+	sw.Default = defIdx
+	for _, c := range in.Cases {
 		dest, ok := l.blockIdx[c.Dest]
 		if !ok {
 			return fmt.Errorf("switch case target unknown")
 		}
-		falseTarget := defIdx
-		if i+1 < len(testBlocks) {
-			falseTarget = testBlocks[i+1].Index
-		}
-		cb := newInstr(machine.OpCondBr)
-		cb.Cond = machine.CondEq
-		cb.Args = []machine.Operand{machine.Reg(val), machine.Imm(int64(int32(c.Value)))}
-		cb.True, cb.False = dest, falseTarget
-		l.emit(cb)
+		sw.Cases = append(sw.Cases, machine.SwitchCase{Value: int64(int32(c.Value)), Dest: dest})
 	}
+	l.emit(sw)
 	return nil
 }

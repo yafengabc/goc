@@ -7,7 +7,7 @@ import (
 
 func TestMachineCopyPropAndDCE(t *testing.T) {
 	m := NewModule("t", "test")
-	fn := &Function{Name: "f", Entry: 0}
+	fn := &Function{Name: "f", Entry: 0, RetBits: 32}
 	m.Functions = append(m.Functions, fn)
 	p := fn.NewVReg(GPR32, 32, true, false, "x")
 	fn.Params = append(fn.Params, p.ID)
@@ -52,7 +52,7 @@ func TestMachineCopyPropAndDCE(t *testing.T) {
 
 func TestMachineLocalCSEPhiAndBranches(t *testing.T) {
 	m := NewModule("t2", "test")
-	fn := &Function{Name: "f", Entry: 0}
+	fn := &Function{Name: "f", Entry: 0, RetBits: 32}
 	m.Functions = append(m.Functions, fn)
 	p := fn.NewVReg(GPR32, 32, true, false, "x")
 	fn.Params = append(fn.Params, p.ID)
@@ -66,7 +66,7 @@ func TestMachineLocalCSEPhiAndBranches(t *testing.T) {
 		{Op: OpLi, Dst: li1.ID, Args: []Operand{Imm(64)}},
 		{Op: OpLi, Dst: li2.ID, Args: []Operand{Imm(64)}},
 		addIn,
-		{Op: OpCondBr, Dst: -1, Cond: CondLt, Args: []Operand{Reg(p.ID), Reg(li1.ID)}, True: 1, False: 1},
+		{Op: OpCondBr, Dst: -1, Cond: CondLt, Width: 32, Args: []Operand{Reg(p.ID), Reg(li1.ID)}, True: 1, False: 1},
 	}
 	fn.Blocks = []*Block{blk0, blk1}
 	blk1.Instrs = []*Instr{{Op: OpRet, Dst: -1, Args: []Operand{Reg(addReg.ID)}}}
@@ -107,6 +107,119 @@ func TestMachineLocalCSEPhiAndBranches(t *testing.T) {
 	}
 	if b.Instrs[0].Op != OpRet || b.Instrs[0].Args[0].Reg != pa.ID {
 		t.Fatalf("trivial phi not propagated: %s", fn2)
+	}
+}
+
+func TestMachineCFGDominatorsAndSwitch(t *testing.T) {
+	m := NewModule("cfg", "test")
+	fn := &Function{Name: "f", Entry: 0, RetBits: 32}
+	m.Functions = append(m.Functions, fn)
+	p := fn.NewVReg(GPR32, 32, true, false, "x")
+	fn.Params = append(fn.Params, p.ID)
+	t1 := fn.NewVReg(GPR32, 32, true, false, "")
+	t2 := fn.NewVReg(GPR32, 32, true, false, "")
+	b0 := fn.NewBlock("entry")
+	b1 := fn.NewBlock("one")
+	b2 := fn.NewBlock("two")
+	b0.Instrs = []*Instr{
+		{Op: OpSwitch, Dst: -1, Args: []Operand{Reg(p.ID)}, Default: b2.Index,
+			Cases: []SwitchCase{{Value: 7, Dest: b1.Index}}},
+	}
+	// Each target defines its own result (and both return it).
+	b1.Instrs = []*Instr{{Op: OpLi, Dst: t1.ID, Args: []Operand{Imm(1)}}, {Op: OpRet, Dst: -1, Args: []Operand{Reg(t1.ID)}}}
+	b2.Instrs = []*Instr{{Op: OpLi, Dst: t2.ID, Args: []Operand{Imm(2)}}, {Op: OpRet, Dst: -1, Args: []Operand{Reg(t2.ID)}}}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	cfg := BuildCFG(fn)
+	if len(cfg.Preds[b1.Index]) != 1 || cfg.Preds[b1.Index][0] != b0.Index || len(cfg.Preds[b2.Index]) != 1 {
+		t.Fatalf("switch CFG preds wrong: %+v", cfg.Preds)
+	}
+	dom := computeDominators(fn, cfg)
+	if !dom.Dominates(b0.Index, b1.Index) || !dom.Dominates(b0.Index, b2.Index) {
+		t.Fatalf("entry should dominate switch targets")
+	}
+}
+
+func TestMachineVerifierRejectsSSABreaks(t *testing.T) {
+	// Duplicate definition.
+	m := NewModule("dup", "test")
+	fn := &Function{Name: "f", Entry: 0, RetBits: 32}
+	m.Functions = append(m.Functions, fn)
+	v := fn.NewVReg(GPR32, 32, true, false, "")
+	b := fn.NewBlock("entry")
+	b.Instrs = []*Instr{
+		{Op: OpLi, Dst: v.ID, Args: []Operand{Imm(1)}},
+		{Op: OpLi, Dst: v.ID, Args: []Operand{Imm(2)}},
+		{Op: OpRet, Dst: -1, Args: []Operand{Reg(v.ID)}},
+	}
+	if err := m.Verify(); err == nil {
+		t.Fatalf("duplicate definition accepted")
+	}
+	// Non-dominating use.
+	m2 := NewModule("dom", "test")
+	fn2 := &Function{Name: "g", Entry: 0, RetBits: 32}
+	m2.Functions = append(m2.Functions, fn2)
+	def := fn2.NewVReg(GPR32, 32, true, false, "")
+	param := fn2.NewVReg(GPR32, 32, true, false, "x")
+	fn2.Params = append(fn2.Params, param.ID)
+	entry := fn2.NewBlock("entry")
+	left := fn2.NewBlock("left")
+	right := fn2.NewBlock("right")
+	entry.Instrs = []*Instr{{Op: OpCondBr, Dst: -1, Cond: CondEq, Width: 32,
+		Args: []Operand{Reg(param.ID), Imm(0)}, True: left.Index, False: right.Index}}
+	left.Instrs = []*Instr{{Op: OpLi, Dst: def.ID, Args: []Operand{Imm(7)}}, {Op: OpRet, Dst: -1, Args: []Operand{Reg(def.ID)}}}
+	right.Instrs = []*Instr{{Op: OpRet, Dst: -1, Args: []Operand{Reg(def.ID)}}}
+	if err := m2.Verify(); err == nil {
+		t.Fatalf("non-dominating use accepted")
+	}
+}
+
+func TestMachineSimplifyBranchesWidthAndPrune(t *testing.T) {
+	build := func(width int) *Module {
+		m := NewModule("br", "test")
+		fn := &Function{Name: "f", Entry: 0, RetBits: 32}
+		m.Functions = append(m.Functions, fn)
+		entry := fn.NewBlock("entry")
+		tb := fn.NewBlock("true")
+		fb := fn.NewBlock("false")
+		v1 := fn.NewVReg(GPR32, 32, true, false, "")
+		v2 := fn.NewVReg(GPR32, 32, true, false, "")
+		entry.Instrs = []*Instr{{Op: OpCondBr, Dst: -1, Cond: CondLt, Width: width,
+			Args: []Operand{Imm(0x100000000), Imm(1)}, True: tb.Index, False: fb.Index}}
+		tb.Instrs = []*Instr{{Op: OpLi, Dst: v1.ID, Args: []Operand{Imm(1)}}, {Op: OpRet, Dst: -1, Args: []Operand{Reg(v1.ID)}}}
+		fb.Instrs = []*Instr{{Op: OpLi, Dst: v2.ID, Args: []Operand{Imm(2)}}, {Op: OpRet, Dst: -1, Args: []Operand{Reg(v2.ID)}}}
+		return m
+	}
+	// Width 32: low word 0 < 1 -> true target survives.
+	m32 := build(32)
+	if n := SimplifyBranches(m32.Functions[0]); n == 0 {
+		t.Fatalf("SimplifyBranches made no change")
+	}
+	fn32 := m32.Functions[0]
+	if err := m32.Verify(); err != nil {
+		t.Fatalf("verify 32: %v", err)
+	}
+	if len(fn32.Blocks) != 2 {
+		t.Fatalf("expected unreachable block pruned, blocks=%d\n%s", len(fn32.Blocks), fn32)
+	}
+	if fn32.Blocks[0].Instrs[len(fn32.Blocks[0].Instrs)-1].Target != 1 {
+		t.Fatalf("width32 branch target wrong:\n%s", fn32)
+	}
+	// Width 64: 0x100000000 < 1 is false -> false target survives.
+	m64 := build(64)
+	if n := SimplifyBranches(m64.Functions[0]); n == 0 {
+		t.Fatalf("SimplifyBranches made no change")
+	}
+	fn64 := m64.Functions[0]
+	if err := m64.Verify(); err != nil {
+		t.Fatalf("verify 64: %v", err)
+	}
+	if len(fn64.Blocks) != 2 {
+		t.Fatalf("expected unreachable block pruned, blocks=%d\n%s", len(fn64.Blocks), fn64)
+	}
+	if fn64.Blocks[0].Instrs[len(fn64.Blocks[0].Instrs)-1].Target != 1 {
+		t.Fatalf("width64 branch target wrong:\n%s", fn64)
 	}
 }
 

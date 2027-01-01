@@ -175,6 +175,7 @@ const (
 
 	OpBr
 	OpCondBr
+	OpSwitch
 	OpCall
 	OpRet
 	OpUnreachable
@@ -192,7 +193,7 @@ var opNames = [...]string{
 	OpLb: "lb", OpLbu: "lbu", OpLh: "lh", OpLhu: "lhu", OpLw: "lw", OpLd: "ld",
 	OpSb: "sb", OpSh: "sh", OpSw: "sw", OpSt: "st",
 	OpSelect: "select", OpPhi: "phi", OpBr: "br", OpCondBr: "condbr",
-	OpCall: "call", OpRet: "ret", OpUnreachable: "unreachable",
+	OpSwitch: "switch", OpCall: "call", OpRet: "ret", OpUnreachable: "unreachable",
 }
 
 func (o Op) String() string {
@@ -204,7 +205,7 @@ func (o Op) String() string {
 
 func (o Op) IsTerminator() bool {
 	switch o {
-	case OpBr, OpCondBr, OpRet, OpUnreachable:
+	case OpBr, OpCondBr, OpSwitch, OpRet, OpUnreachable:
 		return true
 	}
 	return false
@@ -236,14 +237,22 @@ type PhiIncoming struct {
 	Value Operand
 }
 
+type SwitchCase struct {
+	Value int64
+	Dest  int
+}
+
 type Instr struct {
 	Op       Op
 	Dst      int // virtual register id, or -1
 	Args     []Operand
 	Cond     Cond
+	Width    int // comparison/branch operand width in bits (0 = unspecified)
 	Target   int // OpBr
 	True     int // OpCondBr
 	False    int // OpCondBr
+	Default  int // OpSwitch
+	Cases    []SwitchCase
 	Phi      []PhiIncoming
 	Callee   string // OpCall direct callee
 	Indirect bool   // OpCall: Args[0] is the target
@@ -321,6 +330,11 @@ func (in *Instr) String() string {
 		fmt.Fprintf(&b, ".%s %s, %s, b%d, b%d", in.Cond, in.Args[0], in.Args[1], in.True, in.False)
 	case OpBr:
 		fmt.Fprintf(&b, " b%d", in.Target)
+	case OpSwitch:
+		fmt.Fprintf(&b, " default=b%d", in.Default)
+		for _, c := range in.Cases {
+			fmt.Fprintf(&b, " case %d:b%d", c.Value, c.Dest)
+		}
 	case OpCall:
 		if in.Indirect {
 			b.WriteString(" *")
@@ -527,7 +541,7 @@ func (m *Module) Verify() error {
 			}
 		}
 	}
-	return nil
+	return m.verifyStrong()
 }
 
 // SortedOps is a deterministic helper for debug/stat printing.
