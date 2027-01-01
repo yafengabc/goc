@@ -1,0 +1,203 @@
+# MachineIR 与多后端实现计划
+
+> 基线：`c0f35be`（已实现 x64 / RV32 两个 MachineIR lowering，共享 MachineIR pass 可双目标对照）
+> 当前状态：`src/core/machine` 已有轻量 MachineIR 和共享 pass；`src/core/riscv`、`src/core/amd64` 已有预寄存器分配的 MIR lowering/dump；尚未接入寄存器分配、帧布局、ABI、编码发射。x64 生产代码仍走旧 core-x64 后端。
+
+## 1. 目标与边界
+
+目标是把 goc 的代码生成拆成三层，并支持多后端复用中端和 MIR pass：
+
+```text
+Core SSA IR（goc/core）
+  目标无关优化：GVN、GCM、use-width、load 转发、LICM、LSR 等
+        │
+        ▼
+目标合法化与选择（每个 ISA 包）
+  类型合法化：32 位目标上的 i64/f64、varargs、结构体参数/返回
+  ABI lowering：参数/返回位置、调用破坏、栈对齐
+  isel：Core IR → MachineIR（虚拟寄存器、显式 CFG/phi、符号栈槽）
+        │
+        ▼
+MachineIR 框架（goc/core/machine + 各 ISA 包）
+  共享 pass：CFG/use-def/liveness/dominators、copy prop、CSE、DCE、
+             phi 清理、分支简化、块布局、寄存器分配、栈槽复用
+  目标私有：OpInfo/约束、flags/条件码、寻址模式、寄存器类、ABI、编码
+        │
+        ▼
+最终帧布局 → 汇编/机器码 → 对象文件
+```
+
+近期只实现并验证 **两个 MIR 后端**：
+
+1. `x64`（必选）
+2. `rv32`（已落地，作为第二目标；RV64/AArch64/ARM32/Thumb 延后）
+
+边界决策：
+
+- 不做一次性大重写；旧 x64 路径保留为正确性和体积基线，设 `-core-mir-x64` 迁移开关。
+- Core SSA IR 只放跨目标共享优化；MachineIR 不追求一份指令集覆盖所有后端。
+- RV64/AArch64/ARM32/Thumb 放到 P3/P4，只有 P2 的 x64 MIR 稳定并完成默认路径评估后才启动。
+- win64/linux64 共用 x64 指令模型，ABI/对象格式（COFF/ELF）作为正交变体。
+
+## 2. 当前基线与已知问题
+
+### 已完成
+
+- `src/core/machine`：`Module/Function/Block/Instr/Operand/VReg/RegClass/Cond/Op`、打印、`Verify`、`Stats`。
+- 共享 pass：`CopyPropagate`、`DeadCodeElim`、`LocalCSE`、`FoldTrivialPhis`、`SimplifyBranches`、`Optimize`。
+- `src/core/riscv`：RV32 MIR lowering（整数/指针/GEP/load/store/phi/select/call/switch/compare 分支融合）。
+- `src/core/amd64`：x64 MIR lowering（GPR64、i1/i8/i16/i32/i64/指针、load/store、cast、compare 分支融合；浮点/聚合/varargs 明确拒绝）。
+- 共享 `machine` 补充 `OpTrunc/OpZExt/OpSExt/OpBitCast/OpCmp/OpLd/OpSt`。
+- 修复 RV32 lowering 的两处 SSA 多定义：narrow extend 中间值与 i1 load 使用独立 temp。
+- CLI：`-emit-riscv-mir`、`-riscv-mir-opt`、`-emit-x64-mir`、`-x64-mir-opt`。
+- 双目标 pass 对照：`matmul.c` 在 RV32/x64 MIR 上均为 `instr 77→70 moves 3→0`，`array_sum.c` 均为 `32→30 moves 1→0`。
+
+### P0 需要修正/补齐的问题
+
+1. **SSA 不变量仍未被 verifier 守住**
+   - 当前 `machine.Verify` 只做基本结构检查，没有检查每个 vreg 单定义、定义支配所有使用、phi incoming 与 CFG 前驱一致、操作数形状/宽度、`Ret` 与返回类型一致。
+   - 共享 pass 的 `replaceReg` 依赖 SSA 单定义；在 verifier 补齐前不能继续扩展依赖该假设的优化。
+2. **`SimplifyBranches` 仍不完整**
+   - `evalCond` 写死 32 位，不能用于 64 位目标；`CondBr` 两个操作数都是立即数时缺少宽度元数据来源。
+   - 折叠 `condbr -> br` 后没有清理不可达基本块和对应的 phi incoming，和后续强 verifier 冲突。
+3. **`lowerSwitch` 的 CFG/phi 关系没有处理**
+   - 当前为 case 创建额外 `_swtestN` 块；若 case 目标块有 phi，core 侧 phi incoming 指向原 switch 块，但 MIR 中实际前驱变成 test 块，需要重写 phi incoming 或在支持前明确拒绝/限制。
+4. **条件表示不统一**
+   - `OpCondBr` 内嵌比较操作数（`Cond + Args[0/1]`），而 `OpSelect` 消费 0/1 条件 vreg。
+   - x64 flags/cmov、AArch64 csel、ARM 条件码需要统一的条件/标志抽象；必须在 P0 的 OpInfo/操作数设计里决定，避免 P2 临时加特例。
+5. **Opcode/OpInfo 边界未冻结**
+   - 共享 `machine` 目前直接带有 RISC-V 风格 op（`Seqz/Snez/Addi/Lw...`）以及 x64 需要的 `OpCmp/OpLd/OpSt`，没有 `OpInfo` 描述 pure/side-effect/terminator/def-use/操作数约束。
+   - 需要定义通用 op 与目标 op 的编号/注册边界，共享 pass 只通过 `OpInfo` 查询语义，不直接假设某 ISA。
+6. **缺少 MachineIR 基础分析设施**
+   - 尚无 MIR 自己的 CFG 前驱/后继、Dominators、def-use/use-list、liveness；verifier 支配检查、phi 清理、RA 都需要这些。
+   - `OpAlloca` 仍是原始 size/align，没有符号 `StackSlot`/帧布局；`OpCall` 没有 ABI/clobber/签名信息。
+7. **缺少模块级全局/符号/外部函数模型**
+   - `machine.Module` 只有 `Name/Target/Functions`；`OpLa`/`OpCall` 只是字符串符号。
+   - 需要 `machine.Global`（类型/大小/对齐/初始化/Internal/External）、外部函数签名（参数/返回/varargs/import library）、数据段和重定位/符号模型。
+8. **后端基础设施未实现**
+   - 无 RV32/x64 MIR 的 liveness/寄存器分配/栈槽分配/帧布局/ABI 发射器；RV32 还不能运行实际程序。
+   - RV32 类型合法化缺失：i64/f32/f64/varargs/结构体参数/返回尚不支持（当前明确报错）；x64 MIR 也暂未覆盖浮点、聚合、varargs。
+
+## 3. 代码组织方式
+
+### 3.1 模块边界
+
+- 继续使用 `src/core` 独立 Go module（`goc/core`）；`src/core/machine`、`src/core/riscv`、`src/core/amd64` 都只依赖 `goc/core`，不反向依赖 `frontend/goc/goclib/gocld`。
+- 增加 `src/core/cmd/mirtool`（只依赖 `goc/core`）：
+  - P0 先提供 `-verify`、`-print`、`-passes`；
+  - 输入形式先支持包内程序化构造/夹具与 `machine.Module.String()` 的有限回读；完整文本 parser 不作为 P0 前置条件；
+  - 后续可扩展为独立 MIR 调试工具。
+- x64 后端继续复用现有 `src/goc/x64sel.go`、`corex64.go`、`coreregalloc.go` 的经验和代码，不另起炉灶。
+
+### 3.2 包职责
+
+- `core/machine`：CFG/Function/Module/Block/vreg/Operand/栈槽、通用指令容器、OpInfo/TargetInfo 接口、pass 框架、verifier、打印。
+- `core/amd64`：x64 opcode/OpInfo、isel、ABI（win64/sysv64）、寄存器类/约束、发射。
+- `core/riscv`：RV32（后续 RV64）opcode/OpInfo、isel、ABI、寄存器类/约束、发射。
+- AArch64/ARM32 包仅在 P3/P4 建立。
+
+## 4. 分阶段实施
+
+### P0 — SSA/verifier/分析基础与设计冻结（先做）
+
+1. **修复并测试降低器正确性**
+   - 已修复 RV32 narrow extend / i1 load 的 SSA 多定义；补充回归：重复 `trunc i8` 后 `LocalCSE` 保持语义。
+   - 检查 `lowerSwitch`/`lowerGEP`/cast/select 所有写入路径：目标 vreg 只定义一次；`lowerSwitch` 要么重写 case 目标 phi incoming，要么对带 phi 的 switch 目标明确报错。
+2. **建立 MachineIR CFG/Dominators/def-use 基础设施**
+   - 新增 `machine.CFG`（前驱/后继、可达性）、`Dominators`、值定义/使用表、`uses` 查询。
+   - 为后续 liveness/RA/verifier 共用，不从 core 包临时借用类型。
+3. **强化 `machine.Verify`**
+   - 单定义；定义支配所有使用；phi incoming 对应真实前驱、无重复；CondBr 两个操作数、Br/CondBr 目标合法；Ret 与 `RetBits` 一致；操作数数量和类别符合 OpInfo；外部函数签名/调用参数数量一致。
+   - 任何共享 pass 入口/出口验证。
+4. **完善 `SimplifyBranches`**
+   - 为比较/分支提供宽度元数据（`Instr` 宽度字段或 OpInfo 约束）；未知宽度不折叠；64 位按目标宽度求值。
+   - 折叠 `condbr -> br` 后做不可达块裁剪并同步移除 phi incoming；补负例测试。
+5. **确定条件/标志抽象**
+   - 统一 `OpCondBr` 比较条件与 `OpSelect` 条件值的表示；决定是否使用虚拟 condition/flag 值，明确 x64 flags 隐式 def-use、AArch64 csel、ARM 条件码的接入方式。
+6. **OpInfo/TargetInfo 最小接口与边界**
+   - 定义 op 元数据：def/use、pure/可删除、副作用、terminator、隐式操作数、操作数形状/宽度、寄存器类约束、是否可移动。
+   - 冻结通用 op 编号区和目标专用 op 编号区；让 `core/machine` 的 pass 通过 OpInfo 判断语义，不直接假设 RV32/x64 形状；迁移现有 RISC-V 风格 op。
+7. **补齐 Module 级符号模型**
+   - 增加 `machine.Global`（类型/大小/对齐/初始化/内部外部）、外部函数签名（参数/返回/varargs/import library）、符号表；为 `OpLa`/`OpCall` 提供可解析符号。
+8. **`mirtool` 和负例测试**
+   - 增加 `src/core/cmd/mirtool`；补 verifier 负例、64 位常量分支、switch phi、多定义/非支配 pass 拒绝测试。
+
+**P0 验收**：`cd src/core && go test ./...`（`core`、`machine`、`riscv`、`amd64`）通过；`coregolden` 82/82、`src/goc` 相关测试通过；x64 `printf("%.2f")` 体积不回退；两个 MIR 后端都能通过强 verifier。
+
+### P1 — RV32 MIR 端到端（32 位标量可运行）
+
+1. **栈槽/帧布局**
+   - `OpAlloca` 落为符号 `StackSlot`（大小/对齐/生命周期）；建立帧布局前槽合并/偏移分配。
+2. **ABI 与调用**
+   - RV32 参数/返回寄存器、栈传参、callee/caller-save、16 字节栈对齐、调用点 clobber；补齐 `OpCall` ABI 信息和外部函数签名。
+3. **phi 消除与寄存器分配**
+   - 实现 phi 到并行 copy/边拆分的明确策略；实现参数化 RA（RV32 GPR 调色板、固定寄存器、call-clobber、spill 槽、可选图着色/线性扫描），复用现有分配器经验但目标约束由目标提供。
+4. **RV32 发射与运行对拍**
+   - RV32 MIR → 汇编文本发射（整数/指针子集）；使用现有 rv32c/toscc 工具链或模拟器汇编执行，运行 `bench/toscc` 纯 32 位整数/指针程序与 x64 对照。
+5. **合法化层**
+   - i64 → 寄存器对/32 位序列或 helper；f32/f64 → 软浮点/helper；varargs、结构体按值参数/返回拆解；明确 long double 等不支持能力并诊断。
+6. **共享 pass 验证**
+   - 在 RV32 MIR 上对比 `CopyPropagate/LocalCSE/FoldTrivialPhis/SimplifyBranches/DCE` 的 pass 前后统计；保持 x64 MIR 同口径对照。
+
+**P1 验收**：RV32 上选定整数/指针 C 语料编译运行，输出与 x64/clang 对照一致；MIR verifier 全过；新增测试不依赖 x64 专属路径。
+
+### P2 — x64 MachineIR 与 win64/linux64 统一
+
+1. **x64 MachineIR 表达**
+   - 在 `core/amd64` 定义 x64 OpInfo 与操作数约束：EFLAGS 隐式 def-use、`cmp+jcc`、二地址/固定寄存器（div/shift/call）、`base+index*scale+disp`/RIP 相对寻址、立即数宽度、GPR/XMM/栈槽寄存器类、call-clobber、Win64 shadow space/16 字节对齐。
+2. **x64 isel 覆盖**
+   - 从 Core IR 生成 x64 MIR，先覆盖现有 `-core-x64` 支持的 C 子集；复用 `x64Selection` 的 compare/select/直接 store 等经验；共享 pass 先只开安全项（copy prop、DCE、trivial phi、分支简化）。
+3. **ABI/对象格式拆分**
+   - win64/sysv64 共用 x64 指令模型；COFF/ELF、符号修饰、调用/栈规则、导入库独立。
+4. **迁移结构化优化**
+   - 把现有 `coreregalloc.go` 与文本 peephole 中依赖 liveness/CFG/栈槽的 pass（死 store、栈槽复用、分支/块布局、共享 epilogue、直接立即数 store 等）迁到 MIR；最终仅保留编码/指令形态相关的短 peephole。
+5. **开关与 A/B**
+   - 旧 x64 路径保留为 oracle；CLI 增加 `-core-mir-x64`；对 82 个 core golden、PE/ELF 输出、`printf("%.2f\n", 3.25)`、`bench/toscc`、`bench/input` 做 A/B；`-O` 大小/速度 gating 保持一致。
+6. **验收**：x64 MIR 路径通过全部黄金/运行测试；`.text`/PE 体积和速度不劣于旧路径验收门槛（允许阶段性指标但不得大幅回退）；旧路径移除前至少稳定一轮。
+
+### P3 — RV64 与 AArch64（延后启动）
+
+- RV64：RISC-V 家族参数化 XLEN、GPR64/i64/f64、压缩指令/变长尺寸/分支松弛、与 RV32 共用 ABI/isel 框架。
+- AArch64：独立指令/条件码/csel/寻址模式/ABI，共享 CFG/liveness/RA/槽复用框架，验证跨 ISA 复用边界。
+- 每个目标用 QEMU/模拟器对拍；x64/RV32 回归保持；记录编译耗时和体积。
+
+### P4 — ARM32 / Thumb（进一步延后）
+
+- Thumb-1/Thumb-2（及必要 A32）可变长编码/块布局/分支松弛；条件执行/IT 块、桶形移位、字面量池、AAPCS32。
+- i64/f64、varargs、结构体参数/返回合法化；QEMU/板级对拍。
+- 只有 P2 稳定并完成默认路径评估后才启动 P3/P4。
+
+## 5. Pass 迁移原则
+
+- **Core SSA IR（共享）**：GVN、GCM、use-width、load 转发、known-bits、LICM、LSR 等继续在 core，不依赖寄存器/编码细节。
+- **MachineIR（共享框架）**：copy prop、CSE、DCE、trivial phi、分支/块布局、liveness/RA、栈槽复用；必须先由 verifier 保证 SSA 不变量。
+- **目标相关**：flags/条件码、寻址模式选择、指令合并、目标约束、编码/松弛；通过 OpInfo 描述，不进入共享 pass 的目标判断。
+- 在引入 phi 消除、ABI move、spill 多定义之前，明确切换到基于 def-use/支配的替换策略，或分阶段禁止依赖全局 `replaceReg` 的 pass。
+- 不把文本 peephole 当主要优化层；最终只保留指令编码尾巴。
+
+## 6. 测试与验收矩阵
+
+每个阶段必须通过：
+
+- 包级单测：`src/core/machine`、`src/core/riscv`、`src/core/amd64`、verifier 负例、pass 回归；
+- 运行时对拍：小 C 语料在 x64/RV32（后续 RV64/AArch64/ARM32）执行结果一致，使用模拟器/QEMU/板；
+- 现有回归：`coregolden` 82/82，`src/goc`/`src/core`/`src/goa` 测试通过，`bench/toscc`/`bench/input` 回退需明确记录；
+- 体积门槛：x64 `printf("%.2f\n", 3.25)` 等基线不回退；新后端记录 `.text`；
+- 编译耗时门槛：大函数（`vfmt`/`tf128_fmt`）不得因 MIR/verifier 超时或明显退化；
+- 测试命令：`cd src/core && go test ./...`；`cd src/goc && go test -run 'TestCoreX64|TestCoreGen' .`。
+
+## 7. 主要风险与控制
+
+- **范围膨胀**：P3/P4 明确延后；先 RV32 小闭环 + x64 必选 MIR，再考虑其他架构。
+- **双重后端维护**：x64 旧路径保留为 oracle，设迁移清单和删除条件；不同时维护多套语义不一致的选择逻辑。
+- **目标特性泄漏**：共享 `machine` 通过 OpInfo/TargetInfo 查询语义；目标专用 op/约束留在 ISA 包。
+- **32 位合法化**：i64/浮点/varargs 是 RV32/ARM32 最大工作量，先建合法化接口并用测试锁定。
+- **正确性**：先建立 SSA 单定义/支配/phi 前驱 verifier，再让任何优化 pass 依赖它；每次 pass 变更配负例/回归；共享 pass 必须在 x64/RV32 两目标上验证。
+- **性能/体积回退**：每项改动做旧路径/clang/gcc A/B，不以估计替代实测。
+
+## 8. 立即可执行的下一步
+
+1. 完成 P0 的 `machine` CFG/Dominators/def-use + 强 `Verify`；补 `SimplifyBranches` 宽度和不可达块/phi 清理；修 `lowerSwitch` phi 前驱问题。
+2. 冻结 OpInfo/TargetInfo 最小接口与模块级 Global/符号/外部函数签名，迁移现有 RISC-V 风格 opcode 边界。
+3. 增加 `src/core/cmd/mirtool` 与 verifier/pass 负例测试，确保 x64/RV32 双 MIR 通过强 verifier。
+4. 进入 P1：先实现 RV32 `StackSlot` + ABI + liveness/phi 消除 + RA + 汇编发射，争取先跑通 `bench/toscc` 的纯 32 位整数/指针用例。
