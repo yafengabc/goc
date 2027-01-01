@@ -38,7 +38,12 @@ func AnalyzeDefUse(fn *Function) *DefUse {
 	if fn == nil {
 		return du
 	}
-	for _, p := range fn.Params {
+	for i, p := range fn.Params {
+		if i < len(fn.ParamSlots) && fn.ParamSlots[i] >= 0 {
+			// Parameter was spilled at entry; its incoming value lives in the
+			// stack slot, not in a register value.
+			continue
+		}
 		if _, exists := du.Defs[p]; exists {
 			continue
 		}

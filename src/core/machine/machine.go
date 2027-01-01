@@ -41,14 +41,23 @@ const (
 	OpndReg OpndKind = iota
 	OpndImm
 	OpndSym
+	// OpndSlot refers to a symbolic stack slot (plus byte offset), used for
+	// spill code before frame layout assigns concrete stack offsets.
+	OpndSlot
+	// OpndPhys is a physical register operand produced by phi elimination
+	// after register allocation.
+	OpndPhys
 )
 
-// Operand is a virtual register, immediate, or symbol reference. Offset is
-// meaningful for register operands used as memory addresses (base+offset) and
-// for symbol operands (symbol+offset).
+// Operand is a virtual register, immediate, symbol reference, stack slot or
+// physical register. Offset is meaningful for register operands used as
+// memory addresses (base+offset), symbol operands (symbol+offset) and slot
+// operands (slot+offset).
 type Operand struct {
 	Kind   OpndKind
 	Reg    int
+	Phys   int
+	Slot   int
 	Imm    int64
 	Sym    string
 	Offset int64
@@ -60,6 +69,11 @@ func Imm(v int64) Operand             { return Operand{Kind: OpndImm, Imm: v} }
 func Sym(name string, off int64) Operand {
 	return Operand{Kind: OpndSym, Sym: name, Offset: off}
 }
+func StackOperand(slot int) Operand { return Operand{Kind: OpndSlot, Slot: slot} }
+func StackOff(slot int, off int64) Operand {
+	return Operand{Kind: OpndSlot, Slot: slot, Offset: off}
+}
+func Phys(r int) Operand { return Operand{Kind: OpndPhys, Phys: r} }
 
 func (o Operand) String() string {
 	switch o.Kind {
@@ -75,6 +89,13 @@ func (o Operand) String() string {
 			return fmt.Sprintf("%s%+d", o.Sym, o.Offset)
 		}
 		return o.Sym
+	case OpndSlot:
+		if o.Offset != 0 {
+			return fmt.Sprintf("slot%d%+d", o.Slot, o.Offset)
+		}
+		return fmt.Sprintf("slot%d", o.Slot)
+	case OpndPhys:
+		return fmt.Sprintf("r%d", o.Phys)
 	}
 	return "?"
 }
@@ -262,11 +283,22 @@ type Block struct {
 	Instrs []*Instr
 }
 
+// StackSlot is a symbolic stack object in a machine function. Offset is
+// assigned by target frame layout.
+type StackSlot struct {
+	ID     int
+	Size   int64
+	Align  int64
+	Offset int64
+	VReg   int // optional owner vreg (spill slots)
+}
+
 type Function struct {
 	Name     string
 	Params   []int
 	VRegs    []*VReg
 	Blocks   []*Block
+	Slots    []*StackSlot
 	Entry    int
 	External bool
 	Internal bool
@@ -278,6 +310,10 @@ type Function struct {
 	// checked by the verifier and later lowered by a target ABI.
 	ParamBits []int
 	ParamPtr  []bool
+	// ParamSlots, when non-empty and entry >= 0, says that parameter i was
+	// spilled directly to stack slot ParamSlots[i] at function entry (the
+	// incoming ABI register no longer needs an allocated color).
+	ParamSlots []int
 	// ImportLibrary is an optional link hint for an External declaration.
 	ImportLibrary string
 }
@@ -324,6 +360,19 @@ func (f *Function) NewBlock(name string) *Block {
 	b := &Block{Name: name, Index: len(f.Blocks)}
 	f.Blocks = append(f.Blocks, b)
 	return b
+}
+
+// NewStackSlot adds a symbolic stack slot to the function.
+func (f *Function) NewStackSlot(size, align int64) *StackSlot {
+	if size < 1 {
+		size = 1
+	}
+	if align < 1 {
+		align = 1
+	}
+	s := &StackSlot{ID: len(f.Slots), Size: size, Align: align, VReg: -1}
+	f.Slots = append(f.Slots, s)
+	return s
 }
 
 func (in *Instr) IsTerminator() bool {
