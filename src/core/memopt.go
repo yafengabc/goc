@@ -86,15 +86,40 @@ func memoryRootsMayAlias(aRoot string, aOK bool, bRoot string, bOK bool) bool {
 	return aRoot == bRoot
 }
 
+// memoryZeroGEPBase strips GEPs whose index list is entirely zero: they
+// denote the same address as their base pointer even when the pointer type
+// changes (for example a struct's first field). Local variable addresses are
+// frequently produced as GEP(alloca, 0, ...) in one place and used as the raw
+// alloca in another; canonicalizing them lets store/load forwarding match.
+func memoryZeroGEPBase(v *Value, resolve func(*Value) *Value) *Value {
+	for depth := 0; depth < 8; depth++ {
+		if resolve != nil {
+			v = resolve(v)
+		}
+		if v == nil || v.Def == nil || v.Def.Op != OpGEP || len(v.Def.Args) == 0 {
+			break
+		}
+		zero := true
+		for _, a := range v.Def.Args[1:] {
+			if a == nil || a.Kind != VConstInt || a.Int != 0 {
+				zero = false
+				break
+			}
+		}
+		if !zero {
+			break
+		}
+		v = v.Def.Args[0]
+	}
+	return v
+}
+
 func memoryPtrKey(v *Value, resolve func(*Value) *Value) string {
 	if v == nil {
 		return "<nil>"
 	}
-	typ := ""
-	if v.Type != nil {
-		typ = v.Type.String()
-	}
-	return typ + "|" + simplifyValueKey(v, resolve)
+	v = memoryZeroGEPBase(v, resolve)
+	return simplifyValueKey(v, resolve)
 }
 
 func runMemoryOpt(fn *Function, repl map[*Value]*Value, resolve func(*Value) *Value) bool {

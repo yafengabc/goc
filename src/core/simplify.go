@@ -597,6 +597,14 @@ func runGVN(fn *Function, repl map[*Value]*Value, resolve func(*Value) *Value) b
 				continue
 			}
 			if prev, exists := avail[key]; exists && prev != nil && prev != in.Result {
+				// Keep integer compares local to their block so the x64
+				// backend can still fuse cmp+jcc at each branch. Sharing an
+				// ICmp across blocks forces it to be materialized with
+				// setcc/movzx and is usually larger than recomputing it.
+				if in.Op == OpICmp && prev.Block != nil && in.Result != nil &&
+					in.Result.Block != nil && prev.Block != in.Result.Block {
+					continue
+				}
 				repl[in.Result] = prev
 				changed = true
 				continue
@@ -760,6 +768,10 @@ func simplifyFunction(fn *Function) error {
 			applyRewrites()
 		}
 		if runCFGMemoryOpt(fn, repl, resolve) {
+			changed = true
+			applyRewrites()
+		}
+		if runCFGLoadCSE(fn, repl, resolve) {
 			changed = true
 			applyRewrites()
 		}

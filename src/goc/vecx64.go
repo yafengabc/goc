@@ -480,6 +480,38 @@ type vecConstEntry struct {
 	words [4]uint32
 }
 
+type fConstEntry struct {
+	label string
+	bits  uint64
+	is32  bool
+}
+
+func (g *x64Gen) internF64Const(bits uint64) string {
+	if g.f64Consts == nil {
+		g.f64Consts = map[uint64]string{}
+	}
+	if label, ok := g.f64Consts[bits]; ok {
+		return label
+	}
+	label := fmt.Sprintf("__goc_f64_%s_%d", g.fnPrefix, len(g.fConstList))
+	g.f64Consts[bits] = label
+	g.fConstList = append(g.fConstList, fConstEntry{label: label, bits: bits})
+	return label
+}
+
+func (g *x64Gen) internF32Const(bits uint32) string {
+	if g.f32Consts == nil {
+		g.f32Consts = map[uint32]string{}
+	}
+	if label, ok := g.f32Consts[bits]; ok {
+		return label
+	}
+	label := fmt.Sprintf("__goc_f32_%s_%d", g.fnPrefix, len(g.fConstList))
+	g.f32Consts[bits] = label
+	g.fConstList = append(g.fConstList, fConstEntry{label: label, bits: uint64(bits), is32: true})
+	return label
+}
+
 func (g *x64Gen) internVecConst(words [4]uint32) string {
 	if g.vecConsts == nil {
 		g.vecConsts = map[[4]uint32]string{}
@@ -494,7 +526,7 @@ func (g *x64Gen) internVecConst(words [4]uint32) string {
 }
 
 func (g *x64Gen) emitVecConsts() {
-	if len(g.vecConstList) == 0 {
+	if len(g.vecConstList) == 0 && len(g.fConstList) == 0 {
 		return
 	}
 	g.out.WriteString("\nsection .rdata\n")
@@ -513,6 +545,21 @@ func (g *x64Gen) emitVecConsts() {
 				g.out.WriteString(", ")
 			}
 			fmt.Fprintf(&g.out, "%d", b)
+		}
+		g.out.WriteString("\n")
+	}
+	for _, ent := range g.fConstList {
+		fmt.Fprintf(&g.out, "%s:\n", ent.label)
+		n := 8
+		if ent.is32 {
+			n = 4
+		}
+		g.out.WriteString("\tdb ")
+		for j := 0; j < n; j++ {
+			if j > 0 {
+				g.out.WriteString(", ")
+			}
+			fmt.Fprintf(&g.out, "%d", byte(ent.bits>>(8*j)))
 		}
 		g.out.WriteString("\n")
 	}

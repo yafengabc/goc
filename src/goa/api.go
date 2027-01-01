@@ -18,6 +18,7 @@ import (
 // the compiler binary, so no external goa executable is needed.
 func AssembleSource(src, outPath string, elf bool) (int64, error) {
 	a := NewAssembler()
+	a.autoRelax = true
 	if elf {
 		a.target = targetELF
 	}
@@ -108,6 +109,7 @@ type AssembleOpts struct {
 func AssembleObject(src, outPath string, elf bool, opts AssembleOpts) (int64, error) {
 	libSyms := opts.LibSyms
 	a := NewAssembler()
+	a.autoRelax = true
 	a.staticSyms = opts.InternalSyms
 	if elf {
 		a.target = targetELF
@@ -164,6 +166,7 @@ func AssembleObject(src, outPath string, elf bool, opts AssembleOpts) (int64, er
 // obj may be nil, in which case this is exactly AssembleSource.
 func AssembleWithObject(src string, obj []byte, outPath string, elf bool) (int64, error) {
 	a := NewAssembler()
+	a.autoRelax = true
 	if elf {
 		a.target = targetELF
 	}

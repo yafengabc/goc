@@ -41,6 +41,7 @@ type Operand struct {
 	memWidth   int    // K_MEM: explicit operand width from byte/word/dword/qword prefix (0 = infer)
 	isRip      bool   // K_MEM: true => [rip+sym], false => register-based memory
 	sym        string // K_SYM
+	symLocal   bool   // K_SYM: source spelling started with '.' (function-local label)
 	memSeg     int    // K_MEM: segment override prefix (segNone/segFS/segGS); emitted before REX
 }
 
@@ -89,6 +90,21 @@ type Section struct {
 type symLoc struct {
 	sect int // index into assembler.sections
 	off  int // offset within section
+}
+
+type relaxKey struct {
+	line int // 1-based source line
+	idx  int // jump occurrence on that line
+}
+
+type relaxCand struct {
+	key      relaxKey
+	sect     int
+	start    int    // instruction start offset within sect
+	longLen  int    // encoded length with rel32 (5 for jmp, 6 for jcc)
+	shortLen int    // encoded length with rel8 (always 2)
+	sym      string // qualified target symbol
+	local    bool   // target was spelled as a '.' local label
 }
 
 type Fixup struct {
@@ -162,6 +178,20 @@ type Assembler struct {
 	// `jmp short label` spelling and cleared once that jump is encoded, so
 	// the flag can never leak onto a following instruction.
 	shortNext bool
+	// autoRelax asks Assemble to pick rel8 for plain jmp/jcc instructions
+	// whose local target fits in +/-127 bytes. It is opt-in (the goa API
+	// wrappers enable it) so the assembler-level spelling contract stays
+	// explicit for callers that pin rel32 encodings.
+	autoRelax bool
+	// relaxSet holds the jump occurrences being emitted short in the current
+	// relaxation pass, keyed by source line and per-line occurrence.
+	relaxSet map[relaxKey]bool
+	// curLine/lineJumpIdx identify the jump occurrence currently being encoded.
+	curLine     int
+	lineJumpIdx int
+	// relaxCands records every long jmp/jcc emitted in this pass so Assemble
+	// can decide which ones can be shortened and re-run.
+	relaxCands []relaxCand
 	// Unwind metadata collection (ELF target only). For every function whose
 	// prolog is the canonical `push rbp; mov rbp, rsp; push <callee-saves>;
 	// sub rsp, N`, we record enough to let the Windows gocrun loader register a
@@ -619,6 +649,81 @@ func applyFixup(s *Section, f Fixup, target, sym2, base int) error {
 // ---------------------------------------------------------------------------
 
 func (a *Assembler) Assemble(src string) error {
+	if !a.autoRelax {
+		return a.assembleOnce(src, nil)
+	}
+	short := map[relaxKey]bool{}
+	var last *Assembler
+	for iter := 0; iter < 32; iter++ {
+		b := a.newRelaxPass(short)
+		if err := b.assembleOnce(src, short); err != nil {
+			return err
+		}
+		added := false
+		for _, c := range b.relaxCands {
+			if short[c.key] || !c.local {
+				continue
+			}
+			loc, ok := b.syms[c.sym]
+			if !ok || loc.sect != c.sect {
+				continue
+			}
+			// Current displacement is measured from the end of the rel32
+			// instruction. Switching this instruction to rel8 shortens it by
+			// longLen-shortLen: a forward target moves left with it (disp
+			// unchanged), a backward target stays put while the next-IP moves
+			// left (disp moves toward zero by that delta).
+			disp := loc.off - (c.start + c.longLen)
+			if loc.off <= c.start {
+				disp += c.longLen - c.shortLen
+			}
+			if disp < -128 || disp > 127 {
+				continue
+			}
+			short[c.key] = true
+			added = true
+		}
+		last = b
+		if !added {
+			break
+		}
+	}
+	if last == nil {
+		return fmt.Errorf("assembler: jump relaxation produced no pass")
+	}
+	*a = *last
+	return nil
+}
+
+// newRelaxPass returns a fresh assembler carrying the configuration fields a
+// caller may have set before Assemble, with all emitted state reset for one
+// relaxation attempt.
+func (a *Assembler) newRelaxPass(short map[relaxKey]bool) *Assembler {
+	b := NewAssembler()
+	b.target = a.target
+	b.staticSyms = a.staticSyms
+	b.libSyms = a.libSyms
+	b.attMode = a.attMode
+	b.attAlias = a.attAlias
+	b.subsystem = a.subsystem
+	b.entry = a.entry
+	b.pdataRVA = a.pdataRVA
+	b.pdataSize = a.pdataSize
+	b.autoRelax = true
+	b.relaxSet = short
+	return b
+}
+
+func (a *Assembler) recordRelaxCand(key relaxKey, start, longLen, shortLen int, sym string, local bool) {
+	if !a.autoRelax || a.curLine <= 0 {
+		return
+	}
+	a.relaxCands = append(a.relaxCands, relaxCand{
+		key: key, sect: a.cur, start: start, longLen: longLen, shortLen: shortLen, sym: sym, local: local,
+	})
+}
+
+func (a *Assembler) assembleOnce(src string, short map[relaxKey]bool) error {
 	lines := strings.Split(src, "\n")
 
 	// Pass 1: collect externs so `call` knows what is external.
@@ -641,7 +746,10 @@ func (a *Assembler) Assemble(src string) error {
 	}
 
 	// Pass 2: emit.
-	for _, ln := range lines {
+	a.relaxSet = short
+	for i, ln := range lines {
+		a.curLine = i + 1
+		a.lineJumpIdx = 0
 		ln = stripComment(ln)
 		if err := a.processLine(ln); err != nil {
 			return err
@@ -1111,7 +1219,7 @@ func (a *Assembler) parseOperand(tok string) (Operand, error) {
 		}
 		return Operand{kind: K_IMM, imm: v}, nil
 	}
-	return Operand{kind: K_SYM, sym: a.qualify(tok)}, nil
+	return Operand{kind: K_SYM, sym: a.qualify(tok), symLocal: isLocalLabel(tok)}, nil
 }
 
 // ---- memory operand parsing (SIB: [base+index*scale+disp]) ----------------
@@ -2310,7 +2418,10 @@ func (a *Assembler) encodeJmp(ops []Operand, ln string) error {
 	}
 	o := ops[0]
 	if o.kind == K_SYM {
-		if a.shortNext {
+		jidx := a.lineJumpIdx
+		a.lineJumpIdx++
+		start := a.curOff()
+		if a.shortNext || (a.autoRelax && a.relaxSet[relaxKey{a.curLine, jidx}]) {
 			a.emitByte(0xEB) // jmp rel8
 			off := a.curOff()
 			a.emitByte(0)
@@ -2321,6 +2432,7 @@ func (a *Assembler) encodeJmp(ops []Operand, ln string) error {
 		off := a.curOff()
 		a.emitInt32(0)
 		a.fixup(off, o.sym)
+		a.recordRelaxCand(relaxKey{a.curLine, jidx}, start, 5, 2, o.sym, o.symLocal)
 		return nil
 	}
 	if o.kind == K_REG || o.kind == K_MEM {
@@ -2338,7 +2450,10 @@ func (a *Assembler) encodeCond(cc int, ops []Operand, ln string) error {
 	if len(ops) != 1 || ops[0].kind != K_SYM {
 		return fmt.Errorf("conditional jump needs one label: %q", ln)
 	}
-	if a.shortNext {
+	jidx := a.lineJumpIdx
+	a.lineJumpIdx++
+	start := a.curOff()
+	if a.shortNext || (a.autoRelax && a.relaxSet[relaxKey{a.curLine, jidx}]) {
 		a.emitByte(byte(0x70 + cc))
 		off := a.curOff()
 		a.emitByte(0)
@@ -2350,6 +2465,7 @@ func (a *Assembler) encodeCond(cc int, ops []Operand, ln string) error {
 	off := a.curOff()
 	a.emitInt32(0)
 	a.fixup(off, ops[0].sym)
+	a.recordRelaxCand(relaxKey{a.curLine, jidx}, start, 6, 2, ops[0].sym, ops[0].symLocal)
 	return nil
 }
 

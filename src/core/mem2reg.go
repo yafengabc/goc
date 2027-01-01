@@ -18,7 +18,7 @@ func PromoteAllocas(m *Module) error {
 		if fn.External {
 			continue
 		}
-		if err := promoteFunctionAllocas(fn); err != nil {
+		if err := promoteFunctionAllocas(fn, m.Target); err != nil {
 			return fmt.Errorf("func @%s: %w", fn.Name, err)
 		}
 	}
@@ -29,33 +29,40 @@ func PromoteAllocas(m *Module) error {
 }
 
 type mem2regState struct {
-	fn       *Function
-	cfg      *CFG
-	dt       *DominatorTree
-	df       map[*Block][]*Block
-	allocas  map[*Instr]*Value // promoted alloca instr -> result value
-	byValue  map[*Value]*Instr // result value -> alloca instr
-	order    []*Instr          // promoted allocas in deterministic order
-	phiAt    map[*Block]map[*Instr]*Instr
-	repl     map[*Value]*Value
-	removedI map[*Instr]bool
-	removedV map[*Value]bool
-	cur      map[*Instr]*Value
+	fn      *Function
+	cfg     *CFG
+	dt      *DominatorTree
+	df      map[*Block][]*Block
+	allocas map[*Instr]*Value // promoted alloca instr -> result value
+	byValue map[*Value]*Instr // result value -> alloca instr
+	// aliasRoot maps a pointer value that is exactly an alloca address or a
+	// same-sized pointer bitcast chain over it back to the alloca instruction.
+	// This lets scalar type-punning locals (e.g. *(u64*)&d) promote to SSA too.
+	aliasRoot   map[*Value]*Instr
+	aliasInstrs map[*Instr]bool
+	order       []*Instr // promoted allocas in deterministic order
+	phiAt       map[*Block]map[*Instr]*Instr
+	repl        map[*Value]*Value
+	removedI    map[*Instr]bool
+	removedV    map[*Value]bool
+	cur         map[*Instr]*Value
 }
 
-func promoteFunctionAllocas(fn *Function) error {
+func promoteFunctionAllocas(fn *Function, ti *TargetInfo) error {
 	cfg := BuildCFG(fn)
 	dt := Dominators(fn, cfg)
 	df := DominanceFrontiers(fn, cfg, dt)
 	st := &mem2regState{
 		fn: fn, cfg: cfg, dt: dt, df: df,
-		allocas:  map[*Instr]*Value{},
-		byValue:  map[*Value]*Instr{},
-		phiAt:    map[*Block]map[*Instr]*Instr{},
-		repl:     map[*Value]*Value{},
-		removedI: map[*Instr]bool{},
-		removedV: map[*Value]bool{},
-		cur:      map[*Instr]*Value{},
+		allocas:     map[*Instr]*Value{},
+		byValue:     map[*Value]*Instr{},
+		aliasRoot:   map[*Value]*Instr{},
+		aliasInstrs: map[*Instr]bool{},
+		phiAt:       map[*Block]map[*Instr]*Instr{},
+		repl:        map[*Value]*Value{},
+		removedI:    map[*Instr]bool{},
+		removedV:    map[*Value]bool{},
+		cur:         map[*Instr]*Value{},
 	}
 
 	// Collect scalar/pointer candidates in deterministic program order.
@@ -70,23 +77,58 @@ func promoteFunctionAllocas(fn *Function) error {
 			}
 			st.allocas[in] = in.Result
 			st.byValue[in.Result] = in
+			st.aliasRoot[in.Result] = in
 			order = append(order, in)
 		}
 	}
 	if len(order) == 0 {
 		return nil
 	}
+	if ti == nil {
+		ti = X86_64Windows()
+	}
+	// Propagate same-sized pointer bitcasts as aliases of the alloca address.
+	// Only non-volatile accesses through these aliases are promoted; any other
+	// use is caught by the escape scan below.
+	for iter := 0; iter < len(fn.Values)+2; iter++ {
+		changed := false
+		for _, b := range fn.Blocks {
+			for _, in := range b.Instrs {
+				if in == nil || in.Op != OpBitCast || in.Result == nil || len(in.Args) != 1 || in.Args[0] == nil {
+					continue
+				}
+				root := st.aliasRoot[in.Args[0]]
+				if root == nil || st.aliasInstrs[in] {
+					continue
+				}
+				srcT, dstT := in.Args[0].Type, in.Result.Type
+				if srcT == nil || dstT == nil || !srcT.IsPtr() || !dstT.IsPtr() {
+					continue
+				}
+				sa, errA := ti.SizeOf(srcT.Elem)
+				sb, errB := ti.SizeOf(dstT.Elem)
+				if errA != nil || errB != nil || sa != sb || sa <= 0 {
+					continue
+				}
+				st.aliasRoot[in.Result] = root
+				st.aliasInstrs[in] = true
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
 
 	// A candidate is promotable only if every use of its address is a direct,
-	// non-volatile load/store pointer operand. Anything else (GEP, call,
-	// phi, stored value, return, ...) escapes the address and keeps it in
-	// memory. Scan all operands, including phi incoming values.
+	// non-volatile load/store pointer operand (possibly through an alias
+	// bitcast). Anything else escapes the address and keeps it in memory.
 	bad := map[*Instr]bool{}
 	markBad := func(v *Value) {
 		if v == nil {
 			return
 		}
-		if ai, ok := st.byValue[v]; ok {
+		if ai, ok := st.aliasRoot[v]; ok {
 			bad[ai] = true
 		}
 	}
@@ -101,18 +143,38 @@ func promoteFunctionAllocas(fn *Function) error {
 					for _, a := range in.Args[1:] {
 						markBad(a)
 					}
+					if st.aliasRoot[in.Args[0]] != nil && !in.Volatile {
+						ai := st.aliasRoot[in.Args[0]]
+						if in.Result != nil && !samePromotedWidth(ti, ai.AllocType, in.Result.Type) {
+							bad[ai] = true
+						}
+					}
 				}
 			case OpStore:
 				if len(in.Args) == 2 {
 					if in.Volatile {
 						markBad(in.Args[0])
 					}
-					// Storing the alloca's own address as a value escapes it.
+					// Storing the alloca's own address (or an alias) as a value
+					// escapes it.
 					markBad(in.Args[1])
+					if st.aliasRoot[in.Args[0]] != nil && !in.Volatile {
+						ai := st.aliasRoot[in.Args[0]]
+						if !samePromotedWidth(ti, ai.AllocType, in.Args[1].Type) {
+							bad[ai] = true
+						}
+					}
 				} else {
 					for _, a := range in.Args {
 						markBad(a)
 					}
+				}
+			case OpBitCast:
+				if in.Result != nil && st.aliasRoot[in.Result] != nil && st.aliasInstrs[in] {
+					continue
+				}
+				for _, a := range in.Args {
+					markBad(a)
 				}
 			default:
 				for _, a := range in.Args {
@@ -141,25 +203,38 @@ func promoteFunctionAllocas(fn *Function) error {
 	if len(order) == 0 {
 		return nil
 	}
+	liveRoot := map[*Instr]bool{}
+	for _, ai := range order {
+		liveRoot[ai] = true
+	}
+	for v, ai := range st.aliasRoot {
+		if !liveRoot[ai] {
+			delete(st.aliasRoot, v)
+		}
+	}
+	for in := range st.aliasInstrs {
+		if in.Result == nil || st.aliasRoot[in.Result] == nil {
+			delete(st.aliasInstrs, in)
+		}
+	}
 
 	// Compute iterated dominance frontiers of store blocks for each alloca and
 	// create empty phis. New phis are collected per block so their final order
 	// follows deterministic alloca order.
 	newPhis := map[*Block][]*Instr{}
 	for _, ai := range order {
-		av := st.allocas[ai]
 		var defBlocks []*Block
 		seenDef := map[*Block]bool{}
 		hasLoad := false
 		for _, b := range fn.Blocks {
 			for _, in := range b.Instrs {
-				if in.Op == OpStore && len(in.Args) == 2 && in.Args[0] == av {
+				if in.Op == OpStore && len(in.Args) == 2 && st.addrAlloca(in.Args[0]) == ai {
 					if !seenDef[b] {
 						seenDef[b] = true
 						defBlocks = append(defBlocks, b)
 					}
 				}
-				if in.Op == OpLoad && len(in.Args) == 1 && in.Args[0] == av {
+				if in.Op == OpLoad && len(in.Args) == 1 && st.addrAlloca(in.Args[0]) == ai {
 					hasLoad = true
 				}
 			}
@@ -268,6 +343,12 @@ func promoteFunctionAllocas(fn *Function) error {
 		removedInstrs[ai] = true
 		st.removedV[st.allocas[ai]] = true
 	}
+	for in := range st.aliasInstrs {
+		removedInstrs[in] = true
+		if in.Result != nil {
+			st.removedV[in.Result] = true
+		}
+	}
 	for _, b := range fn.Blocks {
 		out := b.Instrs[:0]
 		for _, in := range b.Instrs {
@@ -299,6 +380,25 @@ func (st *mem2regState) resolve(v *Value) *Value {
 	return v
 }
 
+func (st *mem2regState) addrAlloca(v *Value) *Instr {
+	if v == nil {
+		return nil
+	}
+	return st.aliasRoot[v]
+}
+
+func samePromotedWidth(ti *TargetInfo, a, b *Type) bool {
+	if ti == nil || a == nil || b == nil {
+		return false
+	}
+	if !(b.IsInt() || b.IsPtr() || b.IsFloat()) {
+		return false
+	}
+	sa, errA := ti.SizeOf(a)
+	sb, errB := ti.SizeOf(b)
+	return errA == nil && errB == nil && sa == sb && sa > 0
+}
+
 func (st *mem2regState) rename(b *Block, children map[*Block][]*Block) {
 	if b == nil {
 		return
@@ -316,16 +416,37 @@ func (st *mem2regState) rename(b *Block, children map[*Block][]*Block) {
 	var kept []*Instr
 	for _, in := range b.Instrs {
 		if in.Op == OpLoad && len(in.Args) == 1 && in.Result != nil {
-			if ai := st.byValue[in.Args[0]]; ai != nil && st.allocas[ai] == in.Args[0] {
-				st.repl[in.Result] = st.resolve(st.cur[ai])
+			if ai := st.addrAlloca(in.Args[0]); ai != nil {
+				cur := st.resolve(st.cur[ai])
+				if cur != nil && cur.Type != nil && in.Result.Type != nil && !cur.Type.Equal(in.Result.Type) {
+					nv := st.fn.newValue(VReg, in.Result.Type, "")
+					nv.Owner = st.fn
+					nv.Block = b
+					bc := &Instr{Op: OpBitCast, Args: []*Value{cur}, Result: nv}
+					nv.Def = bc
+					kept = append(kept, bc)
+					cur = nv
+				}
+				st.repl[in.Result] = cur
 				st.removedI[in] = true
 				st.removedV[in.Result] = true
 				continue
 			}
 		}
 		if in.Op == OpStore && len(in.Args) == 2 {
-			if ai := st.byValue[in.Args[0]]; ai != nil && st.allocas[ai] == in.Args[0] {
-				st.cur[ai] = st.resolve(in.Args[1])
+			if ai := st.addrAlloca(in.Args[0]); ai != nil {
+				v := st.resolve(in.Args[1])
+				canon := ai.AllocType
+				if v != nil && v.Type != nil && canon != nil && !v.Type.Equal(canon) {
+					nv := st.fn.newValue(VReg, canon, "")
+					nv.Owner = st.fn
+					nv.Block = b
+					bc := &Instr{Op: OpBitCast, Args: []*Value{v}, Result: nv}
+					nv.Def = bc
+					kept = append(kept, bc)
+					v = nv
+				}
+				st.cur[ai] = v
 				st.removedI[in] = true
 				continue
 			}
