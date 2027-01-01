@@ -669,6 +669,10 @@ func (g *x64Gen) prepareFrame(fn *core.Function) error {
 		align int
 		uses  int
 	}
+	// CFG liveness for spill-slot coalescing. Two scalar spill slots whose
+	// live-block sets are disjoint may share storage. Local array allocas
+	// remain separate objects.
+	liveBlocks := spillValueLiveBlocks(fn)
 	var frameItems []frameItem
 	for _, v := range fn.Values {
 		if v.Kind == core.VReg || v.Kind == core.VParam {
@@ -735,7 +739,48 @@ func (g *x64Gen) prepareFrame(fn *core.Function) error {
 		uj := frameItems[j].uses * 8 / slotsOf8(frameItems[j].size)
 		return ui > uj
 	})
+	type scalarSlot struct {
+		off  int
+		live []uint64
+	}
+	words := (len(fn.Blocks) + 63) / 64
+	if words < 1 {
+		words = 1
+	}
+	var scalarSlots []*scalarSlot
 	for _, it := range frameItems {
+		if it.v != nil && it.size == 8 && it.align <= 8 {
+			if live, ok := liveBlocks[it.v]; ok && len(live) == words {
+				placed := false
+				for _, ss := range scalarSlots {
+					conflict := false
+					for w := 0; w < words; w++ {
+						if live[w]&ss.live[w] != 0 {
+							conflict = true
+							break
+						}
+					}
+					if !conflict {
+						for w := 0; w < words; w++ {
+							ss.live[w] |= live[w]
+						}
+						g.slots[it.v] = ss.off
+						placed = true
+						break
+					}
+				}
+				if placed {
+					continue
+				}
+				used = roundUpInt(used, 8)
+				used += 8
+				slot := &scalarSlot{off: -used, live: make([]uint64, words)}
+				copy(slot.live, live)
+				scalarSlots = append(scalarSlots, slot)
+				g.slots[it.v] = slot.off
+				continue
+			}
+		}
 		used = roundUpInt(used, it.align)
 		used += it.size
 		if it.v != nil {
@@ -759,6 +804,182 @@ func (g *x64Gen) prepareFrame(fn *core.Function) error {
 		return fmt.Errorf("function frame too large: %d", g.frame)
 	}
 	return nil
+}
+
+// spillValueLiveBlocks computes, for every SSA value, the set of basic blocks
+// in which it is live (including its definition and use blocks). It is used
+// only for conservative stack-slot sharing in prepareFrame.
+func spillValueLiveBlocks(fn *core.Function) map[*core.Value][]uint64 {
+	if fn == nil || len(fn.Blocks) == 0 {
+		return nil
+	}
+	vals := make([]*core.Value, 0, len(fn.Values)+len(fn.Params))
+	id := map[*core.Value]int{}
+	add := func(v *core.Value) {
+		if v == nil || (v.Kind != core.VReg && v.Kind != core.VParam) {
+			return
+		}
+		if _, ok := id[v]; !ok {
+			id[v] = len(vals)
+			vals = append(vals, v)
+		}
+	}
+	for _, v := range fn.Values {
+		add(v)
+	}
+	for _, p := range fn.Params {
+		add(p)
+	}
+	n := len(vals)
+	nb := len(fn.Blocks)
+	if n == 0 || nb == 0 {
+		return nil
+	}
+	wordsV := (n + 63) / 64
+	use := make([][]uint64, nb)
+	def := make([][]uint64, nb)
+	for i := range use {
+		use[i] = make([]uint64, wordsV)
+		def[i] = make([]uint64, wordsV)
+	}
+	setBit := func(bits []uint64, i int) {
+		if i >= 0 && i>>6 < len(bits) {
+			bits[i>>6] |= uint64(1) << uint(i&63)
+		}
+	}
+	bpos := map[*core.Block]int{}
+	for i, b := range fn.Blocks {
+		if b != nil {
+			bpos[b] = i
+		}
+	}
+	for bi, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in == nil {
+				continue
+			}
+			if in.Result != nil {
+				if vi, ok := id[in.Result]; ok {
+					setBit(def[bi], vi)
+				}
+			}
+			if in.Op == core.OpPhi {
+				continue
+			}
+			for _, a := range in.Args {
+				if vi, ok := id[a]; ok {
+					setBit(use[bi], vi)
+				}
+			}
+			if vi, ok := id[in.Indirect]; ok {
+				setBit(use[bi], vi)
+			}
+		}
+	}
+	cfg := core.BuildCFG(fn)
+	for bi, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, s := range cfg.Succs[b] {
+			if s == nil {
+				continue
+			}
+			for _, in := range s.Instrs {
+				if in == nil || in.Op != core.OpPhi {
+					break
+				}
+				for _, inc := range in.Incoming {
+					if inc.Block != b || inc.Value == nil {
+						continue
+					}
+					if vi, ok := id[inc.Value]; ok {
+						setBit(use[bi], vi)
+					}
+				}
+			}
+		}
+	}
+	liveIn := make([][]uint64, nb)
+	liveOut := make([][]uint64, nb)
+	for i := range liveIn {
+		liveIn[i] = make([]uint64, wordsV)
+		liveOut[i] = make([]uint64, wordsV)
+	}
+	for iter := 0; iter < n+2; iter++ {
+		changed := false
+		for bi := nb - 1; bi >= 0; bi-- {
+			out := liveOut[bi]
+			for w := range out {
+				out[w] = 0
+			}
+			b := fn.Blocks[bi]
+			if b == nil {
+				continue
+			}
+			for _, s := range cfg.Succs[b] {
+				si, ok := bpos[s]
+				if !ok {
+					continue
+				}
+				for w := range out {
+					out[w] |= liveIn[si][w]
+				}
+			}
+			in := liveIn[bi]
+			for w := 0; w < wordsV; w++ {
+				nv := use[bi][w] | (out[w] &^ def[bi][w])
+				if nv != in[w] {
+					in[w] = nv
+					changed = true
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	wordsB := (nb + 63) / 64
+	res := make(map[*core.Value][]uint64, n)
+	for _, v := range vals {
+		res[v] = make([]uint64, wordsB)
+	}
+	mark := func(v *core.Value, bi int) {
+		if v == nil || bi < 0 || bi >= nb {
+			return
+		}
+		if bits, ok := res[v]; ok {
+			bits[bi>>6] |= uint64(1) << uint(bi&63)
+		}
+	}
+	markBits := func(bits []uint64, bi int) {
+		for vi, v := range vals {
+			if bits[vi>>6]&(uint64(1)<<uint(vi&63)) != 0 {
+				mark(v, bi)
+			}
+		}
+	}
+	for bi, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		markBits(use[bi], bi)
+		markBits(def[bi], bi)
+		markBits(liveIn[bi], bi)
+		markBits(liveOut[bi], bi)
+		for _, in := range b.Instrs {
+			if in == nil || in.Op != core.OpPhi {
+				continue
+			}
+			for _, inc := range in.Incoming {
+				mark(inc.Value, bi)
+			}
+		}
+	}
+	return res
 }
 
 func isCalleeSavedGPR(r string) bool {
