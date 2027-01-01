@@ -102,6 +102,10 @@ type CG struct {
 	globals   map[string]bool           // names of program-level (global/static) variables
 	globalLab map[string]string         // name -> .data label for a global variable
 	globalTyp map[string]*frontend.Type // name -> declared type of a global variable
+	// externGlobals marks declaration-only extern globals supplied by another
+	// object file (the bare C symbol, not a goc G_-prefixed slot). They use the
+	// C ABI's object width for stores instead of goc's 8-byte internal slot.
+	externGlobals map[string]bool
 	// Static locals: a "static int x;" inside a function gets a unique .data
 	// label (collision-free even when two functions name their static "x") and
 	// persists across calls. c.staticVars maps the source name to that label
@@ -3464,27 +3468,28 @@ func Gen(prog *frontend.Program, linux bool, opt int, winGUI bool) (string, erro
 // two from reaching different conclusions about the same program.
 func newCGFor(prog *frontend.Program, linux bool, opt int) *CG {
 	return &CG{
-		strLab:       map[*frontend.StrLit]string{},
-		doubleLab:    map[float64]string{},
-		varEnts:      map[int]varInfo{},
-		scopes:       nil,
-		declUID:      map[*frontend.DeclStmt]int{},
-		clOff:        map[*frontend.CompoundLit]int{},
-		funcs:        map[string]bool{},
-		funcDefs:     map[string]*frontend.FuncDecl{},
-		calls:        map[string]bool{},
-		need:         map[string]bool{},
-		globals:      map[string]bool{},
-		globalLab:    map[string]string{},
-		globalTyp:    map[string]*frontend.Type{},
-		staticVars:   map[string]string{},
-		tlsVars:      map[string]*tlsVarInfo{},
-		tlsList:      nil,
-		libEmitted:   map[string]bool{},
-		libGlobNames: map[string]bool{},
-		libGlobUsed:  map[string]bool{},
-		linux:        linux,
-		opt:          opt,
+		strLab:        map[*frontend.StrLit]string{},
+		doubleLab:     map[float64]string{},
+		varEnts:       map[int]varInfo{},
+		scopes:        nil,
+		declUID:       map[*frontend.DeclStmt]int{},
+		clOff:         map[*frontend.CompoundLit]int{},
+		funcs:         map[string]bool{},
+		funcDefs:      map[string]*frontend.FuncDecl{},
+		calls:         map[string]bool{},
+		need:          map[string]bool{},
+		globals:       map[string]bool{},
+		globalLab:     map[string]string{},
+		globalTyp:     map[string]*frontend.Type{},
+		externGlobals: map[string]bool{},
+		staticVars:    map[string]string{},
+		tlsVars:       map[string]*tlsVarInfo{},
+		tlsList:       nil,
+		libEmitted:    map[string]bool{},
+		libGlobNames:  map[string]bool{},
+		libGlobUsed:   map[string]bool{},
+		linux:         linux,
+		opt:           opt,
 	}
 }
 
@@ -3605,12 +3610,33 @@ func genOptsCG(prog *frontend.Program, cfg genConfig) (string, *CG, error) {
 		stem := strings.TrimSuffix(filepath.Base(cfg.unit), filepath.Ext(cfg.unit))
 		c.staticPrefix = "U_" + sanitizeLabel(stem) + "_"
 	}
+	definedGlobals := map[string]bool{}
+	for _, g := range prog.Globals {
+		if g != nil && g.Storage != "extern" {
+			definedGlobals[g.Name] = true
+		}
+	}
 	for _, g := range prog.Globals {
 		if g.IsTLS {
 			// Thread-local global: lay it out in the .tls section, not .data.
 			off := c.tlsPlace(g.Typ)
 			c.tlsVars[g.Name] = &tlsVarInfo{off: off, lab: "TL_" + g.Name, typ: g.Typ}
 			c.tlsList = append(c.tlsList, g)
+			c.globalTyp[g.Name] = g.Typ
+			continue
+		}
+		if g.Storage == "extern" {
+			if definedGlobals[g.Name] {
+				// The same program also defines this object; the definition
+				// below owns the label.
+				continue
+			}
+			// Declaration-only global: refer to the external object's real C
+			// symbol (no G_ prefix), and leave its definition to another
+			// object file. link.Emit skips emitting storage for this entry.
+			c.globals[g.Name] = true
+			c.externGlobals[g.Name] = true
+			c.globalLab[g.Name] = g.Name
 			c.globalTyp[g.Name] = g.Typ
 			continue
 		}
@@ -5822,7 +5848,7 @@ func (c *CG) genFunc(f *frontend.FuncDecl) error {
 	// integer argument register (RCX on Win64, RDI on SysV). Every user
 	// parameter therefore shifts one register slot to the right; regShift
 	// captures that offset and regCap is the user-parameter register count.
-	isSret := isAgg(f.Ret)
+	isSret := isAgg(f.Ret) && !c.directRecord(f.Ret)
 	regShift := 0
 	if isSret {
 		regShift = 1
@@ -6115,10 +6141,11 @@ func (c *CG) genFunc(f *frontend.FuncDecl) error {
 	//   Win : [rbp+16+8*(i+regShift)]  ([rbp+16+8k] maps to caller [rsp+8k])
 	//   SysV: [rbp+16+8*(i-regCap)]    (caller placed stack arg j at [rsp+8j])
 	type paramCopy struct {
-		name   string
-		typ    *frontend.Type
-		srcReg string // incoming hidden-pointer register ("" = on the stack)
-		srcOff int    // incoming hidden-pointer rbp offset (stack params)
+		name    string
+		typ     *frontend.Type
+		srcReg  string // incoming hidden-pointer or by-value register ("" = on the stack)
+		srcOff  int    // incoming hidden-pointer or by-value rbp offset (stack params)
+		byValue bool   // Win64 small struct/union passed in raw low bytes of a GP slot
 	}
 	var paramCopies []paramCopy
 	aggSlotBytes := func(pt *frontend.Type) int {
@@ -6152,7 +6179,7 @@ func (c *CG) genFunc(f *frontend.FuncDecl) error {
 		}
 		localBytes += aggSlotBytes(pt)
 		c.varEnts[paramUIDs[i]] = varInfo{off: -(regArea + localBytes), typ: pt, ptr: c.ptrCapable[p]}
-		pc := paramCopy{name: p, typ: pt}
+		pc := paramCopy{name: p, typ: pt, byValue: c.directRecord(pt)}
 		if i < regCap {
 			pc.srcReg = argRegs[i+regShift]
 		} else if c.linux {
@@ -6419,9 +6446,27 @@ func (c *CG) genFunc(f *frontend.FuncDecl) error {
 		}
 		c.emit("mov [rbp%+d], %s", vi.off, argRegs[i+regShift])
 	}
-	// Copy aggregate parameters out of their caller-owned hidden pointers
-	// into the local slots reserved above.
+	// Copy aggregate parameters into the local slots reserved above. Win64
+	// small structs arrive by value in a GP register (or stack slot); larger
+	// aggregates (and _BitInt/long double) arrive as a pointer to the caller's
+	// bytes. Do the direct register moves first so no pointer-copy helper can
+	// clobber a later incoming argument register.
 	for _, pc := range paramCopies {
+		if !pc.byValue {
+			continue
+		}
+		vi, _ := c.lookupVar(pc.name)
+		if pc.srcReg != "" {
+			c.emit("mov [rbp%+d], %s", vi.off, pc.srcReg)
+		} else {
+			c.emit("mov rax, [rbp%+d]", pc.srcOff)
+			c.emit("mov [rbp%+d], rax", vi.off)
+		}
+	}
+	for _, pc := range paramCopies {
+		if pc.byValue {
+			continue
+		}
 		vi, _ := c.lookupVar(pc.name)
 		if pc.srcReg != "" {
 			c.emit("mov r10, %s", pc.srcReg)
@@ -6996,11 +7041,27 @@ func (c *CG) genStmt(s frontend.Stmt) error {
 		c.releaseResBig()
 	case *frontend.ReturnStmt:
 		if isAgg(c.curRet) {
-			// Struct/union/_BitInt return: copy the value through the hidden
-			// result pointer into the caller's buffer. rax is never used.
 			if n.E == nil {
 				return fmt.Errorf("missing return value in function returning %s", c.curRet.String())
 			}
+			if c.directRecord(c.curRet) {
+				// Win64 small struct/union return: raw low bytes go back in rax.
+				et := c.exprType(n.E)
+				if et == nil {
+					et = c.curRet
+				}
+				if err := c.structSrcAddr(n.E, et); err != nil {
+					return err
+				}
+				c.loadRawAgg("r10", c.curRet.Size)
+				c.releaseResStruct()
+				c.releaseResBig()
+				c.growFrameForTemps()
+				c.emitEpilogue()
+				return nil
+			}
+			// Struct/union/_BitInt return: copy the value through the hidden
+			// result pointer into the caller's buffer. rax is never used.
 			et := c.exprType(n.E)
 			if frontend.IsBig(c.curRet) && !frontend.IsBig(et) {
 				// scalar return value for a _BitInt function
@@ -9139,6 +9200,49 @@ func isAgg(t *frontend.Type) bool {
 	return link.IsAgg(t)
 }
 
+// isRecord reports whether t is a C struct or union (not the other by-address
+// types, _BitInt and long double, which have no Win64 aggregate-interop ABI).
+func isRecord(t *frontend.Type) bool {
+	return t != nil && (t.Kind == frontend.KStruct || t.Kind == frontend.KUnion)
+}
+
+// win64DirectRecord reports whether a struct/union is passed and returned by
+// value in a single general-purpose register under the Windows x64 ABI: sizes
+// 1, 2, 4 and 8 bytes. Other sizes travel by pointer (and returns >8 bytes via
+// a hidden sret pointer).
+func win64DirectRecord(t *frontend.Type) bool {
+	if !isRecord(t) {
+		return false
+	}
+	switch t.Size {
+	case 1, 2, 4, 8:
+		return true
+	}
+	return false
+}
+
+// directRecord is the target-aware form of win64DirectRecord. Linux/SysV
+// aggregate classification is not modelled here yet, so its existing internal
+// pointer convention stays untouched.
+func (c *CG) directRecord(t *frontend.Type) bool {
+	return !c.linux && win64DirectRecord(t)
+}
+
+// loadRawAgg loads the low size bytes of the object at [addr] into rax, using
+// only a width-safe load (a 1-byte struct must not read adjacent memory).
+func (c *CG) loadRawAgg(addr string, size int) {
+	switch size {
+	case 1:
+		c.emit("movzx eax, byte [%s]", addr)
+	case 2:
+		c.emit("movzx eax, word [%s]", addr)
+	case 4:
+		c.emit("mov eax, [%s]", addr)
+	default:
+		c.emit("mov rax, [%s]", addr)
+	}
+}
+
 // regCapable reports whether a value of type t may live in a callee-save GPR
 // rather than a frame slot: integer-class scalars only. Floating values ride
 // in XMM registers, arrays and aggregates own contiguous storage, and a
@@ -9686,8 +9790,16 @@ func (c *CG) lvalueWidth(e frontend.Expr) int {
 			return 8
 		}
 		if c.globals[id.Name] {
-			// A float global occupies 4 bytes in .data (emitted as four db
-			// values); everything else is a quad.
+			if c.externGlobals[id.Name] {
+				// A declaration-only global lives in another C object and has
+				// that ABI's exact width (int/float 4, short 2, char 1, ...).
+				if gt := c.globalTyp[id.Name]; gt != nil {
+					return c.typeWidth(gt)
+				}
+				return 4
+			}
+			// A goc-defined float global occupies 4 bytes in .data (emitted as
+			// four db values); everything else is a goc quad slot.
 			if gt := c.globalTyp[id.Name]; gt != nil && gt.Kind == frontend.KFloat {
 				return 4
 			}
@@ -10892,9 +11004,14 @@ func (c *CG) genCall(name string, fnExpr frontend.Expr, ft *frontend.Type, args 
 			varargs = variadicFn(name)
 		}
 	}
+	directRet := c.directRecord(retT)
 	sretSz := 0
-	if isAgg(retT) {
+	if isAgg(retT) && !directRet {
 		sretSz = retT.Size
+	}
+	resultSz := sretSz
+	if directRet {
+		resultSz = retT.Size
 	}
 	regShift := 0
 	if sretSz > 0 {
@@ -10948,8 +11065,8 @@ func (c *CG) genCall(name string, fnExpr frontend.Expr, ft *frontend.Type, args 
 	// argument may itself nest calls) and is consumed by the caller
 	// afterwards (decl / assignment / return / argument position).
 	resK, resSl := 0, 0
-	if sretSz > 0 {
-		resSl = (sretSz + 7) / 8
+	if resultSz > 0 {
+		resSl = (resultSz + 7) / 8
 		resK = c.tmpDepth + 1
 		c.tmpDepth += resSl
 	}
@@ -11072,9 +11189,10 @@ func (c *CG) genCall(name string, fnExpr frontend.Expr, ft *frontend.Type, args 
 			consumed++
 			continue
 		}
-		// Struct/union arguments are passed by hidden pointer: evaluate the
-		// ADDRESS of the value into r10 and spill that address into one GP
-		// slot (the callee copies the bytes into its own local slot).
+		// Struct/union arguments: on Win64 a 1/2/4/8-byte record travels by value
+		// in one GP slot; anything larger travels as a pointer to a caller-owned
+		// copy. _BitInt, long double and Linux/SysV structs keep the internal
+		// pointer convention.
 		if isAgg(at) {
 			if err := c.structSrcAddr(args[i], at); err != nil {
 				return frontend.TInt, err
@@ -11105,6 +11223,36 @@ func (c *CG) genCall(name string, fnExpr frontend.Expr, ft *frontend.Type, args 
 			// whatever r10 held after the call and got 0 (and, for a
 			// literal argument, a wild r10 segfaulted the process).
 			c.resBig = false
+			if c.directRecord(at) {
+				// Win64 small struct/union: copy its raw low bytes into a GP
+				// argument slot (the marshalling loop below loads the slot into
+				// the incoming register or caller-stack home).
+				c.loadRawAgg("r10", at.Size)
+				c.tmpDepth++
+				c.emit("mov [rbp%+d], rax", c.tmpSlot(c.tmpDepth))
+				slots[i] = argSlot{slot: c.tmpDepth, typ: frontend.TInt}
+				consumed++
+				continue
+			}
+			if !c.linux && isRecord(at) {
+				// Win64 large struct/union: pass a pointer to a private copy.
+				// The ABI says the callee owns its by-value object, so passing
+				// the original lvalue's address would let a foreign callee
+				// mutate the caller's variable.
+				copySl := (at.Size + 7) / 8
+				copyK := c.tmpDepth + 1
+				c.tmpDepth += copySl
+				consumed += copySl
+				copyOff := c.tmpSlotBlock(copyK, copySl)
+				c.emit("lea r11, [rbp%+d]", copyOff)
+				c.copyBytes("r11", "r10", at.Size)
+				c.tmpDepth++
+				c.emit("lea r10, [rbp%+d]", copyOff)
+				c.emit("mov [rbp%+d], r10", c.tmpSlot(c.tmpDepth))
+				slots[i] = argSlot{slot: c.tmpDepth, typ: frontend.TInt}
+				consumed++
+				continue
+			}
 			c.tmpDepth++
 			c.emit("mov [rbp%+d], r10", c.tmpSlot(c.tmpDepth))
 			slots[i] = argSlot{slot: c.tmpDepth, typ: frontend.TInt}
@@ -11309,6 +11457,12 @@ func (c *CG) genCall(name string, fnExpr frontend.Expr, ft *frontend.Type, args 
 	if extra > 0 {
 		c.emit("add rsp, %d", extra)
 	}
+	if directRet {
+		// Win64 small struct/union return: the raw bytes arrive in rax.
+		// Park them in the caller result buffer so every struct consumer sees
+		// the same layout whether the callee used sret or a register return.
+		c.emit("mov [rbp%+d], rax", c.tmpSlotBlock(resK, resSl))
+	}
 	// Free the argument spill slots (including any claimed nested-call
 	// result buffers). A struct-returning call's OWN result buffer stays
 	// live below them until its consumer releases it.
@@ -11326,12 +11480,12 @@ func (c *CG) genCall(name string, fnExpr frontend.Expr, ft *frontend.Type, args 
 		ret = retT.Class()
 	}
 	c.resTyp = ret
-	if sretSz > 0 {
+	if resultSz > 0 {
 		// The struct value lives in the caller's result buffer, NOT in rax;
 		// consumers (decl / assignment / return / argument) must go through
 		// structSrcAddr and releaseResStruct.
 		c.resStruct = true
-		c.resStructSz = sretSz
+		c.resStructSz = resultSz
 		c.resStructK = resK
 		c.resStructSl = resSl
 		c.resSigned = false

@@ -857,6 +857,20 @@ func isZeroInit(g *frontend.DeclStmt) bool {
 	return val == 0
 }
 
+// emitGlobalExportAlias gives a non-static file-scope variable its C symbol
+// name (the bare identifier) at the same address as the internal G_-prefixed
+// label. Other object files linked into the image address globals by their C
+// name, so without the alias a clang/gcc object cannot see a goc global.
+// Static variables and declaration-only externs get no alias.
+func emitGlobalExportAlias(out *strings.Builder, g *frontend.DeclStmt, lab string) {
+	if g == nil || g.Storage == "static" || g.Storage == "extern" {
+		return
+	}
+	if g.Name != "" && g.Name != lab {
+		out.WriteString(g.Name + ":\n")
+	}
+}
+
 // emitGlobalBSS emits an uninitialised global as a .bss reservation. The size is
 // rounded up to 8 bytes so every global stays 8-aligned, matching the dq-block
 // layout used in .data (the trailing padding is simply unused).

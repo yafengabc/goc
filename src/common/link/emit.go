@@ -219,7 +219,7 @@ func Emit(d *Data) (string, error) {
 		needData := false
 		needBss := false
 		checkZero := func(g *frontend.DeclStmt) {
-			if g.IsTLS {
+			if g.IsTLS || g.Storage == "extern" {
 				return
 			}
 			if d.zeroInit(g) {
@@ -242,12 +242,13 @@ func Emit(d *Data) (string, error) {
 		if needData {
 			out.WriteString("\nsection .data\n")
 			for _, g := range d.Program.Globals {
-				if g.IsTLS || d.zeroInit(g) {
+				if g.IsTLS || g.Storage == "extern" || d.zeroInit(g) {
 					continue
 				}
 				if !d.needsDefinition(d.Globals[g.Name]) {
 					continue
 				}
+				emitGlobalExportAlias(&out, g, d.Globals[g.Name])
 				if err := emitGlobalVar(&out, g, d.Globals[g.Name]); err != nil {
 					return "", err
 				}
@@ -272,12 +273,13 @@ func Emit(d *Data) (string, error) {
 		if needBss {
 			out.WriteString("\nsection .bss\n")
 			for _, g := range d.Program.Globals {
-				if g.IsTLS || !d.zeroInit(g) {
+				if g.IsTLS || g.Storage == "extern" || !d.zeroInit(g) {
 					continue
 				}
 				if !d.needsDefinition(d.Globals[g.Name]) {
 					continue
 				}
+				emitGlobalExportAlias(&out, g, d.Globals[g.Name])
 				emitGlobalBSS(&out, g, d.Globals[g.Name])
 			}
 			for _, se := range d.Statics {

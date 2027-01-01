@@ -508,6 +508,13 @@ func (img *Image) ingestParsedCOFF(o *coffObj, src []byte) error {
 			if _, already := img.Syms[s.name]; already {
 				continue // provided by the assembly we are merging into
 			}
+			// MSVC/LLVM COFF objects reference an imported function or variable
+			// through the __imp_<name> symbol, the address of its IAT slot.
+			// Recognize the prefix here so it isn't reported as an undefined
+			// external; the relocation pass points references at IAT:<name>.
+			if _, ok := img.noteImpSymbol(s.name); ok {
+				continue
+			}
 			// A data symbol the object declared but did not define, and for
 			// which it emitted a .refptr slot. Every reference the object made
 			// to this name is really a reference to that slot, so resolving the
@@ -820,23 +827,27 @@ func (img *Image) ingestParsedCOFF(o *coffObj, src []byte) error {
 				key = secBaseKey(seq, int(sym.secNum))
 			}
 			if sym.secNum == 0 {
-				switch {
-				case sym.name == "__main":
-					key = coffNoOpAnchor
-				case img.definesSymbol(sym.name):
-					key = sym.name
-				case img.deferred:
-					// A link over several objects: this name may still be
-					// defined by one that has not been read yet. Deciding now
-					// would fix the reference to an import slot, and a later
-					// object defining the name could not undo it -- the fixup
-					// is already written. Keep the bare name and let the
-					// import pass below re-point whatever is still undefined
-					// once every object is in.
-					key = sym.name
-					img.AddPending(map[string]bool{sym.name: true})
-				default:
-					key = "IAT:" + sym.name
+				if base, ok := img.noteImpSymbol(sym.name); ok {
+					key = "IAT:" + base
+				} else {
+					switch {
+					case sym.name == "__main":
+						key = coffNoOpAnchor
+					case img.definesSymbol(sym.name):
+						key = sym.name
+					case img.deferred:
+						// A link over several objects: this name may still be
+						// defined by one that has not been read yet. Deciding now
+						// would fix the reference to an import slot, and a later
+						// object defining the name could not undo it -- the fixup
+						// is already written. Keep the bare name and let the
+						// import pass below re-point whatever is still undefined
+						// once every object is in.
+						key = sym.name
+						img.AddPending(map[string]bool{sym.name: true})
+					default:
+						key = "IAT:" + sym.name
+					}
 				}
 			}
 			// The relocation's offset is relative to the start of ITS OWN COFF
@@ -1165,6 +1176,33 @@ func (o *coffObj) symbolAt(i int) (coffSym, error) {
 		return coffSym{}, fmt.Errorf("symbol index %d out of range (%d symbols)", i, len(o.syms))
 	}
 	return o.syms[i], nil
+}
+
+// noteImpSymbol recognizes the __imp_<name> symbol a Win32 COFF object uses
+// for a dllimport reference and makes sure <name> has an import-table entry.
+// It returns the base name when the import can be resolved.
+func (img *Image) noteImpSymbol(name string) (string, bool) {
+	if img.Target != TargetPE {
+		return "", false
+	}
+	base, ok := strings.CutPrefix(name, "__imp_")
+	if !ok || base == "" {
+		return "", false
+	}
+	if dll, exists := img.Exts[base]; exists && dll != "" {
+		if !strings.HasSuffix(dll, ".dll") {
+			img.Exts[base] = dll + ".dll"
+		}
+		return base, true
+	}
+	if dll, known := coffImportDLL(base); known {
+		if img.Exts == nil {
+			img.Exts = map[string]string{}
+		}
+		img.Exts[base] = dll + ".dll"
+		return base, true
+	}
+	return "", false
 }
 
 // definesSymbol reports whether the assembler half already provides this name.

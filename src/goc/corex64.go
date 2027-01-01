@@ -232,7 +232,7 @@ func emitCoreX64(m *core.Module, opts CoreX64Options, collectStats bool) (string
 		if gl == nil || !gl.External || gl.Name == "" {
 			continue
 		}
-		label := g.glbLabel(gl.Name)
+		label := g.glbRefLabel(gl)
 		if _, exists := imports[label]; !exists {
 			imports[label] = ""
 		}
@@ -354,6 +354,20 @@ func asmIdent(s string) string {
 
 func (g *x64Gen) fnLabel(name string) string  { return asmIdent(name) }
 func (g *x64Gen) glbLabel(name string) string { return "G_" + asmIdent(name) }
+
+// glbRefLabel is the symbol to use when addressing a global. Defined globals
+// have an internal G_-prefixed storage label (with a bare C-name export alias
+// for link interop); declaration-only extern globals have no storage here, so
+// references must use the external object's real C name.
+func (g *x64Gen) glbRefLabel(gl *core.Global) string {
+	if gl != nil && gl.External {
+		return asmIdent(gl.Name)
+	}
+	if gl == nil {
+		return ""
+	}
+	return g.glbLabel(gl.Name)
+}
 
 func (g *x64Gen) emitEntry() {
 	g.out.WriteString("_start:\n")
@@ -617,7 +631,7 @@ func (g *x64Gen) rematMem(a coreRematAddr) (string, error) {
 		if a.global == nil {
 			return "", fmt.Errorf("rematerialised global value without global")
 		}
-		label := g.glbLabel(a.global.Name)
+		label := g.glbRefLabel(a.global)
 		if a.offset > 0 {
 			return fmt.Sprintf("[rip+%s+%d]", label, a.offset), nil
 		}
@@ -1167,7 +1181,7 @@ func (g *x64Gen) loadVal(v *core.Value, reg string) error {
 		if v.Global == nil {
 			return fmt.Errorf("global value without global")
 		}
-		label := g.glbLabel(v.Global.Name)
+		label := g.glbRefLabel(v.Global)
 		if v.Offset > 0 {
 			label = fmt.Sprintf("%s+%d", label, v.Offset)
 		} else if v.Offset < 0 {
@@ -1241,7 +1255,7 @@ func (g *x64Gen) dataPointerLabel(v *core.Value) (string, error) {
 		if v.Global == nil {
 			return "", fmt.Errorf("global address initializer without global")
 		}
-		label := g.glbLabel(v.Global.Name)
+		label := g.glbRefLabel(v.Global)
 		if v.Offset != 0 {
 			if v.Offset < 0 {
 				return "", fmt.Errorf("negative global address offset %d", v.Offset)
@@ -1388,7 +1402,7 @@ func (g *x64Gen) memAddress(v *core.Value, scratch string) (string, error) {
 		return "", fmt.Errorf("nil memory address")
 	}
 	if v.Kind == core.VGlobal && v.Global != nil {
-		label := g.glbLabel(v.Global.Name)
+		label := g.glbRefLabel(v.Global)
 		if v.Offset != 0 {
 			if v.Offset > 0 {
 				label = fmt.Sprintf("%s+%d", label, v.Offset)
@@ -3958,7 +3972,7 @@ func (g *x64Gen) coreAsmBinding(v *core.Value) (full, bare string, err error) {
 		if v.Global == nil {
 			return "", "", fmt.Errorf("inline asm global binding without global")
 		}
-		label := g.glbLabel(v.Global.Name)
+		label := g.glbRefLabel(v.Global)
 		if v.Offset != 0 {
 			if v.Offset > 0 {
 				label = fmt.Sprintf("%s+%d", label, v.Offset)
@@ -4518,6 +4532,19 @@ func writeDataLines(b *strings.Builder, label string, lines []string) {
 	}
 }
 
+// writeCoreGlobalAlias exports a defined non-internal global under its C
+// symbol name at the same address as the backend's G_-prefixed label, so
+// clang/gcc COFF/ELF objects linked with a core-x64 object can address it.
+func writeCoreGlobalAlias(b *strings.Builder, gl *core.Global, label string) {
+	if gl == nil || gl.Internal || gl.External {
+		return
+	}
+	alias := asmIdent(gl.Name)
+	if alias != "" && alias != label {
+		fmt.Fprintf(b, "%s:\n", alias)
+	}
+}
+
 func (g *x64Gen) emitGlobals() error {
 	if len(g.mod.Globals) == 0 && !g.needArgs {
 		return nil
@@ -4555,12 +4582,14 @@ func (g *x64Gen) emitGlobals() error {
 				if err != nil {
 					return fmt.Errorf("global array @%s initializer: %w", gl.Name, err)
 				}
+				writeCoreGlobalAlias(&data, gl, label)
 				writeDataLines(&data, label, lines)
 				continue
 			}
 			if len(gl.InitElems) == 0 {
 				// Zero-initialized arrays live in .bss (including static arrays
 				// without an initializer and all-zero brace initializers).
+				writeCoreGlobalAlias(&bss, gl, label)
 				fmt.Fprintf(&bss, "%s resb %d\n", label, sz)
 				continue
 			}
@@ -4627,6 +4656,7 @@ func (g *x64Gen) emitGlobals() error {
 				}
 			}
 			flushRaw()
+			writeCoreGlobalAlias(&data, gl, label)
 			for i, line := range dataLines {
 				if i == 0 {
 					fmt.Fprintf(&data, "%s %s\n", label, line)
@@ -4652,9 +4682,11 @@ func (g *x64Gen) emitGlobals() error {
 				if err != nil {
 					return fmt.Errorf("global aggregate @%s initializer: %w", gl.Name, err)
 				}
+				writeCoreGlobalAlias(&data, gl, label)
 				writeDataLines(&data, label, lines)
 				continue
 			}
+			writeCoreGlobalAlias(&bss, gl, label)
 			fmt.Fprintf(&bss, "%s resb %d\n", label, sz)
 			continue
 		}
@@ -4665,6 +4697,7 @@ func (g *x64Gen) emitGlobals() error {
 			}
 			// A symbol-valued dq emits an absolute 64-bit pointer relocation;
 			// goa resolves it to a PE virtual address or a COFF ADDR64.
+			writeCoreGlobalAlias(&data, gl, label)
 			fmt.Fprintf(&data, "%s dq %s\n", label, ptrLabel)
 			continue
 		}
@@ -4686,6 +4719,7 @@ func (g *x64Gen) emitGlobals() error {
 			}
 		}
 		// Store scalars as 8-byte slots; loads use the value's own width.
+		writeCoreGlobalAlias(&data, gl, label)
 		fmt.Fprintf(&data, "%s dq %d\n", label, val)
 	}
 	if data.Len() > 0 {
