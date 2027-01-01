@@ -416,6 +416,12 @@ func (fg *funcGen) emitLocalDecl(d *frontend.DeclStmt) error {
 	if d.Init == nil {
 		return nil
 	}
+	if frontend.IsBig(d.Typ) {
+		if err := fg.emitBigLocalInit(addr, d.Typ, d.Init); err != nil {
+			return fmt.Errorf("local _BitInt %s initializer: %w", d.Name, err)
+		}
+		return nil
+	}
 	if v.isArray {
 		if sl, ok := d.Init.(*frontend.StrLit); ok {
 			if err := fg.emitLocalStringArrayInit(addr, d.Typ, sl); err != nil {
@@ -506,6 +512,12 @@ func (fg *funcGen) zeroArray(addr *core.Value, typ *frontend.Type) error {
 	}
 	for i := 0; i < typ.Len; i++ {
 		elemAddr := fg.arrayElemAddr(addr, i)
+		if frontend.IsBig(typ.Elem) {
+			if err := fg.bigZero(elemAddr, typ.Elem); err != nil {
+				return err
+			}
+			continue
+		}
 		if typ.Elem.Kind == frontend.KArr || typ.Elem.Kind == frontend.KStruct || typ.Elem.Kind == frontend.KUnion {
 			if err := fg.zeroTypedObject(elemAddr, typ.Elem); err != nil {
 				return err
@@ -662,6 +674,8 @@ func (fg *funcGen) zeroTypedObject(addr *core.Value, typ *frontend.Type) error {
 		return fmt.Errorf("nil zero-initializer type")
 	}
 	switch typ.Kind {
+	case frontend.KBitInt:
+		return fg.bigZero(addr, typ)
 	case frontend.KArr:
 		return fg.zeroArray(addr, typ)
 	case frontend.KStruct, frontend.KUnion:
@@ -819,9 +833,28 @@ func (fg *funcGen) writeAggregateFieldInit(faddr *core.Value, mt *frontend.Type,
 			return fg.writeStructBraceElems(faddr, mt, nbi)
 		case frontend.KArr:
 			return fg.writeArrayBraceElems(faddr, mt, nbi)
+		case frontend.KBitInt:
+			if len(nbi.Elems) == 0 {
+				return fg.bigZero(faddr, mt)
+			}
+			if len(nbi.Elems) == 1 && nbi.Elems[0].Desig == "" && nbi.Elems[0].DesigIdx < 0 {
+				return fg.writeAggregateFieldInit(faddr, mt, nbi.Elems[0].E)
+			}
+			return fmt.Errorf("invalid braced initializer for _BitInt member")
 		default:
 			return fmt.Errorf("braced initializer for scalar aggregate member type %s", mt)
 		}
+	}
+	if frontend.IsBig(mt) {
+		iv, it, err := fg.evalExpr(e)
+		if err != nil {
+			return err
+		}
+		d := decayType(it)
+		if !frontend.IsBig(d) && (d == nil || (d.Kind != frontend.KInt && d.Kind != frontend.KBool)) {
+			return fmt.Errorf("cannot initialize _BitInt member from %s", typeName(it))
+		}
+		return fg.bigCopyConverted(faddr, iv, d, mt)
 	}
 	if mt.Kind == frontend.KStruct || mt.Kind == frontend.KUnion {
 		return fmt.Errorf("aggregate-valued member initializer requires nested braces in M1")
@@ -905,8 +938,34 @@ func (fg *funcGen) writeArrayBraceElems(addr *core.Value, typ *frontend.Type, bi
 				if err := fg.writeStructBraceElems(elemAddr, typ.Elem, nbi); err != nil {
 					return err
 				}
+			case frontend.KBitInt:
+				if len(nbi.Elems) == 0 {
+					if err := fg.bigZero(elemAddr, typ.Elem); err != nil {
+						return err
+					}
+				} else if len(nbi.Elems) == 1 && nbi.Elems[0].Desig == "" && nbi.Elems[0].DesigIdx < 0 {
+					if err := fg.writeAggregateFieldInit(elemAddr, typ.Elem, nbi.Elems[0].E); err != nil {
+						return err
+					}
+				} else {
+					return fmt.Errorf("invalid braced initializer for _BitInt array element")
+				}
 			default:
 				return fmt.Errorf("braced initializer for scalar array element type %s", typ.Elem)
+			}
+			continue
+		}
+		if frontend.IsBig(typ.Elem) {
+			iv, it, err := fg.evalExpr(el.E)
+			if err != nil {
+				return err
+			}
+			d := decayType(it)
+			if !frontend.IsBig(d) && (d == nil || (d.Kind != frontend.KInt && d.Kind != frontend.KBool)) {
+				return fmt.Errorf("cannot initialize _BitInt array element from %s", typeName(it))
+			}
+			if err := fg.bigCopyConverted(elemAddr, iv, d, typ.Elem); err != nil {
+				return err
 			}
 			continue
 		}
@@ -1071,6 +1130,31 @@ func (fg *funcGen) emitReturn(x *frontend.ReturnStmt) error {
 	if x.E == nil {
 		return fmt.Errorf("non-void function returns no value")
 	}
+	if frontend.IsBig(ret) {
+		rt, err := fg.cg.convertType(ret)
+		if err != nil {
+			return err
+		}
+		src, st, err := fg.evalExpr(x.E)
+		if err != nil {
+			return err
+		}
+		d := decayType(st)
+		if !frontend.IsBig(d) && (d == nil || (d.Kind != frontend.KInt && d.Kind != frontend.KBool)) {
+			return fmt.Errorf("returning %s from a _BitInt function is not implemented", typeName(st))
+		}
+		if fg.sret == nil {
+			return fmt.Errorf("missing sret pointer for _BitInt return")
+		}
+		if fg.sret.Type == nil || !fg.sret.Type.IsPtr() || fg.sret.Type.Elem == nil || !fg.sret.Type.Elem.Equal(rt) {
+			return fmt.Errorf("_BitInt sret pointer has unexpected type %s", fg.sret.Type)
+		}
+		if err := fg.bigCopyConverted(fg.sret, src, d, ret); err != nil {
+			return err
+		}
+		fg.b.Ret(nil)
+		return nil
+	}
 	if ret.Kind == frontend.KStruct || ret.Kind == frontend.KUnion {
 		rt, err := fg.cg.convertType(ret)
 		if err != nil {
@@ -1134,11 +1218,7 @@ func (fg *funcGen) emitReturn(x *frontend.ReturnStmt) error {
 }
 
 func (fg *funcGen) emitIf(x *frontend.IfStmt) error {
-	cond, _, err := fg.evalExpr(x.Cond)
-	if err != nil {
-		return err
-	}
-	cb, err := fg.toBool(cond)
+	cb, err := fg.evalTruth(x.Cond)
 	if err != nil {
 		return err
 	}
@@ -1184,11 +1264,7 @@ func (fg *funcGen) emitWhile(x *frontend.WhileStmt) error {
 	fg.b.Br(condBlk)
 
 	fg.useBlock(condBlk)
-	cv, _, err := fg.evalExpr(x.Cond)
-	if err != nil {
-		return err
-	}
-	cb, err := fg.toBool(cv)
+	cb, err := fg.evalTruth(x.Cond)
 	if err != nil {
 		return err
 	}
@@ -1231,11 +1307,7 @@ func (fg *funcGen) emitFor(x *frontend.ForStmt) error {
 
 	fg.useBlock(condBlk)
 	if x.Cond != nil {
-		cv, _, err := fg.evalExpr(x.Cond)
-		if err != nil {
-			return err
-		}
-		cb, err := fg.toBool(cv)
+		cb, err := fg.evalTruth(x.Cond)
 		if err != nil {
 			return err
 		}
@@ -1299,6 +1371,9 @@ func switchCaseConst(val int, t *core.Type) int64 {
 func (fg *funcGen) emitSwitch(x *frontend.SwitchStmt) error {
 	if x == nil || x.Body == nil {
 		return nil
+	}
+	if st, terr := fg.typeOf(x.Src); terr == nil && frontend.IsBig(decayType(st)) {
+		return fmt.Errorf("switch on _BitInt is not implemented")
 	}
 	swVal, _, err := fg.evalExpr(x.Src)
 	if err != nil {
@@ -1453,11 +1528,7 @@ func (fg *funcGen) emitDoWhile(x *frontend.DoWhileStmt) error {
 	fg.loops = fg.loops[:len(fg.loops)-1]
 
 	fg.useBlock(condBlk)
-	cv, _, err := fg.evalExpr(x.Cond)
-	if err != nil {
-		return err
-	}
-	cb, err := fg.toBool(cv)
+	cb, err := fg.evalTruth(x.Cond)
 	if err != nil {
 		return err
 	}

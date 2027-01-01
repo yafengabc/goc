@@ -3,6 +3,7 @@ package compiler
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	"goc/common"
 	"goc/frontend"
@@ -121,6 +122,53 @@ func attachCoreLibrarySyms(prog *frontend.Program, linux bool) (*frontend.Progra
 	wantFuncs := map[string]bool{}
 	wantGlobals := map[string]bool{}
 	needVLA := false
+	needBitInt := false
+	var typeHasBig func(*frontend.Type) bool
+	typeHasBig = func(t *frontend.Type) bool {
+		if t == nil {
+			return false
+		}
+		switch t.Kind {
+		case frontend.KBitInt:
+			return true
+		case frontend.KArr, frontend.KPtr:
+			return typeHasBig(t.Elem)
+		case frontend.KStruct, frontend.KUnion:
+			for _, m := range t.Members {
+				if m != nil && typeHasBig(m.Type) {
+					return true
+				}
+			}
+		case frontend.KFunc:
+			if typeHasBig(t.Ret) {
+				return true
+			}
+			for _, pt := range t.Params {
+				if typeHasBig(pt) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for _, f := range prog.Funcs {
+		if f == nil {
+			continue
+		}
+		if typeHasBig(f.Ret) {
+			needBitInt = true
+		}
+		for _, pt := range f.ParamTypes {
+			if typeHasBig(pt) {
+				needBitInt = true
+			}
+		}
+	}
+	for _, g := range prog.Globals {
+		if g != nil && typeHasBig(g.Typ) {
+			needBitInt = true
+		}
+	}
 	var scanExpr func(frontend.Expr)
 	var scanStmt func(frontend.Stmt)
 	noteName := func(name string) {
@@ -140,6 +188,10 @@ func attachCoreLibrarySyms(prog *frontend.Program, linux bool) (*frontend.Progra
 			return
 		case *frontend.Ident:
 			noteName(n.Name)
+		case *frontend.NumLit:
+			if n.BigWords != nil {
+				needBitInt = true
+			}
 		case *frontend.Unary:
 			scanExpr(n.E)
 		case *frontend.Binary:
@@ -224,6 +276,9 @@ func attachCoreLibrarySyms(prog *frontend.Program, linux bool) (*frontend.Progra
 			if n.Typ != nil && n.Typ.HasVLA() {
 				needVLA = true
 			}
+			if typeHasBig(n.Typ) {
+				needBitInt = true
+			}
 			scanExpr(n.Init)
 		case *frontend.AssignStmt:
 			scanExpr(n.Lhs)
@@ -274,6 +329,15 @@ func attachCoreLibrarySyms(prog *frontend.Program, linux bool) (*frontend.Progra
 		for _, name := range []string{"malloc", "free"} {
 			if fd := lib.Funcs[name]; fd != nil && fd.Body != nil && !userFuncs[name] {
 				wantFuncs[name] = true
+			}
+		}
+	}
+	if needBitInt {
+		for _, name := range lib.Order {
+			if strings.HasPrefix(name, "__goclib_bi_") {
+				if fd := lib.Funcs[name]; fd != nil && fd.Body != nil && !userFuncs[name] {
+					wantFuncs[name] = true
+				}
 			}
 		}
 	}

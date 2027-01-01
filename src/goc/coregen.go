@@ -208,7 +208,7 @@ func genCoreModuleUnit(prog *frontend.Program, linux bool, unit string, withLibr
 		// return uses the raw integer return register instead.
 		paramOffset := 0
 		cf := cg.funcs[fd.Name]
-		retAgg := fd.Ret != nil && (fd.Ret.Kind == frontend.KStruct || fd.Ret.Kind == frontend.KUnion)
+		retAgg := fd.Ret != nil && (fd.Ret.Kind == frontend.KStruct || fd.Ret.Kind == frontend.KUnion || frontend.IsBig(fd.Ret))
 		hasSret := retAgg && cf.Type != nil && cf.Type.Ret != nil && cf.Type.Ret.IsVoid()
 		if hasSret {
 			if len(cf.Params) == 0 {
@@ -231,6 +231,14 @@ func genCoreModuleUnit(prog *frontend.Program, linux bool, unit string, withLibr
 			ct, err := cg.convertType(pt)
 			if err != nil {
 				return nil, fmt.Errorf("function @%s param %s: %w", fd.Name, pname, err)
+			}
+			if frontend.IsBig(pt) {
+				cp := cf.Params[coreIdx]
+				if cp.Type == nil || !cp.Type.IsPtr() || cp.Type.Elem == nil || !cp.Type.Elem.Equal(ct) {
+					return nil, fmt.Errorf("function @%s param %s: unsupported _BitInt parameter carrier", fd.Name, pname)
+				}
+				fg.bindVar(pname, &coreVar{typ: pt, ct: ct, addr: cp})
+				continue
 			}
 			if pt.Kind == frontend.KStruct || pt.Kind == frontend.KUnion {
 				cp := cf.Params[coreIdx]
@@ -278,12 +286,21 @@ func genCoreModuleUnit(prog *frontend.Program, linux bool, unit string, withLibr
 }
 
 // convertFuncSignature lowers a C function signature to the core internal ABI:
-// aggregate (struct/union) parameters become pointers to caller-made copies,
-// and an aggregate return becomes a hidden first pointer parameter (sret) with
-// a void core return. This is applied uniformly to definitions, prototypes,
-// and function-pointer types so calls remain type-consistent.
+// aggregate (struct/union) and _BitInt parameters become pointers to
+// caller-made copies, and an aggregate/_BitInt return becomes a hidden first
+// pointer parameter (sret) with a void core return. This is applied uniformly
+// to definitions, prototypes, and function-pointer types so calls remain
+// type-consistent.
 func (cg *coreGen) convertFuncSignature(retFT *frontend.Type, paramFT []*frontend.Type, variadic bool) (*core.Type, error) {
 	if variadic {
+		if frontend.IsBig(retFT) {
+			return nil, fmt.Errorf("_BitInt return from a variadic function is not implemented")
+		}
+		for _, pt := range paramFT {
+			if frontend.IsBig(pt) {
+				return nil, fmt.Errorf("_BitInt parameter in a variadic function is not implemented")
+			}
+		}
 		// Variadic functions use the Win64 aggregate/variadic lowering so
 		// internal variadic function pointers and imported DLL variadic
 		// functions share one ABI (no wrapper translation needed).
@@ -294,7 +311,7 @@ func (cg *coreGen) convertFuncSignature(retFT *frontend.Type, paramFT []*fronten
 		return nil, err
 	}
 	var params []*core.Type
-	if ret.Kind == core.StructKind {
+	if ret.Kind == core.StructKind || frontend.IsBig(retFT) {
 		params = append(params, core.PtrTo(ret))
 		ret = core.VoidType
 	}
@@ -303,7 +320,7 @@ func (cg *coreGen) convertFuncSignature(retFT *frontend.Type, paramFT []*fronten
 		if err != nil {
 			return nil, err
 		}
-		if ct.Kind == core.StructKind {
+		if ct.Kind == core.StructKind || frontend.IsBig(pt) {
 			ct = core.PtrTo(ct)
 		}
 		params = append(params, ct)
@@ -576,7 +593,7 @@ func (cg *coreGen) convertType(t *frontend.Type) (*core.Type, error) {
 		}
 		return core.F64, nil
 	case frontend.KBitInt:
-		return nil, fmt.Errorf("_BitInt lowering is not implemented in M1")
+		return core.ArrayOf(core.U64, int64(bigWordCount(t))), nil
 	}
 	return nil, fmt.Errorf("unsupported C type kind %d", t.Kind)
 }

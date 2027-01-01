@@ -133,6 +133,11 @@ func (fg *funcGen) typeOf(e frontend.Expr) (*frontend.Type, error) {
 		switch x.Op {
 		case "==", "!=", "<", ">", "<=", ">=", "&&", "||":
 			return frontend.IntType(), nil
+		}
+		if frontend.IsBig(decayType(lt)) || frontend.IsBig(decayType(rt)) {
+			return frontend.BigArithResult(x.Op, decayType(lt), decayType(rt)), nil
+		}
+		switch x.Op {
 		case "+", "-":
 			ld, rd := decayType(lt), decayType(rt)
 			if ld.Kind == frontend.KPtr && rd.Kind == frontend.KInt {
@@ -638,6 +643,9 @@ func (fg *funcGen) loadLValue(addr *core.Value, typ *frontend.Type) (*core.Value
 		p := fg.b.GEP(addr, zero, zero)
 		return p, frontend.PtrType(typ.Elem), nil
 	}
+	if frontend.IsBig(typ) {
+		return addr, typ, nil
+	}
 	if typ.Kind == frontend.KStruct || typ.Kind == frontend.KUnion {
 		return nil, nil, fmt.Errorf("struct/union values cannot be loaded as rvalues in M1; access members instead")
 	}
@@ -654,6 +662,9 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 	}
 	switch x := e.(type) {
 	case *frontend.NumLit:
+		if x.BigWords != nil {
+			return fg.evalBigLiteral(x)
+		}
 		ft := numLitType(x)
 		ct, err := fg.cg.convertType(ft)
 		if err != nil {
@@ -687,7 +698,7 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 		return p, frontend.PtrType(frontend.CharType()), nil
 	case *frontend.Ident:
 		if v := fg.lookupVar(x.Name); v != nil {
-			if v.typ != nil && (v.typ.Kind == frontend.KStruct || v.typ.Kind == frontend.KUnion) {
+			if v.typ != nil && (v.typ.Kind == frontend.KStruct || v.typ.Kind == frontend.KUnion || frontend.IsBig(v.typ)) {
 				return v.addr, v.typ, nil
 			}
 			val, typ, err := fg.loadLValue(v.addr, v.typ)
@@ -696,7 +707,7 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 		if g, ok := fg.cg.globals[x.Name]; ok {
 			addr := fg.b.GlobalAddr(g)
 			gt := fg.cg.globalTyp[x.Name]
-			if gt != nil && (gt.Kind == frontend.KStruct || gt.Kind == frontend.KUnion) {
+			if gt != nil && (gt.Kind == frontend.KStruct || gt.Kind == frontend.KUnion || frontend.IsBig(gt)) {
 				return addr, gt, nil
 			}
 			val, typ, err := fg.loadLValue(addr, gt)
@@ -760,7 +771,7 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 			if err != nil {
 				return nil, nil, err
 			}
-			if typ != nil && (typ.Kind == frontend.KStruct || typ.Kind == frontend.KUnion) {
+			if typ != nil && (typ.Kind == frontend.KStruct || typ.Kind == frontend.KUnion || frontend.IsBig(typ)) {
 				return addr, typ, nil
 			}
 			return fg.loadLValue(addr, typ)
@@ -774,6 +785,9 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 			v, t, err := fg.evalExpr(x.E)
 			if err != nil {
 				return nil, nil, err
+			}
+			if frontend.IsBig(decayType(t)) {
+				return fg.evalBigUnary("-", v, decayType(t))
 			}
 			pt := integerPromote(decayType(t))
 			ct, err := fg.cg.convertType(pt)
@@ -789,9 +803,12 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 			}
 			return fg.b.Sub(fg.b.ConstInt(0, ct), v), pt, nil
 		case "!":
-			v, _, err := fg.evalExpr(x.E)
+			v, vt, err := fg.evalExpr(x.E)
 			if err != nil {
 				return nil, nil, err
+			}
+			if frontend.IsBig(decayType(vt)) {
+				return fg.evalBigUnary("!", v, decayType(vt))
 			}
 			bv, err := fg.toBool(v)
 			if err != nil {
@@ -804,6 +821,9 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 			v, t, err := fg.evalExpr(x.E)
 			if err != nil {
 				return nil, nil, err
+			}
+			if frontend.IsBig(decayType(t)) {
+				return fg.evalBigUnary("~", v, decayType(t))
 			}
 			t = integerPromote(decayType(t))
 			ct, err := fg.cg.convertType(t)
@@ -832,12 +852,43 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 		}
 		return fg.evalExpr(x.Right)
 	case *frontend.CastExpr:
-		v, _, err := fg.evalExpr(x.E)
+		v, vt, err := fg.evalExpr(x.E)
 		if err != nil {
 			return nil, nil, err
 		}
 		if x.Typ != nil && x.Typ.IsVoid() {
 			return nil, frontend.VoidType(), nil
+		}
+		if frontend.IsBig(x.Typ) {
+			from := decayType(vt)
+			if !frontend.IsBig(from) {
+				if from == nil || (from.Kind != frontend.KInt && from.Kind != frontend.KBool) {
+					return nil, nil, fmt.Errorf("conversion from %s to _BitInt is not implemented", typeName(vt))
+				}
+			}
+			out, err := fg.bigConvertTo(v, from, x.Typ)
+			if err != nil {
+				return nil, nil, err
+			}
+			return out, x.Typ, nil
+		}
+		if frontend.IsBig(decayType(vt)) {
+			from := decayType(vt)
+			if x.Typ.Kind == frontend.KBool {
+				out, err := fg.bigTruth(v, from)
+				if err != nil {
+					return nil, nil, err
+				}
+				return out, x.Typ, nil
+			}
+			if x.Typ.Kind != frontend.KInt && x.Typ.Kind != frontend.KPtr {
+				return nil, nil, fmt.Errorf("conversion from _BitInt to %s is not implemented", typeName(x.Typ))
+			}
+			out, err := fg.bigToScalar(v, from, x.Typ)
+			if err != nil {
+				return nil, nil, err
+			}
+			return out, x.Typ, nil
 		}
 		ct, err := fg.cg.convertType(x.Typ)
 		if err != nil {
@@ -885,6 +936,37 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 		if err != nil {
 			return nil, nil, err
 		}
+		if frontend.IsBig(lt) {
+			op := "+"
+			if x.Op == "--" {
+				op = "-"
+			}
+			nv, nt, err := fg.evalBigBinary(op, addr, lt, fg.b.ConstInt(1, core.I32), frontend.IntType())
+			if err != nil {
+				return nil, nil, err
+			}
+			nv, err = fg.bigConvertTo(nv, decayType(nt), lt)
+			if err != nil {
+				return nil, nil, err
+			}
+			var oldTmp *core.Value
+			if !x.Prefix {
+				oldTmp, err = fg.bigAlloc(lt)
+				if err != nil {
+					return nil, nil, err
+				}
+				if err := fg.bigCopyWords(oldTmp, addr, bigWordCount(lt)); err != nil {
+					return nil, nil, err
+				}
+			}
+			if err := fg.bigCopyWords(addr, nv, bigWordCount(lt)); err != nil {
+				return nil, nil, err
+			}
+			if x.Prefix {
+				return addr, lt, nil
+			}
+			return oldTmp, lt, nil
+		}
 		old, typ, err := fg.loadLValue(addr, lt)
 		if err != nil {
 			return nil, nil, err
@@ -911,26 +993,24 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 			}
 			return old, typ, nil
 		}
-		var delta *core.Value
 		if ct.IsPtr() {
+			if ct.Elem == nil {
+				return nil, nil, fmt.Errorf("cannot increment/decrement pointer to %s", ct.Elem)
+			}
 			sz, err := fg.cg.ti.SizeOf(ct.Elem)
 			if err != nil || sz == 0 {
 				return nil, nil, fmt.Errorf("cannot increment/decrement pointer to %s", ct.Elem)
 			}
-			delta = fg.b.ConstInt(sz, core.I64)
 			old, err = fg.convertValue(old, ct)
 			if err != nil {
 				return nil, nil, err
 			}
-			idx, err := fg.convertValue(delta, core.I64)
-			if err != nil {
-				return nil, nil, err
-			}
+			idx := fg.b.ConstInt(1, core.I64)
 			var nv *core.Value
 			if x.Op == "++" {
 				nv = fg.b.GEP(old, idx)
 			} else {
-				nv = fg.b.GEP(old, fg.b.Sub(fg.b.ConstInt(0, core.I64), idx))
+				nv = fg.b.GEP(old, fg.b.ConstInt(-1, core.I64))
 			}
 			fg.b.Store(addr, nv, 0, false)
 			if x.Prefix {
@@ -990,7 +1070,7 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 		if err != nil {
 			return nil, nil, err
 		}
-		if lt != nil && (lt.Kind == frontend.KStruct || lt.Kind == frontend.KUnion) {
+		if lt != nil && (lt.Kind == frontend.KStruct || lt.Kind == frontend.KUnion || frontend.IsBig(lt)) {
 			return addr, lt, nil
 		}
 		return fg.loadLValue(addr, lt)
@@ -1006,7 +1086,7 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 		if m.BitWidth > 0 {
 			return fg.readBitField(faddr, m)
 		}
-		if m.Type.Kind == frontend.KStruct || m.Type.Kind == frontend.KUnion {
+		if m.Type.Kind == frontend.KStruct || m.Type.Kind == frontend.KUnion || frontend.IsBig(m.Type) {
 			return faddr, m.Type, nil
 		}
 		return fg.loadLValue(faddr, m.Type)
@@ -1076,6 +1156,30 @@ func (fg *funcGen) evalAssign(lhs, rhs frontend.Expr, op string, wantValue bool)
 	}
 	if lt.Kind == frontend.KArr {
 		return nil, nil, fmt.Errorf("assignment to array is not supported")
+	}
+	if frontend.IsBig(lt) {
+		if op == "" {
+			rv, rt, err := fg.evalExpr(rhs)
+			if err != nil {
+				return nil, nil, err
+			}
+			if err := fg.bigCopyConverted(addr, rv, decayType(rt), lt); err != nil {
+				return nil, nil, err
+			}
+			return addr, lt, nil
+		}
+		rv, rt, err := fg.evalExpr(rhs)
+		if err != nil {
+			return nil, nil, err
+		}
+		nv, nt, err := fg.evalBigBinary(op, addr, lt, rv, rt)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := fg.bigCopyConverted(addr, nv, decayType(nt), lt); err != nil {
+			return nil, nil, err
+		}
+		return addr, lt, nil
 	}
 	if lt.Kind == frontend.KStruct || lt.Kind == frontend.KUnion {
 		if op != "" {
@@ -1171,6 +1275,9 @@ func (fg *funcGen) evalBinary(x *frontend.Binary) (*core.Value, *frontend.Type, 
 
 func (fg *funcGen) evalBinaryValues(op string, lv *core.Value, lt *frontend.Type, rv *core.Value, rt *frontend.Type) (*core.Value, *frontend.Type, error) {
 	ldt, rdt := decayType(lt), decayType(rt)
+	if frontend.IsBig(ldt) || frontend.IsBig(rdt) {
+		return fg.evalBigBinary(op, lv, ldt, rv, rdt)
+	}
 	if (isFrontendFloat(ldt) || isFrontendFloat(rdt)) && ldt.IsArith() && rdt.IsArith() {
 		switch op {
 		case "+", "-", "*", "/":
@@ -1464,12 +1571,19 @@ func (fg *funcGen) evalCompare(op string, lv *core.Value, lt *frontend.Type, rv 
 	return res, frontend.IntType(), nil
 }
 
-func (fg *funcGen) evalLogical(x *frontend.Binary) (*core.Value, *frontend.Type, error) {
-	lv, _, err := fg.evalExpr(x.L)
+func (fg *funcGen) evalTruth(e frontend.Expr) (*core.Value, error) {
+	v, t, err := fg.evalExpr(e)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
-	lb, err := fg.toBool(lv)
+	if frontend.IsBig(decayType(t)) {
+		return fg.bigTruth(v, decayType(t))
+	}
+	return fg.toBool(v)
+}
+
+func (fg *funcGen) evalLogical(x *frontend.Binary) (*core.Value, *frontend.Type, error) {
+	lb, err := fg.evalTruth(x.L)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1483,11 +1597,7 @@ func (fg *funcGen) evalLogical(x *frontend.Binary) (*core.Value, *frontend.Type,
 		fg.b.CondBr(lb, merge, rhsBlock)
 	}
 	fg.useBlock(rhsBlock)
-	rv, _, err := fg.evalExpr(x.R)
-	if err != nil {
-		return nil, nil, err
-	}
-	rb, err := fg.toBool(rv)
+	rb, err := fg.evalTruth(x.R)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1507,11 +1617,7 @@ func (fg *funcGen) evalLogical(x *frontend.Binary) (*core.Value, *frontend.Type,
 }
 
 func (fg *funcGen) evalCondExpr(x *frontend.CondExpr) (*core.Value, *frontend.Type, error) {
-	cond, _, err := fg.evalExpr(x.Cond)
-	if err != nil {
-		return nil, nil, err
-	}
-	cb, err := fg.toBool(cond)
+	cb, err := fg.evalTruth(x.Cond)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1522,6 +1628,43 @@ func (fg *funcGen) evalCondExpr(x *frontend.CondExpr) (*core.Value, *frontend.Ty
 	et, err := fg.typeOf(x.Else)
 	if err != nil {
 		return nil, nil, err
+	}
+	if frontend.IsBig(decayType(tt)) || frontend.IsBig(decayType(et)) {
+		ft := frontend.BigArithResult("+", decayType(tt), decayType(et))
+		if !frontend.IsBig(ft) {
+			ft = decayType(tt)
+			if !frontend.IsBig(ft) {
+				ft = decayType(et)
+			}
+		}
+		dst, err := fg.bigAlloc(ft)
+		if err != nil {
+			return nil, nil, err
+		}
+		thenBlock := fg.newBlock("cond_then")
+		elseBlock := fg.newBlock("cond_else")
+		merge := fg.newBlock("cond_merge")
+		fg.b.CondBr(cb, thenBlock, elseBlock)
+		fg.useBlock(thenBlock)
+		tv, rt, err := fg.evalExpr(x.Then)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := fg.bigCopyConverted(dst, tv, decayType(rt), ft); err != nil {
+			return nil, nil, err
+		}
+		fg.b.Br(merge)
+		fg.useBlock(elseBlock)
+		ev, re, err := fg.evalExpr(x.Else)
+		if err != nil {
+			return nil, nil, err
+		}
+		if err := fg.bigCopyConverted(dst, ev, decayType(re), ft); err != nil {
+			return nil, nil, err
+		}
+		fg.b.Br(merge)
+		fg.useBlock(merge)
+		return dst, ft, nil
 	}
 	var ft *frontend.Type
 	if decayType(tt).Kind == frontend.KPtr || decayType(et).Kind == frontend.KPtr {
@@ -1664,7 +1807,7 @@ func (fg *funcGen) evalCall(x *frontend.Call) (*core.Value, *frontend.Type, erro
 	// aggregate lowering; non-variadic internal calls keep the pointer-copy
 	// internal ABI.
 	win64Agg := dllABI || ft.Variadic
-	retAgg := isAggregateFrontendType(retType)
+	retAgg := isAggregateFrontendType(retType) || frontend.IsBig(retType)
 	// Large-aggregate returns use a hidden first sret pointer and a void core
 	// return; a small Win64 aggregate returns a raw integer in RAX and is
 	// copied back into a caller temporary.
@@ -1694,6 +1837,17 @@ func (fg *funcGen) evalCall(x *frontend.Call) (*core.Value, *frontend.Type, erro
 		args = append(args, sretTmp)
 	}
 	for i, ae := range x.Args {
+		if i < len(fd.ParamTypes) && frontend.IsBig(fd.ParamTypes[i]) {
+			if i >= len(paramCts) {
+				return nil, nil, fmt.Errorf("call to %s arg %d: _BitInt parameter has no core carrier", x.Name, i)
+			}
+			tmp, err := fg.bigArgTemp(ae, fd.ParamTypes[i])
+			if err != nil {
+				return nil, nil, fmt.Errorf("call to %s arg %d: %w", x.Name, i, err)
+			}
+			args = append(args, tmp)
+			continue
+		}
 		if i < len(fd.ParamTypes) && isAggregateFrontendType(fd.ParamTypes[i]) {
 			pc := paramCts[i]
 			if win64Agg && pc.IsInt() {
@@ -1721,6 +1875,9 @@ func (fg *funcGen) evalCall(x *frontend.Call) (*core.Value, *frontend.Type, erro
 				return nil, nil, fmt.Errorf("call to %s arg %d: %w", x.Name, i, err)
 			}
 		} else if ft.Variadic {
+			if frontend.IsBig(decayType(at)) {
+				return nil, nil, fmt.Errorf("call to %s variadic arg %d: passing _BitInt through variadic arguments is not implemented", x.Name, i)
+			}
 			if isAggregateFrontendType(decayType(at)) {
 				v, err = fg.aggregateVarArg(v, at, win64Agg)
 				if err != nil {

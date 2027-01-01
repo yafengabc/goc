@@ -2123,6 +2123,68 @@ func TestCoreX64PeepholeLoadMemForms(t *testing.T) {
 	}
 }
 
+func TestCoreX64PointerIncDecStride(t *testing.T) {
+	coreRunExit(t, `
+int main(void) {
+    unsigned int a[4] = {10, 20, 30, 40};
+    unsigned int *p = a;
+    p++;
+    int r = (int)*p;
+    p += 2;
+    p--;
+    r = r * 10 + (int)*p;
+    return r;
+}`, 230)
+}
+
+func coreLibraryRunExit(t *testing.T, src string, want int) {
+	t.Helper()
+	prog, err := parseCoreModule(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod, err := GenCoreModuleUnitWithLibrary(prog, false, "main")
+	if err != nil {
+		t.Fatalf("GenCoreModuleUnitWithLibrary: %v", err)
+	}
+	asm, err := EmitCoreX64(mod)
+	if err != nil {
+		t.Fatalf("EmitCoreX64: %v", err)
+	}
+	if runtime.GOOS != "windows" {
+		dir := t.TempDir()
+		exe := filepath.Join(dir, "prog.exe")
+		if _, err := goa.AssembleWithObject(asm, nil, exe, false); err != nil {
+			t.Fatalf("goa assemble: %v\n%s", err, asm)
+		}
+		return
+	}
+	if got := assembleAndExitCode(t, asm); got != want {
+		t.Fatalf("exit code = %d, want %d\n%s", got, want, asm)
+	}
+}
+
+func TestCoreX64BitIntArithmetic(t *testing.T) {
+	coreLibraryRunExit(t, `
+typedef unsigned _BitInt(128) U128;
+typedef signed _BitInt(128) S128;
+int main(void) {
+    U128 a = (U128)0 - 1;
+    a = a / 3;
+    U128 b = 5;
+    b = b << 100;
+    b = b >> 100;
+    S128 s = -5;
+    S128 q = s / 2;
+    int r = 0;
+    if (b == 5) r += 1;
+    if (q == -2) r += 2;
+    if (!((U128)0)) r += 4;
+    if (a != 0) r += 8;
+    return r;
+}`, 15)
+}
+
 // Keep os imported for platforms where build tags prune the execution helper
 // in future slices.
 var _ = os.DevNull

@@ -1085,9 +1085,8 @@ __goc_iat_thunk_GetCurrentProcessId:
   int 存指针前提）；i32→ptr 转换对直接来自 `PtrToInt` 的 SSA 值保留完整指针
   位（兼容 `goclib2` 的 `int s = "..."` 旧式写法）。
 - 验证：全部 Go 模块测试通过；旧原生路径黄金用例 82 例 × `-O0/-O1/-Os`
-  共 246/246 通过；`-core-x64` 黄金用例 81/82 通过（仅 `bitint` 的 `_BitInt`
-  大整数 lowering 仍是明确的未实现错误，编译阶段拒绝，其余 81 例输出逐字节
-  一致、退出码正确，编译/运行无超时）。当前 benchmark `.text`：toscc 总
+  共 246/246 通过；`-core-x64` 黄金用例 82/82 通过（输出逐字节一致、退出码
+  正确，编译/运行无超时）。当前 benchmark `.text`：toscc 总
   1620 B（比 clang 2720 B 小约 40.4%），input array_sum/sort_input/calls_input
   450/274/125 B。
 - 后续硬化（本计划落地）：
@@ -1100,12 +1099,52 @@ __goc_iat_thunk_GetCurrentProcessId:
     `VConstFloat`），double/float 参数与局部变量不再全部走栈槽；新增
     `TestPromoteFloatAllocas`。
   - 自动化 core-x64 黄金入口：新增 `tools/coregolden`（`cd tools && go run
-    ./coregolden`），逐例 `-core-x64` 编译、运行、对比 `src/expected`，已知
-    未支持的 `bitint` 输出 SKIP，其余失败以非零退出。
+    ./coregolden`），逐例 `-core-x64` 编译、运行、对比 `src/expected`，失败
+    以非零退出；`unsupported` 映射保留给未来明确的临时跳过项。
   - VLA：块作用域 `T a[n]` lower 为 `malloc(n*sizeof(T))` 存入指针槽并按
     decayed pointer 类型绑定；块正常结束和 `continue`/`break` 越过作用域时
     插入 `free`（循环记录 `vlaMark`）；`corelib` 检测 VLA 自动拉入
     `malloc`/`free`；`vla_loop` 黄金通过，运行输出 `sum=691650`。
+  - `_BitInt(N)` lowering：`convertType` 将 `_BitInt(N)` 表示为
+    `ceil(N/64)` 个 i64 word 的数组（8 字节对齐地址对象）；新增
+    `src/goc/corebig.go` 实现字面量、标量/大整数互转（`__goclib_bi_conv`）、
+    `+ - * / % & | ^ << >>`、比较、一元 `- ~ !`、`++/--`、赋值/复合赋值、
+    局部/聚合成员/数组元素初始化、条件表达式、按值函数参数与 sret 返回；
+    `corelib` 检测 `_BitInt` 类型/字面量后自动拉入全部 `__goclib_bi_*` 辅助
+    函数（`bitint.c` 自身的 `malloc/free` 依赖也进入可达闭包）。`bitint`
+    黄金用例通过，`-core-x64` 黄金 82/82。
+  - 修复 core x64 指针 `++/--` 步长错误：旧实现把 `sizeof(*p)` 当作 GEP
+    元素下标，导致 `p++` 前进 `sizeof(*p)` 个元素（`unsigned int *` 前进
+    16 字节而非 4 字节）；改为 GEP 下标 1/-1，暴露它的 `bitint.c` Knuth
+    除法与字符串转换恢复正常；新增 `TestCoreX64PointerIncDecStride` 和
+    `TestCoreX64BitIntArithmetic`。
+
+### 大函数性能退化：后续优化计划
+
+黄金用例接入 goclib 后，为控制编译耗时增加的三处保守阈值会让大函数生成代码明显变差。按下列顺序恢复，改前后用编译时间、栈帧与 `.text`/PE 大小、黄金用例及 benchmark 验收：
+
+- **寄存器分配（`src/goc/coreregalloc.go`）**：当前 >400 值或 >64 块整函数退化为全栈槽，每个 SSA 值独占槽位。先改 bitset/worklist liveness 与增量干涉边；大函数不再一刀切退栈，按循环权重、使用次数和跨块存活挑选热点值做图着色（或先做线性扫描/贪心 spill），其余值留栈；`colorClass` 的 simplify/select 改为增量 degree + worklist，随后逐步提高并取消 400/64 阈值。
+- **发射层 peephole（`src/goc/corepeephole.go`）**：当前 >500 行函数整体跳过，且每轮全量重算 liveness、每次只改一处并从 0 重扫。改为 worklist/单遍局部重试，只在必要时重算受影响基本块的 liveness；取消 500 行硬跳过；过渡方案是大函数只跑不依赖 `liveOut` 的局部规则（copy-op-copy、mov+add→lea、load-use 折叠、inc/dec 等）。
+- **CFG 内存优化（`src/core/memcfg.go` 的 `runCFGMemoryOpt`）**：去掉 `len(fn.Blocks) > 48 || len(keys) > 24` 的直接跳过，改用稀疏 key 状态和 worklist 数据流（保留 must-available、store/call 屏障和屏障处的状态收敛）；验收分支/循环存储转发、`atan/cbrt/fmtexp` 不挂起且输出正确。
+- **GVN 边界**：保持 `runGVN` 只做基本块内 load CSE，不恢复沿支配树的跨块 load 转发；跨块转发只由修正后的 `runCFGMemoryOpt` 负责，避免循环/分支 store 后的陈旧值。
+- **聚合拷贝 lowering（实测暴露的优先项）**：`printf("%.2f")` 的 `-core-x64` PE 为 411,648 B（`.text` 410,210 B），其中 `bi_to_digits` 的 `bi t = *x`（5164 B 结构体）被逐字节展开成约 5,168 组 load/store、6.3 万行汇编（约 370 KB `.text`），并因整函数全栈槽产生约 1.5 万条 `[rbp-x]` 存值和 129 KB 栈帧；同程序旧后端 `.text` 仅 72,277 B。应让聚合赋值/初始化走 `memcpy`/`rep movsb`（或按 8 字节分块），并与大函数分配/peephole 改进一起验收。
+
+### core-x64 PE 体积与按需链接实测
+
+- 当前工作区 `-core-x64` 单文件整程序编译。文件大小是 512 B 对齐后的 PE 字节数，节大小取 `objdump -h` 的 VirtualSize：
+
+  | 程序 | core 文件 | core `.text` | 旧后端文件 | 旧后端 `.text` |
+  |---|---:|---:|---:|---:|
+  | `int main(void){return 0;}` | 1,536 B | 28 B | 1,536 B | 89 B |
+  | `printf("hello\n")` | 3,584 B | 2,246 B | 6,656 B | 5,388 B |
+  | `printf("n=%d\n", argc)` | 3,584 B | 2,354 B | 11,264 B | 10,212 B |
+  | `printf("%.2f\n", 3.25)` | 411,648 B | 410,210 B | 74,752 B | 72,277 B |
+  | `bench/toscc/sieve.c` | 1,536 B | 277 B | 2,048 B | 689 B |
+  | `bench/input/array_sum.c` | 1,536 B | 450 B | 2,048 B | 525 B |
+
+  `printf("%d")` 的 PE 文件虽仅 3,584 B，但 `.bss` 有 0x18008（Windows argv 缓冲），SizeOfImage 114,688 B；`%.2f` 的异常体积来自上述 `bi_to_digits` 逐字节聚合拷贝 + 大函数全栈槽。
+- **已做的前端按需裁剪**：`src/goc/corelib.go` 的 `attachCoreLibrarySyms` 从用户 AST 做符号扫描和传递闭包，只把用到的 goclib 函数/全局对象/原型并入 core 模块；`PruneUnreachableFunctions` 再删除不可达定义。`printf` 常量格式特化把纯文本导向 `fwrite`、简单整数导向 `printf_lite`，避免拉入整套浮点格式机。因此单文件整程序 PE 只含可达的 goclib 代码（`return 0` 仅 28 B `.text`，不会带入 printf/malloc）。
+- **尚不是链接期按需抽取**：独立 `-c` 的每个目标会把该翻译单元需要的 goclib 函数内联进自身并写入 `.goc_lib:` 元数据；`gocld` 遇到重复库符号只保留第一个符号定义（`img.deduped`），不会删除后一个目标 `.text` 中已并入的字节（无归档 `.lib/.a` 成员抽取，也无 `--gc-sections` 级段回收）。实测两个都调用 `printf("%d")` 的单元各约 0x7bb `.text`，三对象链接后 `.text` 为 0x101e（近似两份之和）；两个都调用 `strlen` 的单元也各带一份 `strlen`。后续若要在对象链接期真正按需，需要按函数分段/COMDAT + 丢弃未引用段，或改为库对象按符号抽取。
 
 ## 9. 风险与控制
 

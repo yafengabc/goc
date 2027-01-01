@@ -6,7 +6,7 @@
 //	cd tools && go run ./coregolden
 //	cd tools && go run ./coregolden -goc ../bin/goc.exe
 //
-// Known-unimplemented features (bitint, vla_loop) are reported as SKIP when
+// Known-unimplemented features listed in unsupported are reported as SKIP when
 // compilation rejects them; if they start compiling they are executed and
 // compared like any other case.
 package main
@@ -24,9 +24,7 @@ import (
 	"time"
 )
 
-var unsupported = map[string]string{
-	"bitint": "_BitInt lowering",
-}
+var unsupported = map[string]string{}
 
 func main() {
 	rootFlag := flag.String("root", "", "repo root (default: auto-detect from cwd)")
