@@ -115,14 +115,16 @@ func layoutFrame(fn *machine.Function, color map[int]int) (*rvFrame, error) {
 }
 
 type asmEmitter struct {
-	b         strings.Builder
-	m         *machine.Module
-	fn        *machine.Function
-	color     map[int]int
-	frame     *rvFrame
-	labelSeq  int
-	needTrap  bool
-	nextBlock int // emitted next block index for fallthrough, or -1
+	b              strings.Builder
+	m              *machine.Module
+	fn             *machine.Function
+	color          map[int]int
+	frame          *rvFrame
+	labelSeq       int
+	needTrap       bool
+	nextBlock      int // emitted next block index for fallthrough, or -1
+	instrs         int // number of instruction lines emitted by emitf
+	epilogueInstrs int // instruction lines emitted for all return epilogues
 }
 
 func blockLabel(fnName string, idx int) string {
@@ -130,6 +132,7 @@ func blockLabel(fnName string, idx int) string {
 }
 
 func (e *asmEmitter) emitf(format string, args ...any) {
+	e.instrs++
 	fmt.Fprintf(&e.b, "  "+format+"\n", args...)
 }
 
@@ -777,7 +780,10 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 	case machine.OpCall:
 		return e.emitCall(in)
 	case machine.OpRet:
-		return e.emitEpilogue(in)
+		before := e.instrs
+		err := e.emitEpilogue(in)
+		e.epilogueInstrs += e.instrs - before
+		return err
 	case machine.OpUnreachable:
 		e.needTrap = true
 		e.emitf("j %s", fmt.Sprintf(".L%s_trap", e.fn.Name))
@@ -944,14 +950,30 @@ func EmitModule(m *machine.Module) (string, error) {
 // Production callers can use machine.VerifyLight (default CLI) or VerifyOff;
 // tests and CI use VerifyFull.
 func EmitModuleWithOptions(m *machine.Module, opts EmitOptions) (string, error) {
+	text, _, err := emitModule(m, opts, false)
+	return text, err
+}
+
+// EmitModuleWithStats emits RV32 assembly and returns per-function lowering,
+// RA, phi, frame and emitter statistics. It performs the same transform as
+// EmitModuleWithOptions; the stats path adds opt-in liveness snapshots.
+func EmitModuleWithStats(m *machine.Module, opts EmitOptions) (*EmitResult, error) {
+	text, stats, err := emitModule(m, opts, true)
+	if err != nil {
+		return nil, err
+	}
+	return &EmitResult{Text: text, Functions: stats}, nil
+}
+
+func emitModule(m *machine.Module, opts EmitOptions, collect bool) (string, []FunctionEmitStats, error) {
 	if m == nil {
-		return "", fmt.Errorf("nil machine module")
+		return "", nil, fmt.Errorf("nil machine module")
 	}
 	if m.Info != nil && m.Info.WordBits != 0 && m.Info.WordBits != 32 {
-		return "", fmt.Errorf("RV32 emission requires a 32-bit target (got %s)", m.Info.Name)
+		return "", nil, fmt.Errorf("RV32 emission requires a 32-bit target (got %s)", m.Info.Name)
 	}
 	if err := m.VerifyLevel(opts.Verify); err != nil {
-		return "", fmt.Errorf("RV32 emission pre-verify: %w", err)
+		return "", nil, fmt.Errorf("RV32 emission pre-verify: %w", err)
 	}
 	// RV32 epilogues (save/restore/frame restore/ret) are longer than a branch,
 	// so share identical return blocks before allocation. Run this as a
@@ -963,7 +985,7 @@ func EmitModuleWithOptions(m *machine.Module, opts EmitOptions) (string, error) 
 	}
 	if opts.Verify == machine.VerifyFull {
 		if err := m.Verify(); err != nil {
-			return "", fmt.Errorf("RV32 emission post-epilogue verify: %w", err)
+			return "", nil, fmt.Errorf("RV32 emission post-epilogue verify: %w", err)
 		}
 	}
 	neededHelpers := neededRuntimeHelpers(m)
@@ -978,25 +1000,45 @@ func EmitModuleWithOptions(m *machine.Module, opts EmitOptions) (string, error) 
 			wroteData = true
 		}
 		if err := emitGlobalData(&out, g, 4); err != nil {
-			return "", err
+			return "", nil, err
 		}
 	}
 	out.WriteString(".text\n")
+	var allStats []FunctionEmitStats
 	for _, fn := range m.Functions {
 		if fn == nil || fn.External {
 			continue
 		}
+		var fs FunctionEmitStats
+		if collect {
+			fs = FunctionEmitStats{Name: fn.Name, PreRA: fn.StatsWithPressure()}
+		}
 		res, err := machine.AllocateRegisters(fn, rv32AllocSpec())
 		if err != nil {
-			return "", fmt.Errorf("RV32 regalloc @%s: %w", fn.Name, err)
+			return "", nil, fmt.Errorf("RV32 regalloc @%s: %w", fn.Name, err)
+		}
+		if collect {
+			fs.RA = summarizeRA(res)
+			fs.PostRA = fn.Stats()
+			fs.SpillStores = fs.PostRA.SpillStores
+			fs.SpillReloads = fs.PostRA.SpillLoads
 		}
 		machine.CleanupSpillSlots(fn)
-		if err := eliminatePhis(fn, res.Color); err != nil {
-			return "", fmt.Errorf("RV32 phi elimination @%s: %w", fn.Name, err)
+		if collect {
+			fs.PostCleanup = fn.Stats()
+			fs.RemainingSpillSlots = fs.PostCleanup.ReferencedSpillSlots
+		}
+		phiStats, err := eliminatePhisWithStats(fn, res.Color)
+		if err != nil {
+			return "", nil, fmt.Errorf("RV32 phi elimination @%s: %w", fn.Name, err)
+		}
+		if collect {
+			fs.Phi = phiStats
+			fs.PostPhi = fn.Stats()
 		}
 		fr, err := layoutFrame(fn, res.Color)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		e := &asmEmitter{m: m, fn: fn, color: res.Color, frame: fr}
 		if !fn.Internal {
@@ -1004,9 +1046,11 @@ func EmitModuleWithOptions(m *machine.Module, opts EmitOptions) (string, error) 
 		}
 		fmt.Fprintf(&e.b, "  .type %s, @function\n", fn.Name)
 		fmt.Fprintf(&e.b, "%s:\n", fn.Name)
+		beforePrologue := e.instrs
 		if err := e.emitPrologue(fn, res.ParamColors); err != nil {
-			return "", fmt.Errorf("RV32 emit @%s: %w", fn.Name, err)
+			return "", nil, fmt.Errorf("RV32 emit @%s: %w", fn.Name, err)
 		}
+		prologueInstrs := e.instrs - beforePrologue
 		nextNonNil := func(idx int) int {
 			for j := idx + 1; j < len(fn.Blocks); j++ {
 				if fn.Blocks[j] != nil {
@@ -1023,7 +1067,7 @@ func EmitModuleWithOptions(m *machine.Module, opts EmitOptions) (string, error) 
 			fmt.Fprintf(&e.b, "%s:\n", blockLabel(fn.Name, bi))
 			for _, in := range b.Instrs {
 				if err := e.emitInstr(in); err != nil {
-					return "", fmt.Errorf("RV32 emit @%s b%d: %w", fn.Name, bi, err)
+					return "", nil, fmt.Errorf("RV32 emit @%s b%d: %w", fn.Name, bi, err)
 				}
 			}
 		}
@@ -1031,12 +1075,21 @@ func EmitModuleWithOptions(m *machine.Module, opts EmitOptions) (string, error) 
 			fmt.Fprintf(&e.b, ".L%s_trap:\n  j .L%s_trap\n", fn.Name, fn.Name)
 		}
 		fmt.Fprintf(&e.b, "  .size %s, .-%s\n", fn.Name, fn.Name)
-		out.WriteString(e.b.String())
+		text := e.b.String()
+		out.WriteString(text)
+		if collect {
+			fs.Frame = fr.stats()
+			fs.PrologueInstrs = prologueInstrs
+			fs.EpilogueInstrs = e.epilogueInstrs
+			fs.AsmInstrs = e.instrs
+			fs.AsmTextBytes = len(text)
+			allStats = append(allStats, fs)
+		}
 	}
 	for _, name := range rv32RuntimeHelpers {
 		if neededHelpers[name] && rv32RuntimeHelperAsm[name] != "" {
 			out.WriteString(rv32RuntimeHelperAsm[name])
 		}
 	}
-	return out.String(), nil
+	return out.String(), allStats, nil
 }

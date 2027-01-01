@@ -145,8 +145,15 @@ func redirectTargets(in *machine.Instr, from, to int) {
 // register allocation. color maps pre-allocation vregs to physical registers.
 // Critical edges are split when a predecessor has multiple successors.
 func eliminatePhis(fn *machine.Function, color map[int]int) error {
+	_, err := eliminatePhisWithStats(fn, color)
+	return err
+}
+
+// eliminatePhisWithStats is eliminatePhis with move/edge-block counters.
+func eliminatePhisWithStats(fn *machine.Function, color map[int]int) (PhiElimStats, error) {
+	var stats PhiElimStats
 	if fn == nil {
-		return fmt.Errorf("nil function")
+		return stats, fmt.Errorf("nil function")
 	}
 	cfg := machine.BuildCFG(fn)
 	// Snapshot blocks that have phis; newly created edge blocks have none.
@@ -197,13 +204,13 @@ func eliminatePhis(fn *machine.Function, color map[int]int) error {
 			}
 			pb := fn.Blocks[p]
 			if len(pb.Instrs) == 0 {
-				return fmt.Errorf("predecessor b%d has no terminator", p)
+				return stats, fmt.Errorf("predecessor b%d has no terminator", p)
 			}
 			var moves []parallelMove
 			for _, ph := range phis {
 				dstPhys, err := physOf(ph.Dst)
 				if err != nil {
-					return fmt.Errorf("phi result v%d: %w", ph.Dst, err)
+					return stats, fmt.Errorf("phi result v%d: %w", ph.Dst, err)
 				}
 				found := false
 				var src machine.Operand
@@ -216,7 +223,7 @@ func eliminatePhis(fn *machine.Function, color map[int]int) error {
 					case machine.OpndReg:
 						c, err := physOf(inc.Value.Reg)
 						if err != nil {
-							return fmt.Errorf("phi incoming v%d: %w", inc.Value.Reg, err)
+							return stats, fmt.Errorf("phi incoming v%d: %w", inc.Value.Reg, err)
 						}
 						src = machine.Phys(c)
 					case machine.OpndPhys:
@@ -224,12 +231,12 @@ func eliminatePhis(fn *machine.Function, color map[int]int) error {
 					case machine.OpndImm, machine.OpndSym:
 						src = inc.Value
 					default:
-						return fmt.Errorf("phi incoming has unsupported operand %s", inc.Value)
+						return stats, fmt.Errorf("phi incoming has unsupported operand %s", inc.Value)
 					}
 					break
 				}
 				if !found {
-					return fmt.Errorf("phi in b%d missing incoming from predecessor b%d", s, p)
+					return stats, fmt.Errorf("phi in b%d missing incoming from predecessor b%d", s, p)
 				}
 				if src.Kind == machine.OpndPhys && src.Phys == dstPhys {
 					continue
@@ -242,12 +249,15 @@ func eliminatePhis(fn *machine.Function, color map[int]int) error {
 			targets := termTargets(pb.Instrs[len(pb.Instrs)-1])
 			if len(targets) <= 1 {
 				copies := resolveParallel(moves, scratch0)
+				stats.PhiMoves += len(copies)
 				term := pb.Instrs[len(pb.Instrs)-1]
 				pb.Instrs = append(pb.Instrs[:len(pb.Instrs)-1], copies...)
 				pb.Instrs = append(pb.Instrs, term)
 			} else {
 				nb := fn.NewBlock(fmt.Sprintf("%s_phi%d", pb.Name, s))
+				stats.EdgeBlocks++
 				copies := resolveParallel(moves, scratch0)
+				stats.PhiMoves += len(copies)
 				nb.Instrs = append(nb.Instrs, copies...)
 				br := &machine.Instr{Op: machine.OpBr, Dst: -1, Slot: -1, Target: s, True: -1, False: -1, Default: -1}
 				nb.Instrs = append(nb.Instrs, br)
@@ -258,11 +268,12 @@ func eliminatePhis(fn *machine.Function, color map[int]int) error {
 		kept := sb.Instrs[:0]
 		for _, in := range sb.Instrs {
 			if in != nil && in.Op == machine.OpPhi {
+				stats.PhisRemoved++
 				continue
 			}
 			kept = append(kept, in)
 		}
 		sb.Instrs = kept
 	}
-	return nil
+	return stats, nil
 }

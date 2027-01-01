@@ -21,9 +21,16 @@ type RegAllocSpec struct {
 
 // RegAllocResult is the coloring produced by AllocateRegisters.
 type RegAllocResult struct {
-	Color       map[int]int // vreg id -> physical register id
-	Spills      int
-	ParamColors []int // physical color for each function parameter vreg, in order
+	Color map[int]int // vreg id -> physical register id
+	// Spills is kept as an alias of SpillRounds for compatibility with older
+	// callers; new code should read SpillRounds.
+	Spills       int
+	SpillRounds  int
+	SpilledVRegs []int // vregs selected for spilling, in round order
+	ColoredVRegs int   // vregs assigned a color in the final graph
+	ParamSpills  int   // incoming parameters spilled directly to slots
+	Class        RegClass
+	ParamColors  []int // physical color for each function parameter vreg, in order
 }
 
 // AllocateRegisters performs SSA register allocation by iterative graph
@@ -56,6 +63,7 @@ func AllocateRegisters(fn *Function, spec RegAllocSpec) (*RegAllocResult, error)
 		}
 	}
 	spills := 0
+	var spilledVRegs []int
 	for round := 0; round <= spec.MaxSpills; round++ {
 		lv := ComputeLiveness(fn)
 		nodes, adj, callLive, err := buildInterference(fn, lv, spec)
@@ -64,10 +72,16 @@ func AllocateRegisters(fn *Function, spec RegAllocSpec) (*RegAllocResult, error)
 		}
 		colors, spillV := colorGraph(fn, nodes, adj, callLive, spec)
 		if spillV < 0 {
-			res := &RegAllocResult{Color: colors, Spills: spills}
+			paramSpills := 0
+			res := &RegAllocResult{
+				Color: colors, Spills: spills, SpillRounds: spills,
+				SpilledVRegs: append([]int(nil), spilledVRegs...),
+				ColoredVRegs: len(colors), Class: spec.Class,
+			}
 			for i, p := range fn.Params {
 				if i < len(fn.ParamSlots) && fn.ParamSlots[i] >= 0 {
 					res.ParamColors = append(res.ParamColors, -1)
+					paramSpills++
 					continue
 				}
 				c, ok := colors[p]
@@ -76,6 +90,7 @@ func AllocateRegisters(fn *Function, spec RegAllocSpec) (*RegAllocResult, error)
 				}
 				res.ParamColors = append(res.ParamColors, c)
 			}
+			res.ParamSpills = paramSpills
 			return res, nil
 		}
 		if spills >= spec.MaxSpills {
@@ -84,6 +99,7 @@ func AllocateRegisters(fn *Function, spec RegAllocSpec) (*RegAllocResult, error)
 		slot := fn.NewStackSlot(4, 4)
 		slot.VReg = spillV
 		spillVReg(fn, spillV, slot.ID)
+		spilledVRegs = append(spilledVRegs, spillV)
 		spills++
 	}
 	return nil, fmt.Errorf("register allocation did not converge")

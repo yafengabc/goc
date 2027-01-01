@@ -305,20 +305,69 @@ func SimplifyBranches(fn *Function) int {
 // Optimize runs the target-independent machine cleanup pipeline to a bounded
 // fixed point and returns the number of removed/rewritten instructions.
 func Optimize(fn *Function) int {
+	return optimizeMachine(fn, nil)
+}
+
+// PassDelta records one machine optimization pass invocation. Before/After are
+// cheap structural Stats snapshots (without liveness pressure).
+type PassDelta struct {
+	Round   int    `json:"round"`
+	Pass    string `json:"pass"`
+	Changes int    `json:"changes"`
+	Before  Stats  `json:"before"`
+	After   Stats  `json:"after"`
+}
+
+// OptimizeReport is the detailed result of OptimizeWithReport.
+type OptimizeReport struct {
+	TotalChanges int         `json:"total_changes"`
+	Rounds       int         `json:"rounds"`
+	Passes       []PassDelta `json:"passes"`
+}
+
+// OptimizeWithReport runs the same fixed-point pipeline as Optimize while
+// recording per-pass change counts and before/after stats snapshots.
+func OptimizeWithReport(fn *Function) OptimizeReport {
+	rep := OptimizeReport{}
+	rep.TotalChanges = optimizeMachine(fn, &rep)
+	return rep
+}
+
+func optimizeMachine(fn *Function, report *OptimizeReport) int {
 	if fn == nil {
 		return 0
 	}
 	total := 0
 	for round := 0; round < 16; round++ {
 		changed := 0
-		changed += CopyPropagate(fn)
-		changed += LocalCSE(fn)
-		changed += FoldTrivialPhis(fn)
-		changed += SimplifyBranches(fn)
-		changed += ThreadBranches(fn)
-		changed += DeadCodeElim(fn)
+		roundChanges := 0
+		run := func(name string, pass func(*Function) int) {
+			var before Stats
+			if report != nil {
+				before = fn.Stats()
+			}
+			n := pass(fn)
+			if report != nil {
+				after := fn.Stats()
+				report.Passes = append(report.Passes, PassDelta{
+					Round: round, Pass: name, Changes: n,
+					Before: before, After: after,
+				})
+			}
+			changed += n
+			roundChanges += n
+		}
+		run("CopyPropagate", CopyPropagate)
+		run("LocalCSE", LocalCSE)
+		run("FoldTrivialPhis", FoldTrivialPhis)
+		run("SimplifyBranches", SimplifyBranches)
+		run("ThreadBranches", ThreadBranches)
+		run("DeadCodeElim", DeadCodeElim)
 		total += changed
-		if changed == 0 {
+		if report != nil {
+			report.Rounds++
+		}
+		if roundChanges == 0 {
 			break
 		}
 	}

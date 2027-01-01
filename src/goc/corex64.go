@@ -98,6 +98,17 @@ func CoreX64InternalSymbols(m *core.Module) map[string]bool {
 	return out
 }
 
+// CoreX64EmitStats records the legacy x64 backend's assembly size before and
+// after the textual peephole. Bytes are assembly text bytes, not final PE
+// .text bytes; use an object file for the final code size.
+type CoreX64EmitStats struct {
+	PrePeepholeAsmInstrs  int  `json:"pre_peephole_asm_instrs"`
+	PostPeepholeAsmInstrs int  `json:"post_peephole_asm_instrs"`
+	PrePeepholeAsmBytes   int  `json:"pre_peephole_asm_bytes"`
+	PostPeepholeAsmBytes  int  `json:"post_peephole_asm_bytes"`
+	PeepholeDisabled      bool `json:"peephole_disabled"`
+}
+
 // EmitCoreX64 emits a complete Win64 PE assembly program for m.
 func EmitCoreX64(m *core.Module) (string, error) {
 	return EmitCoreX64WithOptions(m, CoreX64Options{})
@@ -105,47 +116,59 @@ func EmitCoreX64(m *core.Module) (string, error) {
 
 // EmitCoreX64WithOptions emits Win64 assembly for m under opts.
 func EmitCoreX64WithOptions(m *core.Module, opts CoreX64Options) (string, error) {
+	text, _, err := emitCoreX64(m, opts, false)
+	return text, err
+}
+
+// EmitCoreX64WithStats is EmitCoreX64WithOptions plus assembly-size stats
+// around the textual peephole (useful for -core-no-peephole A/B diagnostics).
+func EmitCoreX64WithStats(m *core.Module, opts CoreX64Options) (string, CoreX64EmitStats, error) {
+	return emitCoreX64(m, opts, true)
+}
+
+func emitCoreX64(m *core.Module, opts CoreX64Options, collectStats bool) (string, CoreX64EmitStats, error) {
+	var stats CoreX64EmitStats
 	if m == nil || m.Target == nil {
-		return "", fmt.Errorf("core module has no target")
+		return "", stats, fmt.Errorf("core module has no target")
 	}
 	if m.Target.Name != "x86_64-windows" {
-		return "", fmt.Errorf("core x64 backend currently supports x86_64-windows only (got %s)", m.Target.Name)
+		return "", stats, fmt.Errorf("core x64 backend currently supports x86_64-windows only (got %s)", m.Target.Name)
 	}
 	if err := m.Verify(); err != nil {
-		return "", fmt.Errorf("core IR verification failed: %w", err)
+		return "", stats, fmt.Errorf("core IR verification failed: %w", err)
 	}
 	// Split small non-escaping aggregate allocas into scalar field allocas
 	// before mem2reg so local struct/array fields can become SSA values too.
 	if err := core.ScalarReplaceAllocas(m); err != nil {
-		return "", fmt.Errorf("core SROA: %w", err)
+		return "", stats, fmt.Errorf("core SROA: %w", err)
 	}
 	// Run the scalar mem2reg pass before lowering. Codegen then sees SSA
 	// phis instead of alloca/load/store traffic; array/escaped allocas remain
 	// in memory. The pass is idempotent on already-promoted modules.
 	if err := core.PromoteAllocas(m); err != nil {
-		return "", fmt.Errorf("core promote allocas: %w", err)
+		return "", stats, fmt.Errorf("core promote allocas: %w", err)
 	}
 	// Scalar simplification + dead pure instruction elimination before the
 	// register allocator/back end sees the SSA values.
 	if err := core.Simplify(m); err != nil {
-		return "", fmt.Errorf("core simplify: %w", err)
+		return "", stats, fmt.Errorf("core simplify: %w", err)
 	}
 	if inlined, err := core.InlineSimpleCalls(m); err != nil {
-		return "", fmt.Errorf("core inline: %w", err)
+		return "", stats, fmt.Errorf("core inline: %w", err)
 	} else if inlined {
 		if err := core.Simplify(m); err != nil {
-			return "", fmt.Errorf("core simplify after inline: %w", err)
+			return "", stats, fmt.Errorf("core simplify after inline: %w", err)
 		}
 	}
 	if !opts.Relocatable {
 		core.PruneUnreachableFunctions(m)
 		if err := m.Verify(); err != nil {
-			return "", fmt.Errorf("core prune unreachable: %w", err)
+			return "", stats, fmt.Errorf("core prune unreachable: %w", err)
 		}
 	}
 	core.LayoutBlocks(m)
 	if err := m.Verify(); err != nil {
-		return "", fmt.Errorf("core layout blocks: %w", err)
+		return "", stats, fmt.Errorf("core layout blocks: %w", err)
 	}
 	// Targeted SSE2 loop vectorization trades code size for speed, so explicit
 	// size-oriented/disabled levels (-O0/-O1/-Os/-Oz) keep loops scalar;
@@ -198,7 +221,7 @@ func EmitCoreX64WithOptions(m *core.Module, opts CoreX64Options) (string, error)
 			continue
 		}
 		if old, ok := imports[label]; ok && old != "" && old != fn.ImportLibrary {
-			return "", fmt.Errorf("extern @%s imported from both %s and %s", fn.Name, old, fn.ImportLibrary)
+			return "", stats, fmt.Errorf("extern @%s imported from both %s and %s", fn.Name, old, fn.ImportLibrary)
 		}
 		imports[label] = fn.ImportLibrary
 	}
@@ -237,7 +260,7 @@ func EmitCoreX64WithOptions(m *core.Module, opts CoreX64Options) (string, error)
 			continue
 		}
 		if err := g.emitFunction(fn); err != nil {
-			return "", err
+			return "", stats, err
 		}
 	}
 	g.emitIATThunks()
@@ -246,12 +269,25 @@ func EmitCoreX64WithOptions(m *core.Module, opts CoreX64Options) (string, error)
 	}
 	g.emitVecConsts()
 	if err := g.emitGlobals(); err != nil {
-		return "", err
+		return "", stats, err
+	}
+	raw := g.out.String()
+	if collectStats {
+		stats.PrePeepholeAsmInstrs, stats.PrePeepholeAsmBytes = asmLineStats(raw)
 	}
 	if opts.NoPeephole {
-		return g.out.String(), nil
+		if collectStats {
+			stats.PeepholeDisabled = true
+			stats.PostPeepholeAsmInstrs = stats.PrePeepholeAsmInstrs
+			stats.PostPeepholeAsmBytes = stats.PrePeepholeAsmBytes
+		}
+		return raw, stats, nil
 	}
-	return peepholeCoreX64(g.out.String(), m), nil
+	final := peepholeCoreX64(raw, m)
+	if collectStats {
+		stats.PostPeepholeAsmInstrs, stats.PostPeepholeAsmBytes = asmLineStats(final)
+	}
+	return final, stats, nil
 }
 
 // collectIATThunks finds imported DLL functions whose address is needed by a

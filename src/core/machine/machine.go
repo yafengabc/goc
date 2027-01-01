@@ -579,37 +579,6 @@ func (m *Module) String() string {
 	return b.String()
 }
 
-// Stats summarizes the machine function size for A/B comparisons of passes.
-type Stats struct {
-	Instrs int
-	Phis   int
-	Blocks int
-	VRegs  int
-	Moves  int
-}
-
-func (f *Function) Stats() Stats {
-	s := Stats{Blocks: len(f.Blocks), VRegs: len(f.VRegs)}
-	for _, b := range f.Blocks {
-		if b == nil {
-			continue
-		}
-		for _, in := range b.Instrs {
-			if in == nil {
-				continue
-			}
-			s.Instrs++
-			if in.Op == OpPhi {
-				s.Phis++
-			}
-			if in.Op == OpMv {
-				s.Moves++
-			}
-		}
-	}
-	return s
-}
-
 // VerifyLevel selects how much verification a caller wants.
 //
 // VerifyOff skips verification entirely (production compilers can use this

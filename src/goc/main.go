@@ -428,24 +428,38 @@ func buildProgram(cfg buildCfg, isCC bool) (string, error) {
 }
 
 func optimizeCoreForMIR(mod *core.Module) error {
+	return optimizeCoreForMIRWithStats(mod, nil)
+}
+
+func optimizeCoreForMIRWithStats(mod *core.Module, collector *statsCollector) error {
+	collector.addCoreStage("initial", mod)
 	if err := core.ScalarReplaceAllocas(mod); err != nil {
 		return fmt.Errorf("core SROA: %w", err)
 	}
+	collector.addCoreStage("sroa", mod)
 	if err := core.PromoteAllocas(mod); err != nil {
 		return fmt.Errorf("core promote allocas: %w", err)
 	}
+	collector.addCoreStage("promote-allocas", mod)
 	if err := core.Simplify(mod); err != nil {
 		return fmt.Errorf("core simplify: %w", err)
 	}
-	if inlined, err := core.InlineSimpleCalls(mod); err != nil {
+	collector.addCoreStage("simplify", mod)
+	inlined, err := core.InlineSimpleCalls(mod)
+	if err != nil {
 		return fmt.Errorf("core inline: %w", err)
-	} else if inlined {
+	}
+	collector.addCoreStage("inline", mod)
+	if inlined {
 		if err := core.Simplify(mod); err != nil {
 			return fmt.Errorf("core simplify after inline: %w", err)
 		}
+		collector.addCoreStage("simplify-after-inline", mod)
 	}
 	core.PruneUnreachableFunctions(mod)
+	collector.addCoreStage("prune-unreachable", mod)
 	core.LayoutBlocks(mod)
+	collector.addCoreStage("layout-blocks", mod)
 	return mod.Verify()
 }
 
@@ -485,27 +499,37 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 		return "", nil
 	}
 	if cfg.emitRiscvAsm {
+		collector := newStatsCollector(cfg)
+		collector.setTarget("riscv32")
 		mod, err := GenCoreModuleTarget(prog, core.RV32(), coreUnit)
 		if err != nil {
 			return "", fmt.Errorf("core IR: %w", err)
 		}
-		if err := optimizeCoreForMIR(mod); err != nil {
+		if err := optimizeCoreForMIRWithStats(mod, collector); err != nil {
 			return "", err
 		}
 		mir, err := riscv.LowerModuleWithOptions(mod, riscv.LowerOptions{Verify: cfg.mirVerify})
 		if err != nil {
 			return "", fmt.Errorf("riscv MIR: %w", err)
 		}
-		for _, fn := range mir.Functions {
-			if fn == nil || fn.External {
-				continue
+		collector.addMIRStage("after-lower", mir, nil)
+		reports := optimizeMIRModuleForStats(mir, cfg, "riscv-mir-opt", false)
+		collector.addMIRStage("after-opt", mir, reports)
+		var text string
+		if collector != nil {
+			res, err := riscv.EmitModuleWithStats(mir, riscv.EmitOptions{Verify: cfg.mirVerify})
+			if err != nil {
+				return "", fmt.Errorf("riscv asm: %w", err)
 			}
-			machine.Optimize(fn)
+			text = res.Text
+			collector.report.RiscvEmit = res.Functions
+		} else {
+			text, err = riscv.EmitModuleWithOptions(mir, riscv.EmitOptions{Verify: cfg.mirVerify})
+			if err != nil {
+				return "", fmt.Errorf("riscv asm: %w", err)
+			}
 		}
-		text, err := riscv.EmitModuleWithOptions(mir, riscv.EmitOptions{Verify: cfg.mirVerify})
-		if err != nil {
-			return "", fmt.Errorf("riscv asm: %w", err)
-		}
+		collector.flush()
 		if cfg.outFile != "" && !isDir(cfg.outFile) {
 			if err := os.WriteFile(cfg.outFile, []byte(text), 0644); err != nil {
 				return "", err
@@ -516,33 +540,28 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 		return "", nil
 	}
 	if cfg.emitRiscvMIR {
+		collector := newStatsCollector(cfg)
+		collector.setTarget("riscv32")
 		mod, err := GenCoreModuleTarget(prog, core.RV32(), coreUnit)
 		if err != nil {
 			return "", fmt.Errorf("core IR: %w", err)
 		}
-		if err := optimizeCoreForMIR(mod); err != nil {
+		if err := optimizeCoreForMIRWithStats(mod, collector); err != nil {
 			return "", err
 		}
 		mir, err := riscv.LowerModuleWithOptions(mod, riscv.LowerOptions{Verify: cfg.mirVerify})
 		if err != nil {
 			return "", fmt.Errorf("riscv MIR: %w", err)
 		}
+		collector.addMIRStage("after-lower", mir, nil)
 		if cfg.riscvMIROpt {
-			for _, fn := range mir.Functions {
-				if fn == nil || fn.External {
-					continue
-				}
-				before := fn.Stats()
-				removed := machine.Optimize(fn)
-				after := fn.Stats()
-				fmt.Fprintf(os.Stderr, "riscv-mir-opt @%s: instr %d->%d moves %d->%d phis %d->%d changes=%d\n",
-					fn.Name, before.Instrs, after.Instrs, before.Moves, after.Moves,
-					before.Phis, after.Phis, removed)
-			}
+			reports := optimizeMIRModuleForStats(mir, cfg, "riscv-mir-opt", true)
+			collector.addMIRStage("after-opt", mir, reports)
 			if err := mir.VerifyLevel(cfg.mirVerify); err != nil {
 				return "", fmt.Errorf("riscv MIR verify after passes: %w", err)
 			}
 		}
+		collector.flush()
 		text := mir.String()
 		if cfg.outFile != "" && !isDir(cfg.outFile) {
 			if err := os.WriteFile(cfg.outFile, []byte(text), 0644); err != nil {
@@ -554,37 +573,32 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 		return "", nil
 	}
 	if cfg.emitX64MIR {
+		collector := newStatsCollector(cfg)
 		ti := core.X86_64Windows()
 		if cfg.linux {
 			ti = core.X86_64Linux()
 		}
+		collector.setTarget(ti.Name)
 		mod, err := GenCoreModuleTarget(prog, ti, coreUnit)
 		if err != nil {
 			return "", fmt.Errorf("core IR: %w", err)
 		}
-		if err := optimizeCoreForMIR(mod); err != nil {
+		if err := optimizeCoreForMIRWithStats(mod, collector); err != nil {
 			return "", err
 		}
 		mir, err := amd64.LowerModuleWithOptions(mod, amd64.LowerOptions{Verify: cfg.mirVerify})
 		if err != nil {
 			return "", fmt.Errorf("x64 MIR: %w", err)
 		}
+		collector.addMIRStage("after-lower", mir, nil)
 		if cfg.x64MIROpt {
-			for _, fn := range mir.Functions {
-				if fn == nil || fn.External {
-					continue
-				}
-				before := fn.Stats()
-				removed := machine.Optimize(fn)
-				after := fn.Stats()
-				fmt.Fprintf(os.Stderr, "x64-mir-opt @%s: instr %d->%d moves %d->%d phis %d->%d changes=%d\n",
-					fn.Name, before.Instrs, after.Instrs, before.Moves, after.Moves,
-					before.Phis, after.Phis, removed)
-			}
+			reports := optimizeMIRModuleForStats(mir, cfg, "x64-mir-opt", true)
+			collector.addMIRStage("after-opt", mir, reports)
 			if err := mir.VerifyLevel(cfg.mirVerify); err != nil {
 				return "", fmt.Errorf("x64 MIR verify after passes: %w", err)
 			}
 		}
+		collector.flush()
 		text := mir.String()
 		if cfg.outFile != "" && !isDir(cfg.outFile) {
 			if err := os.WriteFile(cfg.outFile, []byte(text), 0644); err != nil {
@@ -596,19 +610,31 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 		return "", nil
 	}
 	if cfg.coreX64 {
+		collector := newStatsCollector(cfg)
+		collector.setTarget("x86_64-windows")
 		mod, err := GenCoreModuleUnitWithLibrary(prog, cfg.linux, coreUnit)
 		if err != nil {
 			return "", fmt.Errorf("core IR: %w", err)
 		}
-		asm, err := EmitCoreX64WithOptions(mod, CoreX64Options{
+		collector.addCoreStage("initial", mod)
+		opts := CoreX64Options{
 			Relocatable: cfg.mode == "object",
 			OptLevel:    cfg.opt,
 			OptSet:      cfg.optSet,
 			NoPeephole:  cfg.coreNoPeephole,
-		})
+		}
+		var asm string
+		if collector != nil {
+			var xstats CoreX64EmitStats
+			asm, xstats, err = EmitCoreX64WithStats(mod, opts)
+			collector.report.X64ASM = &xstats
+		} else {
+			asm, err = EmitCoreX64WithOptions(mod, opts)
+		}
 		if err != nil {
 			return "", fmt.Errorf("core x64 backend: %w", err)
 		}
+		collector.flush()
 		asmPath, outPath := outputPaths(cfg.inputs[0], cfg.outFile, cfg.linux, cfg.mode == "asm")
 		if asmPath != "" {
 			if dir := filepath.Dir(asmPath); dir != "" && dir != "." {
@@ -904,6 +930,9 @@ type buildCfg struct {
 	mirVerify      machine.VerifyLevel // -mir-verify=off|light|full (production CLI default: light)
 	coreX64        bool                // -core-x64: use the new core IR + x64 backend (M2 initial)
 	coreNoPeephole bool                // -core-no-peephole: disable final asm peephole (diagnostics)
+	stats          bool                // -stats: print layered pass/lowering stats to stderr
+	statsJSON      bool                // -stats-json: print layered stats as JSON to stderr
+	passTrace      bool                // -pass-trace: record per-pass MachineIR deltas
 	rtdiag         bool                // -rtdiag: compile-time diagnostic runtime (memory tracker)
 	outFile        string
 	defines        []string
@@ -1046,6 +1075,18 @@ func parseArgs(args []string) (buildCfg, bool) {
 		}
 		if arg == "-emit-riscv-asm" || arg == "--emit-riscv-asm" {
 			cfg.emitRiscvAsm = true
+			continue
+		}
+		if arg == "-stats" || arg == "--stats" {
+			cfg.stats = true
+			continue
+		}
+		if arg == "-stats-json" || arg == "--stats-json" {
+			cfg.statsJSON = true
+			continue
+		}
+		if arg == "-pass-trace" || arg == "--pass-trace" {
+			cfg.passTrace = true
 			continue
 		}
 		if arg == "-mir-verify" || strings.HasPrefix(arg, "-mir-verify=") {
@@ -1255,6 +1296,9 @@ Options:
   -D<name>[=val]  predefine a macro (val defaults to 1)
   -I<dir>         add a header search directory
   -target linux   emit a Linux ELF64 instead of a Windows PE32+
+  -stats          print layered Core/MIR/RA/frame statistics to stderr
+  -stats-json     print layered statistics as JSON to stderr
+  -pass-trace     record per-pass MachineIR deltas (with -stats/-stats-json)
   -mwindows       PE subsystem 2 (windows GUI): no console window is
                   allocated; hInstance comes from GetModuleHandleA(NULL)
   -rt, -rtdiag    enable the diagnostic runtime (memory tracker, redzone OOB

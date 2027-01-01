@@ -336,6 +336,8 @@ Core SSA IR → RIR8/V2 lowering/合法化 → RIR8/V2 bytecode IR（CFG/虚拟�
 
 目的：现有 `machine.Stats` 只有 `Instrs/Phis/Blocks/VRegs/Moves`，`VRegs = len(fn.VRegs)` 是累计分配过的 ID 数（copy prop/DCE 不回收、spill 还会新增），不能代表 lowering/RA 压力；Core 层尚无统计，RV32 的 RA/槽位/帧统计藏在 `EmitModuleWithOptions` 内部。按以下分层补齐，指标用于定位问题，最终验收仍是正确性与实际 `.text`/运行结果。
 
+> **实现状态（首轮已落地）**：Core/MIR pre-RA/RA/post-RA/phi/frame/emitter 指标、`mirtool`/`goc` 的 `-stats`/`-stats-json`/`-pass-trace`、旧 x64 peephole A/B 计数均已实现并有单测；`amd64` post-RA/frame 等 x64 MIR RA/emitter 落地后再补，RIR8 指标随 P3 补。详见 §8 第 9 条。
+
 1. **Core SSA IR 层（轻量计数）**
    - 为 `core.Function`/`Module` 提供 `Stats`：`Blocks`（区分 total/reachable）、`Instrs`、`Phis`、`Params`、`SSADefs`（按块内指令 `Result != nil` 统计，不直接用 `len(fn.Values)`）、`Allocas`、`Calls`、`Loads`、`Stores`、`GEPs`、`Casts`、`WideDefs`（i64/f64 等需合法化的值）。
    - 统计必须覆盖所有 CFG 终结符和 phi incoming；不把 Core SSA 值叫 `VRegs`。Core 暂无共享 DefUse/liveness，先做轻量计数，`MaxLiveValues` 作为后续可选分析，不阻塞本项。
@@ -413,6 +415,8 @@ Core SSA IR → RIR8/V2 lowering/合法化 → RIR8/V2 bytecode IR（CFG/虚拟�
 6. **进入 P1**：先实现 RV32 `StackSlot` + ABI + liveness/phi 消除 + 参数化 Chaitin-Briggs RA + 汇编文本发射，固定可复现的 RV32 运行验证环境；先跑通 `bench/toscc` 纯 32 位整数/指针用例。
 7. **P1.5（当前优先）**：按 §4 P1.5 补齐多后端基础设施：统一 Target/DataLayout/ABI/Legalizer；清理 `machine` 泛型表中的 RISC-V 专有 opcode；抽取 AliasAnalysis/MemoryEffects、LoopInfo/分析缓存；定义 Emitter/输出契约；预留 machine 层与 source location/unwind 接口，并用 RV32 解释器、x64 golden 验证不回退。
 8. **P1.6（与 P1.5 并行，当前优先）**：落地 Core IR 参考解释器与跨目标差分 runner；补 post-RA MachineVerifier、Go fuzz、`-race`/`go vet` 门禁；与 clang/gcc 对象互调测试结构体/varargs/浮点/栈对齐/重定位；统一 CLI emit/dump/verify、反汇编/转储和 `tools/testmatrix`；接入 §5.3 的 Core/MIR/RA/frame 分层统计（`mirtool`/`goc` 的 `-stats`、`-stats-json`、压力指标单测）；RIR8 在 P3 接入 bytecode verifier/反汇编/VM 对拍。
-9. **统计指标实现（紧随 P1.5/P1.6，按 §5.3 分层）**：先加 Core `Stats` 和 MIR pre-RA `Defined/Used/Live/MaxLiveByClass`、槽位统计；再把 `RegAllocResult`、`CleanupSpillSlots`、phi 消除和 `riscv` frame/emitter 统计暴露出来；最后补 `machine.Optimize` 分 pass 报告、旧 x64 peephole 临时 A/B 和 JSON 输出。避免把统计压力计算放进默认生产编译路径。
+9. **统计指标实现（§5.3，首轮已落地）**：
+   - 已完成：`core.Function.Stats`/`Module.Stats` 与 `optimizeCoreForMIR` 阶段快照；MIR pre-RA `Defined/Used/Live/MaxLiveByClass`、`PairDefs`、槽位/引用槽位/spill load-store 统计（`Stats` 保持廉价，压力由 `StatsWithPressure` 显式计算）；`RegAllocResult` 的 `SpillRounds/SpilledVRegs/ColoredVRegs/ParamSpills/Class`；`CleanupSpillSlots` 前后快照、phi 消除统计、`riscv.EmitModuleWithStats` 暴露 frame/emitter 统计且保留旧 `EmitModule*` 签名；`machine.OptimizeWithReport` 分 pass 记录；`mirtool`/`goc` 的 `-stats`、`-stats-json`、`-pass-trace`；旧 core x64 `EmitCoreX64WithStats`/`asmLineStats` 记录 peephole 前后汇编计数与 `-core-no-peephole` 标记。单测覆盖线性链、菱形/phi、跨 call、pair 输出、槽位清理、RV32 spill/loop 发射与统计 JSON 确定性。
+   - 剩余：`amd64` MIR 目前只有 lowering，post-RA/frame/emitter 指标随 P2 x64 MIR RA/emitter 落地补；RIR8/V2 的 bytecode 指标随 P3 补；精确 `.text` 仍在对象/链接产物上统计，现有 `AsmTextBytes` 只是诊断口径。
 10. **P1.5/P1.6 验收通过后**：启动 P2 x64 MIR 的 flag 融合、XMM/浮点/varargs/聚合/重定位 parity 工作，并明确“发射汇编给现有 `goa`”的边界；peephole 按 §5.1 先迁共享 MIR 的 CFG/copy/栈槽清理，再迁 x64 目标 MIR 地址/访存模式，最后用 `-core-no-peephole` 归因并收缩文本 peephole。
 11. **P2 稳定后进入 P3（第三后端 RIR8/V2）**：新建 `src/core/rir8`，在 Core SSA IR 之后接独立 lowering → bytecode IR → verifier/局部优化 → bytecode image 链路；先跑通整数/指针和 >8 位类型合法化语料并用 RIR8/V2 VM 对拍 x64，再评估常量池/槽压缩/superinstruction 与后续 RIR64 方言；不经过原生 MachineIR 的物理 RA/帧布局/汇编对象层。
