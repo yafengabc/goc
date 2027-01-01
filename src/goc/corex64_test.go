@@ -990,6 +990,37 @@ int main(void) {
 	}
 }
 
+func TestCoreX64LargeAggregateCopy(t *testing.T) {
+	src := `
+struct Big { unsigned char d[137]; int tail; };
+static struct Big g;
+int main(void) {
+    for (int i = 0; i < 137; i++) g.d[i] = (unsigned char)(i * 7 + 3);
+    g.tail = 42;
+    struct Big a = g;
+    a.d[10] ^= 1;
+    struct Big b;
+    b = a;
+    b.d[10] ^= 1;
+    int sum = 0;
+    for (int i = 0; i < 137; i++) {
+        if (b.d[i] != (unsigned char)(i * 7 + 3)) return 97;
+        sum += b.d[i];
+    }
+    if (b.tail != 42) return 98;
+    if (a.d[10] != 72 || b.d[10] != 73) return 99;
+    b = b;
+    g = b;
+    return sum % 100 + g.tail;
+}`
+	coreRunExit(t, src, 69)
+	if runtime.GOOS == "windows" {
+		if got := linkCoreObjectsAndExit(t, src); got != 69 {
+			t.Fatalf("object large aggregate copy exit = %d, want 69", got)
+		}
+	}
+}
+
 func TestCoreX64BitFields(t *testing.T) {
 	src := `
 struct B { unsigned int a:3; unsigned int b:5; int c:6; int d:10; unsigned char e:4; unsigned char f:4; };

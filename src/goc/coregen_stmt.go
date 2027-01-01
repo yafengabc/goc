@@ -611,6 +611,9 @@ func (fg *funcGen) memberFieldAddr(base *core.Value, st *frontend.Type, name str
 // emitAggregateCopy copies ct's object bytes from srcAddr to dstAddr. The
 // backend has no aggregate SSA values, so this is an explicit byte copy via
 // bitcast *i8 pointers; it also copies padding (harmless and deterministic).
+// Small objects stay inline (8-byte chunks plus a byte tail); larger objects
+// call a shared byte-copy loop helper so a 5 KB struct assignment does not
+// unroll into thousands of IR instructions.
 func (fg *funcGen) emitAggregateCopy(dstAddr, srcAddr *core.Value, ct *core.Type) error {
 	sz, err := fg.cg.ti.SizeOf(ct)
 	if err != nil {
@@ -621,7 +624,25 @@ func (fg *funcGen) emitAggregateCopy(dstAddr, srcAddr *core.Value, ct *core.Type
 	}
 	dstP := fg.b.BitCast(dstAddr, core.PtrTo(core.I8))
 	srcP := fg.b.BitCast(srcAddr, core.PtrTo(core.I8))
-	for off := int64(0); off < sz; off++ {
+	if sz > 32 {
+		helper, err := fg.cg.aggCopyHelper()
+		if err != nil {
+			return err
+		}
+		fg.b.Call(helper, dstP, srcP, fg.b.ConstInt(sz, core.I64))
+		return nil
+	}
+	off := int64(0)
+	if sz >= 8 {
+		dstQ := fg.b.BitCast(dstAddr, core.PtrTo(core.I64))
+		srcQ := fg.b.BitCast(srcAddr, core.PtrTo(core.I64))
+		for ; off+8 <= sz; off += 8 {
+			idx := fg.b.ConstInt(off/8, core.I64)
+			v := fg.b.Load(fg.b.GEP(srcQ, idx), 1, false)
+			fg.b.Store(fg.b.GEP(dstQ, idx), v, 1, false)
+		}
+	}
+	for ; off < sz; off++ {
 		idx := fg.b.ConstInt(off, core.I64)
 		sa := fg.b.GEP(srcP, idx)
 		v := fg.b.Load(sa, 1, false)

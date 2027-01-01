@@ -124,32 +124,41 @@ func attachCoreLibrarySyms(prog *frontend.Program, linux bool) (*frontend.Progra
 	needVLA := false
 	needBitInt := false
 	var typeHasBig func(*frontend.Type) bool
-	typeHasBig = func(t *frontend.Type) bool {
-		if t == nil {
+	typeHasBig = func(root *frontend.Type) bool {
+		// Struct/union types can refer back to themselves through pointer
+		// members (linked lists, trees); track the current DFS path so type
+		// scanning terminates instead of recursing forever.
+		seen := map[*frontend.Type]bool{}
+		var has func(*frontend.Type) bool
+		has = func(t *frontend.Type) bool {
+			if t == nil || seen[t] {
+				return false
+			}
+			seen[t] = true
+			switch t.Kind {
+			case frontend.KBitInt:
+				return true
+			case frontend.KArr, frontend.KPtr:
+				return has(t.Elem)
+			case frontend.KStruct, frontend.KUnion:
+				for _, m := range t.Members {
+					if m != nil && has(m.Type) {
+						return true
+					}
+				}
+			case frontend.KFunc:
+				if has(t.Ret) {
+					return true
+				}
+				for _, pt := range t.Params {
+					if has(pt) {
+						return true
+					}
+				}
+			}
 			return false
 		}
-		switch t.Kind {
-		case frontend.KBitInt:
-			return true
-		case frontend.KArr, frontend.KPtr:
-			return typeHasBig(t.Elem)
-		case frontend.KStruct, frontend.KUnion:
-			for _, m := range t.Members {
-				if m != nil && typeHasBig(m.Type) {
-					return true
-				}
-			}
-		case frontend.KFunc:
-			if typeHasBig(t.Ret) {
-				return true
-			}
-			for _, pt := range t.Params {
-				if typeHasBig(pt) {
-					return true
-				}
-			}
-		}
-		return false
+		return has(root)
 	}
 	for _, f := range prog.Funcs {
 		if f == nil {

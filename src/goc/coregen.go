@@ -50,6 +50,7 @@ type coreGen struct {
 	dllWrapperSeq int
 	userFuncs     map[string]bool
 	userVarNames  map[string]bool
+	aggCopyFn     *core.Function
 }
 
 type funcGen struct {
@@ -1689,6 +1690,66 @@ func (fg *funcGen) lookupVar(name string) *coreVar {
 
 func (fg *funcGen) lookupFunction(name string) (*core.Function, error) {
 	return fg.cg.lookupFunction(name)
+}
+
+// aggCopyHelper returns a synthetic void(dst *i8, src *i8, n i64) function
+// that copies n bytes forward. It is created on demand by large aggregate
+// assignments so 5 KB struct copies become a call plus a tiny loop instead of
+// thousands of unrolled scalar loads/stores (which also push the containing
+// function over the register allocator's large-function fallback threshold).
+func (cg *coreGen) aggCopyHelper() (*core.Function, error) {
+	if cg.aggCopyFn != nil {
+		return cg.aggCopyFn, nil
+	}
+	base := "__goc_agg_copy"
+	if cg.unitPrefix != "" {
+		base = "__goc_static_fn_" + cg.unitPrefix + "_agg_copy"
+	}
+	name := base
+	for n := 1; ; n++ {
+		dup := false
+		for _, fn := range cg.mod.Functions {
+			if fn != nil && fn.Name == name {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			break
+		}
+		name = fmt.Sprintf("%s_%d", base, n)
+	}
+	ptr8 := core.PtrTo(core.I8)
+	ft := core.FuncOf(core.VoidType, []*core.Type{ptr8, ptr8, core.I64}, false)
+	fn, err := cg.mod.NewFunction(name, ft, []string{"dst", "src", "n"})
+	if err != nil {
+		return nil, err
+	}
+	fn.Internal = true
+	b := core.NewBuilder(fn)
+	dst, src, count := fn.Params[0], fn.Params[1], fn.Params[2]
+	zero := b.ConstInt(0, core.I64)
+	one := b.ConstInt(1, core.I64)
+	loop := fn.NewBlock("loop")
+	done := fn.NewBlock("done")
+	b.CondBr(b.ICmp(core.CmpUgt, count, zero), loop, done)
+
+	b.SetBlock(loop)
+	pos := b.Phi(core.I64)
+	b.AddIncoming(pos, fn.Entry, zero)
+	v := b.Load(b.GEP(src, pos.Result), 1, false)
+	b.Store(b.GEP(dst, pos.Result), v, 1, false)
+	next := b.Add(pos.Result, one)
+	b.AddIncoming(pos, loop, next)
+	b.CondBr(b.ICmp(core.CmpUlt, next, count), loop, done)
+
+	b.SetBlock(done)
+	b.Ret(nil)
+	if err := b.Err(); err != nil {
+		return nil, err
+	}
+	cg.aggCopyFn = fn
+	return fn, nil
 }
 
 func (cg *coreGen) lookupFunction(name string) (*core.Function, error) {
