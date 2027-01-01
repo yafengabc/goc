@@ -80,9 +80,7 @@ func allocateCoreRegisters(fn *core.Function) *coreRegAllocResult {
 		}
 	}
 
-	var vals []*core.Value
-	idx := map[*core.Value]int{}
-	var class []coreAllocClass
+	var allVals []*core.Value
 	for _, v := range fn.Values {
 		if v == nil || (v.Kind != core.VReg && v.Kind != core.VParam) {
 			continue
@@ -90,6 +88,23 @@ func allocateCoreRegisters(fn *core.Function) *coreRegAllocResult {
 		if v.Type == nil || v.Type.IsVoid() {
 			continue
 		}
+		allVals = append(allVals, v)
+	}
+	if len(allVals) == 0 {
+		return res
+	}
+	// Graph coloring over thousands of SSA values (e.g. the large goclib
+	// printf formatter) is quadratic and dominates compile time. Instead of
+	// leaving every value in a stack slot, color a cost-bounded hot subset:
+	// the rest keep the backend's existing stack-slot path.
+	const maxColorValues = 600
+	if len(allVals) > maxColorValues || len(fn.Blocks) > 64 {
+		allVals = selectCoreHotValues(fn, allVals, maxColorValues)
+	}
+	var vals []*core.Value
+	idx := map[*core.Value]int{}
+	var class []coreAllocClass
+	for _, v := range allVals {
 		idx[v] = len(vals)
 		vals = append(vals, v)
 		if v.Type.IsFloat() {
@@ -100,14 +115,6 @@ func allocateCoreRegisters(fn *core.Function) *coreRegAllocResult {
 	}
 	n := len(vals)
 	if n == 0 {
-		return res
-	}
-	// Graph coloring over thousands of SSA values (e.g. the large goclib
-	// printf formatter) is quadratic and dominates compile time. Such
-	// functions are not size/speed critical, so leave their values in stack
-	// slots like the inline-asm path above; the backend handles slot-only
-	// allocation everywhere.
-	if n > 400 || len(fn.Blocks) > 64 {
 		return res
 	}
 
@@ -599,6 +606,84 @@ func allocateCoreRegisters(fn *core.Function) *coreRegAllocResult {
 		}
 	}
 	return res
+}
+
+// selectCoreHotValues picks at most budget values for graph coloring in a
+// large function. Weighted use/def counts (multiplied by loop weight) favor
+// values that save the most stack traffic; ties keep original IR order.
+func selectCoreHotValues(fn *core.Function, cands []*core.Value, budget int) []*core.Value {
+	if budget <= 0 || len(cands) <= budget {
+		return cands
+	}
+	bidx := make(map[*core.Block]int, len(fn.Blocks))
+	for i, b := range fn.Blocks {
+		bidx[b] = i
+	}
+	cfg := core.BuildCFG(fn)
+	_, weight := coreBlockWeights(fn, cfg, bidx)
+	score := make(map[*core.Value]int64, len(cands))
+	for _, v := range cands {
+		score[v] = 0
+	}
+	for bi, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		w := int64(weight[bi])
+		if w <= 0 {
+			w = 1
+		}
+		note := func(v *core.Value) {
+			if v == nil {
+				return
+			}
+			if _, ok := score[v]; ok {
+				score[v] += w
+			}
+		}
+		for _, in := range b.Instrs {
+			if in == nil {
+				continue
+			}
+			if in.Result != nil {
+				note(in.Result)
+			}
+			for _, a := range in.Args {
+				note(a)
+			}
+			if in.Indirect != nil {
+				note(in.Indirect)
+			}
+			for _, inc := range in.Incoming {
+				if inc.Value != nil {
+					note(inc.Value)
+				}
+			}
+		}
+	}
+	type scoredVal struct {
+		v  *core.Value
+		id int
+	}
+	ordered := make([]scoredVal, len(cands))
+	for i, v := range cands {
+		ordered[i] = scoredVal{v: v, id: i}
+	}
+	sort.SliceStable(ordered, func(i, j int) bool {
+		si, sj := score[ordered[i].v], score[ordered[j].v]
+		if si != sj {
+			return si > sj
+		}
+		return ordered[i].id < ordered[j].id
+	})
+	chosen := ordered[:budget]
+	// Keep the original fn.Values order for deterministic allocation.
+	sort.Slice(chosen, func(i, j int) bool { return chosen[i].id < chosen[j].id })
+	out := make([]*core.Value, budget)
+	for i := range chosen {
+		out[i] = chosen[i].v
+	}
+	return out
 }
 
 // coreBlockWeights estimates natural-loop nesting depth and a matching spill

@@ -710,6 +710,46 @@ int main(void) { return big(20); }`
 	}
 }
 
+func TestCoreX64LargeFunctionHotValuesAndLocalPeephole(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("int calc(int x) {\n")
+	prev := 0
+	for i := 1; i <= 360; i++ {
+		if i == 1 {
+			fmt.Fprintf(&b, "    int v1 = x + 1;\n")
+		} else {
+			fmt.Fprintf(&b, "    int v%d = v%d + %d;\n", i, prev, i%5+1)
+		}
+		prev = i
+	}
+	b.WriteString("    int s = 0;\n")
+	for i := 1; i <= 360; i++ {
+		fmt.Fprintf(&b, "    s += v%d;\n", i)
+	}
+	// More than 64 basic blocks exercises the block-count trigger too.
+	for i := 0; i < 40; i++ {
+		fmt.Fprintf(&b, "    if (x + %d > 0) s += %d;\n", i, i%3)
+	}
+	b.WriteString("    return s % 200;\n}\nint main(void) { return calc(3); }\n")
+	want := 0
+	v := make([]int, 361)
+	for i := 1; i <= 360; i++ {
+		if i == 1 {
+			v[i] = 3 + 1
+		} else {
+			v[i] = v[i-1] + i%5 + 1
+		}
+		want += v[i]
+	}
+	for i := 0; i < 40; i++ {
+		if 3+i > 0 {
+			want += i % 3
+		}
+	}
+	want %= 200
+	coreRunExit(t, b.String(), want)
+}
+
 func coreRunArgsExit(t *testing.T, src string, args []string, want int) {
 	t.Helper()
 	asm := coreAsmFor(t, src)

@@ -62,12 +62,16 @@ func peepholeCoreX64(asm string, m *core.Module) string {
 			for j < len(lines) && !isTopLevelBoundary(lines[j]) {
 				j++
 			}
-			// The peephole pass is linear-ish per function but scans every
-			// instruction with regexp matchers; skip very large functions
-			// (goclib's format engine) where startup cost dominates and code
-			// size is not the metric.
+			// Large functions skip the liveness-driven fixpoint below because
+			// recomputing CFG liveness after every single rewrite is too costly,
+			// but local rules that only inspect adjacent instructions (and local
+			// flag safety) remain safe and cheap. Apply them in one left-to-right
+			// pass with bounded lookback so e.g. vfmt/tf128_fmt still get
+			// mov+add->lea and inc/dec folding.
 			if j-i > 500 {
-				out = append(out, lines[i:j]...)
+				region := append([]string(nil), lines[i:j]...)
+				region = peepholeFuncLocal(region)
+				out = append(out, region...)
 				i = j
 				continue
 			}
@@ -546,6 +550,41 @@ func peepholeFunc(lines []string) []string {
 		}
 		if !found {
 			break
+		}
+	}
+	return lines
+}
+
+// peepholeFuncLocal is the bounded-work variant for large functions: it only
+// applies rules that do not require CFG liveness, keeping compile time linear
+// in the number of instructions.
+func peepholeFuncLocal(lines []string) []string {
+	lines = foldAlignPad(lines)
+	for i := 0; i < len(lines); {
+		var remove int
+		var repl []string
+		var ok bool
+		if remove, repl, ok = matchMovAddLea(lines, i); !ok {
+			if remove, repl, ok = matchGepBaseFold(lines, i); !ok {
+				if remove, repl, ok = matchIncDec(lines, i); !ok {
+					remove, repl, ok = matchBranchFold(lines, i)
+				}
+			}
+		}
+		if !ok {
+			i++
+			continue
+		}
+		next := make([]string, 0, len(lines)-remove+len(repl))
+		next = append(next, lines[:i]...)
+		next = append(next, repl...)
+		next = append(next, lines[i+remove:]...)
+		lines = next
+		// Step back so a rewrite can expose a match with the preceding line,
+		// but avoid re-matching the same spot forever if a rule ever emits a
+		// pattern that triggers itself (all local rules strictly shorten).
+		if i > 0 {
+			i--
 		}
 	}
 	return lines
