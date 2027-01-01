@@ -54,6 +54,9 @@ MachineIR 框架（goc/core/machine + 各 ISA 包）
 
 ### P0 需要修正/补齐的问题
 
+> P0 拆成两段：**P0a（立即做，不依赖符号模型）**解决正确性、verifier、基础分析和最小接口；**P0b（P1 前置，可与 P0a 后半并行）**解决 Module 全局/符号/外部函数模型。
+> 设计原则：P0 只冻结共享层必须依赖的最小语义和接口；x64 flags、AArch64 condition/csel、ARM 条件码等目标细节留到对应后端实现时补齐，避免在只有 x64/RV32 lowering 的阶段过度设计。
+
 1. **SSA 不变量仍未被 verifier 守住**
    - 当前 `machine.Verify` 只做基本结构检查，没有检查每个 vreg 单定义、定义支配所有使用、phi incoming 与 CFG 前驱一致、操作数形状/宽度、`Ret` 与返回类型一致。
    - 共享 pass 的 `replaceReg` 依赖 SSA 单定义；在 verifier 补齐前不能继续扩展依赖该假设的优化。
@@ -87,7 +90,8 @@ MachineIR 框架（goc/core/machine + 各 ISA 包）
   - P0 先提供 `-verify`、`-print`、`-passes`；
   - 输入形式先支持包内程序化构造/夹具与 `machine.Module.String()` 的有限回读；完整文本 parser 不作为 P0 前置条件；
   - 后续可扩展为独立 MIR 调试工具。
-- x64 后端继续复用现有 `src/goc/x64sel.go`、`corex64.go`、`coreregalloc.go` 的经验和代码，不另起炉灶。
+- x64 后端继续复用现有 `src/goc/x64sel.go`、`corex64.go`、`coreregalloc.go` 的经验和代码，不另起炉灶；但 `core/amd64` 不反向 import `src/goc`，相关经验/算法以参数化形式抽到 `goc/core`。
+- 目标元数据显式传递：`Module`/优化流水线持有 `*TargetInfo`（或等价的 `OpTable`），不在各 ISA 包用 `init()` 向全局注册表注册。目标 opcode 使用统一分配的编号区或按 `(ISA, opcode)` 隔离，保证 `mirtool` 同时加载多个目标时不存在编号冲突和导入顺序依赖。
 
 ### 3.2 包职责
 
@@ -98,62 +102,87 @@ MachineIR 框架（goc/core/machine + 各 ISA 包）
 
 ## 4. 分阶段实施
 
-### P0 — SSA/verifier/分析基础与设计冻结（先做）
+### P0 — SSA/verifier/分析基础与设计定界（P0a 先做；P0b 为 P1 前置）
 
-1. **修复并测试降低器正确性**
+> **P0a**：正确性、verifier、CFG/Dominators/def-use、分支/switch 修正、最小条件与 OpInfo 接口、`mirtool`。
+> **P0b**：Module 全局/符号/外部函数签名模型，可与 P0a 后半并行；外部调用签名检查依赖本项，不阻塞 P0a 验收。
+
+1. **[P0a] 修复并测试降低器正确性**
    - 已修复 RV32 narrow extend / i1 load 的 SSA 多定义；补充回归：重复 `trunc i8` 后 `LocalCSE` 保持语义。
-   - 检查 `lowerSwitch`/`lowerGEP`/cast/select 所有写入路径：目标 vreg 只定义一次；`lowerSwitch` 要么重写 case 目标 phi incoming，要么对带 phi 的 switch 目标明确报错。
-2. **建立 MachineIR CFG/Dominators/def-use 基础设施**
+   - 检查 `lowerSwitch`/`lowerGEP`/cast/select 所有写入路径：目标 vreg 只定义一次。
+   - switch 统一使用显式 `OpSwitch` 终结符，不再为每个 case 合成 `_swtestN` 块；若目标后续把 `OpSwitch` 展开为测试链，由目标 isel 负责重建 CFG 并重写所有受影响块的 phi incoming，不能留下 pseudo 前驱。
+2. **[P0a] 建立 MachineIR CFG/Dominators/def-use 基础设施**
    - 新增 `machine.CFG`（前驱/后继、可达性）、`Dominators`、值定义/使用表、`uses` 查询。
    - 为后续 liveness/RA/verifier 共用，不从 core 包临时借用类型。
-3. **强化 `machine.Verify`**
-   - 单定义；定义支配所有使用；phi incoming 对应真实前驱、无重复；CondBr 两个操作数、Br/CondBr 目标合法；Ret 与 `RetBits` 一致；操作数数量和类别符合 OpInfo；外部函数签名/调用参数数量一致。
-   - 任何共享 pass 入口/出口验证。
-4. **完善 `SimplifyBranches`**
+3. **[P0a] 强化 `machine.Verify`**
+   - 单定义；定义支配所有使用；phi incoming 对应真实前驱、无重复；CondBr 操作数与目标、Br/CondBr 目标合法；Ret 与返回类型/位宽一致；操作数数量和类别符合 OpInfo。
+   - **phi 的支配检查按边语义实现**：phi incoming 中的定义需支配对应前驱块的终结指令（或在该边上定义），而不是要求支配 phi 所在块入口，避免误拒合法循环 phi。
+   - 外部函数签名/调用参数数量一致性检查依赖 P0b 的符号模型，P0b 落地后再启用。
+   - 全量 `Verify` 默认只在单元测试、负例测试、`mirtool -verify` 和 debug/CI 开关下运行；生产编译路径保留可关闭的轻量结构检查，并用 `vfmt`/`tf128_fmt` 大函数基准监控编译耗时，不能无条件在每个 pass 出入口做重验证。
+4. **[P0a] 完善 `SimplifyBranches`**
    - 为比较/分支提供宽度元数据（`Instr` 宽度字段或 OpInfo 约束）；未知宽度不折叠；64 位按目标宽度求值。
    - 折叠 `condbr -> br` 后做不可达块裁剪并同步移除 phi incoming；补负例测试。
-5. **确定条件/标志抽象**
-   - 统一 `OpCondBr` 比较条件与 `OpSelect` 条件值的表示；决定是否使用虚拟 condition/flag 值，明确 x64 flags 隐式 def-use、AArch64 csel、ARM 条件码的接入方式。
-6. **OpInfo/TargetInfo 最小接口与边界**
-   - 定义 op 元数据：def/use、pure/可删除、副作用、terminator、隐式操作数、操作数形状/宽度、寄存器类约束、是否可移动。
-   - 冻结通用 op 编号区和目标专用 op 编号区；让 `core/machine` 的 pass 通过 OpInfo 判断语义，不直接假设 RV32/x64 形状；迁移现有 RISC-V 风格 op。
-7. **补齐 Module 级符号模型**
+5. **[P0a] 确定统一条件表示**
+   - 采用**条件值统一**：`OpCmp` 产生条件/i1 vreg，`OpCondBr` 和 `OpSelect` 都消费条件 vreg；不再把“CondBr 内嵌比较操作数”作为长期通用表示。
+   - 目标优化在 isel/peephole 中把 `Cmp + CondBr` 融合成目标私有指令或带隐式 EFLAGS 的形状（例如 x64 `cmp+jcc`）。EFLAGS 的隐式 def-use、AArch64 csel/条件码、ARM 条件执行由目标 OpInfo 描述，共享 pass 只看条件值和显式 def-use。
+   - P0 只冻结共享层的条件语义；具体 flags/条件码编码和融合规则留到 P2/P3 各后端落地时设计。
+6. **[P0a] OpInfo/TargetInfo 最小接口与所有权**
+   - 定义共享层必需的最小 op 元数据：def/use、pure/可删除、副作用、terminator、隐式操作数/def、操作数形状/宽度、寄存器类约束、是否可移动。
+   - 目标元数据由 `Module`/流水线显式持有 `*TargetInfo`/`OpTable`；不在目标包 `init()` 注册全局表；目标 opcode 使用统一编号区或 `(ISA, opcode)` 命名空间，避免 `mirtool` 多目标冲突。
+   - 只冻结通用 op 语义和编号边界，不提前冻结所有 ISA 的条件码/flags 细节；让 `core/machine` 的 pass 通过 OpInfo 查询语义，不直接假设 RV32/x64 指令形状；迁移现有 RISC-V 风格 op。
+7. **[P0b] 补齐 Module 级符号模型**
    - 增加 `machine.Global`（类型/大小/对齐/初始化/内部外部）、外部函数签名（参数/返回/varargs/import library）、符号表；为 `OpLa`/`OpCall` 提供可解析符号。
-8. **`mirtool` 和负例测试**
-   - 增加 `src/core/cmd/mirtool`；补 verifier 负例、64 位常量分支、switch phi、多定义/非支配 pass 拒绝测试。
+   - 落地后开启 verifier 的外部调用签名/参数数量校验；P1 ABI/调用发射依赖本项。
+8. **[P0a] `mirtool` 和负例测试**
+   - 增加 `src/core/cmd/mirtool`；补 verifier 负例、64 位常量分支、switch CFG/phi、多定义、非支配使用、循环 phi、多目标 opcode 隔离测试。
 
-**P0 验收**：`cd src/core && go test ./...`（`core`、`machine`、`riscv`、`amd64`）通过；`coregolden` 82/82、`src/goc` 相关测试通过；x64 `printf("%.2f")` 体积不回退；两个 MIR 后端都能通过强 verifier。
+**P0a 验收**：`cd src/core && go test ./...`（`core`、`machine`、`riscv`、`amd64`）通过；x64/RV32 两个 MIR 后端通过强 verifier（暂不含外部签名检查项）；`coregolden` 82/82、`src/goc` 相关测试通过；x64 `printf("%.2f")` 体积不回退；大函数编译耗时不明显退化。
+
+**P0b 验收**：符号表/外部函数签名单测通过；verifier 对调用参数数量/类型不匹配的负例能报错；`OpLa`/`OpCall` 可解析到模块符号或声明。
 
 ### P1 — RV32 MIR 端到端（32 位标量可运行）
 
 1. **栈槽/帧布局**
    - `OpAlloca` 落为符号 `StackSlot`（大小/对齐/生命周期）；建立帧布局前槽合并/偏移分配。
 2. **ABI 与调用**
-   - RV32 参数/返回寄存器、栈传参、callee/caller-save、16 字节栈对齐、调用点 clobber；补齐 `OpCall` ABI 信息和外部函数签名。
+   - RV32 参数/返回寄存器、栈传参、callee/caller-save、16 字节栈对齐、调用点 clobber；补齐 `OpCall` ABI 信息和外部函数签名（依赖 P0b）。
 3. **phi 消除与寄存器分配**
-   - 实现 phi 到并行 copy/边拆分的明确策略；实现参数化 RA（RV32 GPR 调色板、固定寄存器、call-clobber、spill 槽、可选图着色/线性扫描），复用现有分配器经验但目标约束由目标提供。
-4. **RV32 发射与运行对拍**
-   - RV32 MIR → 汇编文本发射（整数/指针子集）；使用现有 rv32c/toscc 工具链或模拟器汇编执行，运行 `bench/toscc` 纯 32 位整数/指针程序与 x64 对照。
+   - 实现 phi 到并行 copy/边拆分的明确策略。
+   - **RA 主方案定为参数化 Chaitin-Briggs 图着色**：抽取现有 `coreregalloc.go` 的经验为共享分配框架，RV32 GPR 调色板、寄存器类、固定寄存器、call-clobber、spill 槽与目标约束由 `TargetInfo`/OpInfo 提供；不同时实现两套通用分配器，线性扫描只作为未来新目标的独立备选另行评估。
+4. **最小 RV32 发射与可复现运行对拍（P1 检查点）**
+   - RV32 MIR → 汇编文本发射，先跑通整数/指针子集。
+   - 运行依赖固定版本、可复现：在仓库脚本/CI 中明确 QEMU/工具链路径与版本；若外部兄弟仓库工具链不能稳定用于 CI，则增加仓内最小 RV32 解释器或 golden 运行脚本，不把未固定路径的 `rv32c/toscc` 作为唯一验收手段。
+   - 运行 `bench/toscc` 纯 32 位整数/指针程序与 x64 对照。
+   - **到达本检查点后立即并行启动 P2 的 x64 MIR isel/ABI/parity 工作**，不必等 P1 合法化和全部语料完成，避免生产必选的 x64 后端长期延后。
 5. **合法化层**
    - i64 → 寄存器对/32 位序列或 helper；f32/f64 → 软浮点/helper；varargs、结构体按值参数/返回拆解；明确 long double 等不支持能力并诊断。
 6. **共享 pass 验证**
    - 在 RV32 MIR 上对比 `CopyPropagate/LocalCSE/FoldTrivialPhis/SimplifyBranches/DCE` 的 pass 前后统计；保持 x64 MIR 同口径对照。
 
-**P1 验收**：RV32 上选定整数/指针 C 语料编译运行，输出与 x64/clang 对照一致；MIR verifier 全过；新增测试不依赖 x64 专属路径。
+**P1 验收**：RV32 上选定整数/指针 C 语料编译运行，输出与 x64/clang 对照一致；MIR verifier 全过；新增测试不依赖 x64 专属路径；运行对拍命令在干净环境可按文档复现。
 
-### P2 — x64 MachineIR 与 win64/linux64 统一
+### P2 — x64 MachineIR 与 win64/linux64 统一（在 P1 最小闭环检查点后并行启动）
 
 1. **x64 MachineIR 表达**
-   - 在 `core/amd64` 定义 x64 OpInfo 与操作数约束：EFLAGS 隐式 def-use、`cmp+jcc`、二地址/固定寄存器（div/shift/call）、`base+index*scale+disp`/RIP 相对寻址、立即数宽度、GPR/XMM/栈槽寄存器类、call-clobber、Win64 shadow space/16 字节对齐。
-2. **x64 isel 覆盖**
+   - 在 `core/amd64` 定义 x64 OpInfo 与操作数约束：EFLAGS 隐式 def-use、`cmp+jcc` 融合为目标私有形态、二地址/固定寄存器（div/shift/call）、`base+index*scale+disp`/RIP 相对寻址、立即数宽度、GPR/XMM/栈槽寄存器类、call-clobber、Win64 shadow space/16 字节对齐。
+   - 共享层继续遵守 P0 的“条件值”语义；EFLAGS 只在 x64 isel/peephole 内部出现，不反向污染 `OpCondBr`/`OpSelect`。
+2. **x64 isel 与旧后端 parity 清单**
    - 从 Core IR 生成 x64 MIR，先覆盖现有 `-core-x64` 支持的 C 子集；复用 `x64Selection` 的 compare/select/直接 store 等经验；共享 pass 先只开安全项（copy prop、DCE、trivial phi、分支简化）。
+   - **当前 x64 MIR 仅支持 GPR 标量子集，和旧 `-core-x64` 有明确差距**；切换默认路径前必须在 P2 显式补齐并逐项验收：
+     - XMM 与 f32/f64：load/store、算术、比较、cast/int↔float、传参/返回；
+     - varargs（含浮点变参寄存器保存）与 `printf("%.2f\n", 3.25)` 基线；
+     - 聚合体按值传参/返回、结构体复制/初始化；
+     - `long double`/binary128 等旧后端已有能力要么对等支持，要么给出与旧路径一致的明确诊断边界，不能静默拒绝旧后端可编译的合法程序；
+     - 全局符号/重定位/PIC、数据段、导入库以及 COFF/ELF 符号修饰。
+   - **发射策略**：x64 MIR 优先发射汇编文本给现有 `goa` 汇编/链接链路，复用已有编码器与 COFF/ELF 支持，不另写一套 x64 机器码编码器；若要改成直接对象发射，单独立项。
 3. **ABI/对象格式拆分**
    - win64/sysv64 共用 x64 指令模型；COFF/ELF、符号修饰、调用/栈规则、导入库独立。
 4. **迁移结构化优化**
    - 把现有 `coreregalloc.go` 与文本 peephole 中依赖 liveness/CFG/栈槽的 pass（死 store、栈槽复用、分支/块布局、共享 epilogue、直接立即数 store 等）迁到 MIR；最终仅保留编码/指令形态相关的短 peephole。
 5. **开关与 A/B**
    - 旧 x64 路径保留为 oracle；CLI 增加 `-core-mir-x64`；对 82 个 core golden、PE/ELF 输出、`printf("%.2f\n", 3.25)`、`bench/toscc`、`bench/input` 做 A/B；`-O` 大小/速度 gating 保持一致。
-6. **验收**：x64 MIR 路径通过全部黄金/运行测试；`.text`/PE 体积和速度不劣于旧路径验收门槛（允许阶段性指标但不得大幅回退）；旧路径移除前至少稳定一轮。
+   - 只有第 2 项 parity 清单全部通过，才允许把 `-core-mir-x64` 评估为默认路径；旧路径移除前至少稳定一轮。
+6. **验收**：x64 MIR 路径通过全部黄金/运行测试；`.text`/PE 体积和速度不劣于旧路径验收门槛（允许阶段性指标但不得大幅回退）；旧路径移除前完成 parity 清单签字。
 
 ### P3 — RV64 与 AArch64（延后启动）
 
@@ -188,16 +217,22 @@ MachineIR 框架（goc/core/machine + 各 ISA 包）
 
 ## 7. 主要风险与控制
 
-- **范围膨胀**：P3/P4 明确延后；先 RV32 小闭环 + x64 必选 MIR，再考虑其他架构。
-- **双重后端维护**：x64 旧路径保留为 oracle，设迁移清单和删除条件；不同时维护多套语义不一致的选择逻辑。
-- **目标特性泄漏**：共享 `machine` 通过 OpInfo/TargetInfo 查询语义；目标专用 op/约束留在 ISA 包。
-- **32 位合法化**：i64/浮点/varargs 是 RV32/ARM32 最大工作量，先建合法化接口并用测试锁定。
-- **正确性**：先建立 SSA 单定义/支配/phi 前驱 verifier，再让任何优化 pass 依赖它；每次 pass 变更配负例/回归；共享 pass 必须在 x64/RV32 两目标上验证。
+- **范围膨胀**：P3/P4 明确延后；先 RV32 小闭环 + x64 必选 MIR，再考虑其他架构；P0 拆成 P0a/P0b，不让 Module 符号模型阻塞正确性修复。
+- **过度设计**：P0 只冻结最小共享接口和条件值语义，不在没有真实目标消费方时冻结完整 flags/条件码/寻址模型；目标私有细节随 P1/P2/P3 后端落地迭代。
+- **阶段顺序**：P1 达到最小整数/指针闭环检查点后立即并行推进 P2 x64 parity，避免通用框架在 RV32 上长期打转而生产 x64 迁移延后。
+- **双重后端维护**：x64 旧路径保留为 oracle，设迁移清单和删除条件；不同时维护多套语义不一致的选择逻辑；x64 MIR 的浮点/varargs/聚合/重定位 parity 未完成前不切默认。
+- **目标特性泄漏**：共享 `machine` 通过 OpInfo/TargetInfo 查询语义；目标专用 op/约束留在 ISA 包；目标元数据显式挂在 Module/流水线上，不用 `init()` 全局注册。
+- **32 位合法化**：i64/浮点/varargs 是 RV32/ARM32 最大工作量，先建合法化接口并用测试锁定；RV32 运行对拍依赖固定版本工具链/QEMU 或仓内最小模拟器，不能依赖未固定路径。
+- **正确性**：先建立 SSA 单定义/支配/phi 前驱 verifier，再让任何优化 pass 依赖它；phi 支配检查按前驱边语义；每次 pass 变更配负例/回归；共享 pass 必须在 x64/RV32 两目标上验证。
+- **验证开销**：全量 verifier 默认只在测试/CI/`mirtool -verify` 开启，生产路径可关闭；用 `vfmt`/`tf128_fmt` 等大函数监控编译耗时；发现不可接受退化时优化 verifier 复杂度而不是直接删检查。
 - **性能/体积回退**：每项改动做旧路径/clang/gcc A/B，不以估计替代实测。
 
 ## 8. 立即可执行的下一步
 
-1. 完成 P0 的 `machine` CFG/Dominators/def-use + 强 `Verify`；补 `SimplifyBranches` 宽度和不可达块/phi 清理；修 `lowerSwitch` phi 前驱问题。
-2. 冻结 OpInfo/TargetInfo 最小接口与模块级 Global/符号/外部函数签名，迁移现有 RISC-V 风格 opcode 边界。
-3. 增加 `src/core/cmd/mirtool` 与 verifier/pass 负例测试，确保 x64/RV32 双 MIR 通过强 verifier。
-4. 进入 P1：先实现 RV32 `StackSlot` + ABI + liveness/phi 消除 + RA + 汇编发射，争取先跑通 `bench/toscc` 的纯 32 位整数/指针用例。
+1. **P0a**：完成 `machine` CFG/Dominators/def-use + 强 `Verify`（单定义、按边语义的 phi 支配、前驱一致、OpInfo 操作数检查）；验证器在测试/CI 默认开关、生产可关闭。
+2. **P0a**：补 `SimplifyBranches` 宽度和不可达块/phi 清理；switch 改为显式 `OpSwitch` 终结符并修掉 `lowerSwitch` 的 pseudo 前驱/phi 问题。
+3. **P0a**：冻结最小 OpInfo/TargetInfo 接口与所有权（显式挂载、无全局注册、opcode 隔离）；统一 `OpCmp -> 条件值 -> CondBr/Select` 语义，目标 flags 融合规则留到 P2/P3。
+4. **P0a**：增加 `src/core/cmd/mirtool` 与 verifier/pass 负例测试，确保 x64/RV32 双 MIR 通过强 verifier；同时记录大函数验证/优化耗时。
+5. **P0b**：补 Module Global/符号/外部函数签名模型，随后开启外部调用签名/参数数量校验。
+6. **进入 P1**：先实现 RV32 `StackSlot` + ABI + liveness/phi 消除 + 参数化 Chaitin-Briggs RA + 汇编文本发射，固定可复现的 RV32 运行验证环境；先跑通 `bench/toscc` 纯 32 位整数/指针用例。
+7. **P1 最小闭环通过后**：立即并行启动 P2 x64 MIR 的 flag 融合、XMM/浮点/varargs/聚合/重定位 parity 工作，并明确“发射汇编给现有 `goa`”的边界。
