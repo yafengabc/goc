@@ -2314,6 +2314,35 @@ int main(void) {
 }`, 15)
 }
 
+func TestCoreX64FusedCompareWithEntryAlloca(t *testing.T) {
+	src := `
+int f(int x) {
+    int a[4];
+    a[0] = x;
+    if (x == 2047) return a[0];
+    return 0;
+}
+int main(void) { return f(2047); }`
+	asm := coreAsmFor(t, src)
+	if strings.Contains(asm, "sete") || !strings.Contains(asm, "\tcmp ") {
+		t.Fatalf("compare should fuse into the branch despite entry allocas:\n%s", asm)
+	}
+	coreRunExit(t, src, 2047)
+}
+
+func TestCoreX64FusedFCmpUnorderedBranch(t *testing.T) {
+	coreRunExit(t, `
+int main(void) {
+    double n = 0.0 / 0.0;
+    int r = 0;
+    if (n != n) r += 1;
+    if (!(n == n)) r += 2;
+    if (n < 1.0) r += 4;
+    if (n > 1.0) r += 8;
+    return r;
+}`, 3)
+}
+
 // Keep os imported for platforms where build tags prune the execution helper
 // in future slices.
 var _ = os.DevNull

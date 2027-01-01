@@ -1231,6 +1231,14 @@ __goc_iat_thunk_GetCurrentProcessId:
 - `src/goc/corex64.go`：`prepareFrame` 为 `callSpill` 值分配 8 字节专用保存槽；`emitCall` 在参数装载/调用之前按值保存（GPR `mov`、float `movss/movsd`），在调用结果规范化并写回之后逆序恢复，因此结果写回/`canon` 可临时占用 caller-saved 寄存器而不影响恢复；`directRet` 路径也执行恢复。阈值实验：k=1 时 `fmt` 产生 15 对 save/restore、`.text` 0x48d7（18,647 B）；k=3/4/6/8 时 `fmt` 实际 0 对 save/restore、`.text` 0x48a7（18,599 B）——此时收益来自 `allowCallerCross` 增大相关值的调色板宽度、改变 simplify/着色顺序后得到更短编码，最终保留 k=4。
 - 验证：新增 `TestCoreX64CallerSavedAcrossCall`（8 个循环携带累加器竞争 7 个 callee GPR + 间接调用，断言 `call r10` 前后存在成对 `mov [rbp-N], rX` / `mov rX, [rbp-N]` 并运行校验退出码 212）；另以 11 个双精度累加器手工验证 XMM 路径 `movsd [rbp-8], xmm1` / `movsd xmm1, [rbp-8]`，输出 `67` 与 clang 一致。`src/goc` 全量测试通过（`go test -count=1 -timeout 15m .`，351.279s），`src/goa` 全测通过。最终 `printf("%.2f\n", 3.25)` 输出 `3.25`，对象 `.text` 0x48a7 = **18,599 B**、PE **18,944 B**、指令 **5,014**（较 2a98440：`.text` -88 B；与 clang `-Oz` 基线 `.text` 11,168 B 相比约 1.67×，PE 仍小 4,096 B）。
 
+**实现记录（IR 条件表示 / LICM / 比较分支融合与 RA phi 合并）**：
+
+- `src/goc/coregen_expr.go`：控制流上下文直接生成 i1 比较，新增 `evalCompareRaw`/`evalLogicalRaw`，`if/while/for/&&/||/!` 不再把比较 zext 成 i32 再 `toBool` 还原（`_BitInt` 比较仍走大整数 helper）；消除大量 `sete/test/jcc` 链。
+- `src/goc/corex64.go`：比较分支融合允许比较指令与终结符之间仅隔非发射的 `alloca`（`cmpAdjacentToTerm`），修复入口块有局部数组时 `ICmp+CondBr` 无法融合的问题；同时修复 FCmp 分支融合的 NaN 语义：`!=`（One/Ne）无序时应走 true，`==`/有序比较仍拒绝无序（修复 `fpcmp`/`mathlib` 的 NaN 回归）。
+- `src/core/simplify.go`：LICM 不再提升 `icmp/fcmp` 到循环外（避免把可融合的廉价比较变成长生命周期 bool 后 spill）；CFG 线性合并允许前驱块带 phi（后继仍要求无 phi、单前驱）。
+- `src/goc/coreregalloc.go`：图着色后增加 phi 边的局部 recoloring 合并（允许调色板且无冲突邻居时把 phi result/incoming 改同色），减少 phi edge `mov`。
+- 验证：`src/goc` 全量测试、`src/core`/`src/goa`/`src/frontend`/`src/gocld`/`tools` 测试通过；`coregolden` 82/82；相对 1304177，`printf("%.2f\n", 3.25)` 的 `.text` 17,500→17,164 B（-336 B）、PE 18,944→18,432 B；`vfmt` 指令 1530→1491、`__goclib_tf128_fmt` 680→653、`__goclib_double_to_hex` 380→365。新增 `TestCoreX64FusedCompareWithEntryAlloca`、`TestCoreX64FusedFCmpUnorderedBranch`。toscc 总 `.text` 1434 B、input `array_sum/sort_input/calls_input` 422/241/113 B 保持不回退。
+
 ## 9. 当前评估与下一步优先级（95b1ef5 评估；最新快照见上条记录）
 
 - **P0 大函数体积与代码密度（本轮已完成一轮）**：全函数 bitset 图着色（取消 600 热点上限）、全量 liveness peephole（共享 epilogue/分支体/分支集合、setcc/movsxd/自拷贝折叠等）、CFG 逃逸状态与跨块 load CSE、XMM 直接着色/位转换/浮点常量池/帧槽密度排序、goa 自动 rel8 短跳均已落地。`printf("%.2f")` 当前最新为 PE 18,944 B / `.text` 18,687 B（95b1ef5 为 19,968 / 18,850；clang `-Oz` 23,040 / 11,168）；下一批优先候选是 CFG 块布局 chain-cover、常量池/大整数与分支表优化，继续压缩 `vfmt`/`tf128_fmt`/`double_to_hex`，验收保持黄金 82/82、benchmark 不回退并观察大函数编译耗时。

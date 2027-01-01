@@ -1452,6 +1452,26 @@ func (g *x64Gen) emitCmpRegImmW(reg string, imm int64, width32 bool) {
 	g.emitCmpRegImm(reg, imm)
 }
 
+// cmpAdjacentToTerm reports whether only non-emitting pseudo instructions
+// (alloca, whose frame address is rematerialized) sit between cmp and the
+// block terminator. Such instructions produce no machine code and define no
+// allocated register, so fusing the compare into the terminator is safe.
+func cmpAdjacentToTerm(b *core.Block, cmp *core.Instr) bool {
+	if b == nil || cmp == nil || len(b.Instrs) < 2 {
+		return false
+	}
+	for i := len(b.Instrs) - 2; i >= 0; i-- {
+		in := b.Instrs[i]
+		if in == cmp {
+			return true
+		}
+		if in == nil || in.Op != core.OpAlloca {
+			return false
+		}
+	}
+	return false
+}
+
 func (g *x64Gen) fusedICmpForTerm(b *core.Block, in *core.Instr) *core.Instr {
 	if b == nil || in == nil || in.Op != core.OpCondBr || len(in.Args) != 1 {
 		return nil
@@ -1463,10 +1483,10 @@ func (g *x64Gen) fusedICmpForTerm(b *core.Block, in *core.Instr) *core.Instr {
 	if g.useCount[cond] != 1 {
 		return nil
 	}
-	// Require the compare to be adjacent to the branch so extending the
-	// operand lifetime to the branch cannot overlap a later def.
-	n := len(b.Instrs)
-	if n < 2 || b.Instrs[n-2] != cond.Def {
+	// Require the compare to precede the branch with only non-emitting allocas
+	// between, so extending operand lifetimes to the branch cannot overlap a
+	// later allocated def.
+	if !cmpAdjacentToTerm(b, cond.Def) {
 		return nil
 	}
 	return cond.Def
@@ -1483,8 +1503,7 @@ func (g *x64Gen) fusedFCmpForTerm(b *core.Block, in *core.Instr) *core.Instr {
 	if g.useCount[cond] != 1 {
 		return nil
 	}
-	n := len(b.Instrs)
-	if n < 2 || b.Instrs[n-2] != cond.Def {
+	if !cmpAdjacentToTerm(b, cond.Def) {
 		return nil
 	}
 	switch cond.Def.Pred {
@@ -1695,8 +1714,10 @@ func (g *x64Gen) emitFusedFCmpCondBr(fn *core.Function, b *core.Block, term, cmp
 	if !needPF {
 		return g.emitFusedJccBranch(fn, b, term, jcc)
 	}
-	// Ordered comparisons must reject unordered (PF=1) explicitly: for Oeq
-	// ucomisd sets ZF=1 when unordered, so testing ZF alone would be wrong.
+	// NaN compare semantics: for != (One/Ne) unordered is true, so PF=1 must
+	// branch to the true target; ordered predicates (Oeq/Olt/Ole) reject
+	// unordered and send PF=1 to false.
+	unorderedTrue := cmp.Pred == core.CmpOne || cmp.Pred == core.CmpNe
 	truePhi := g.blockStartsWithPhi(term.True)
 	falsePhi := g.blockStartsWithPhi(term.False)
 	trueNext := g.isNextBlock(term.True)
@@ -1707,6 +1728,16 @@ func (g *x64Gen) emitFusedFCmpCondBr(fn *core.Function, b *core.Block, term, cmp
 		switch {
 		case trueNext && falseNext:
 			return nil
+		case trueNext && unorderedTrue:
+			fmt.Fprintf(&g.out, "\tjp %s\n", trueLbl)
+			fmt.Fprintf(&g.out, "\tje %s\n", falseLbl)
+		case falseNext && unorderedTrue:
+			fmt.Fprintf(&g.out, "\tjp %s\n", trueLbl)
+			fmt.Fprintf(&g.out, "\tjne %s\n", trueLbl)
+		case unorderedTrue:
+			fmt.Fprintf(&g.out, "\tjp %s\n", trueLbl)
+			fmt.Fprintf(&g.out, "\tjne %s\n", trueLbl)
+			fmt.Fprintf(&g.out, "\tjmp %s\n", falseLbl)
 		case trueNext:
 			fmt.Fprintf(&g.out, "\tjp %s\n", falseLbl)
 			fmt.Fprintf(&g.out, "\t%s %s\n", invertJcc(jcc), falseLbl)
@@ -1722,8 +1753,13 @@ func (g *x64Gen) emitFusedFCmpCondBr(fn *core.Function, b *core.Block, term, cmp
 	}
 	falseEdge := g.nextLabel("fc")
 	trueEdge := g.nextLabel("ft")
-	fmt.Fprintf(&g.out, "\tjp %s\n", falseEdge)
-	fmt.Fprintf(&g.out, "\t%s %s\n", jcc, trueEdge)
+	if unorderedTrue {
+		fmt.Fprintf(&g.out, "\tjp %s\n", trueEdge)
+		fmt.Fprintf(&g.out, "\tjne %s\n", trueEdge)
+	} else {
+		fmt.Fprintf(&g.out, "\tjp %s\n", falseEdge)
+		fmt.Fprintf(&g.out, "\t%s %s\n", jcc, trueEdge)
+	}
 	fmt.Fprintf(&g.out, "%s:\n", falseEdge)
 	if err := g.emitEdgeCopiesAndVec(b, term.False); err != nil {
 		return err

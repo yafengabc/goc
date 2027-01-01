@@ -511,6 +511,8 @@ func allocateCoreRegisters(fn *core.Function, skip map[*core.Value]coreRematAddr
 	// Phi move and instruction-operand hints for biased coloring (mild
 	// coalescing: prefer the same physical register as an already-colored
 	// partner when conflict-free).
+	type phiColorPair struct{ a, b int }
+	var phiPairs []phiColorPair
 	hints := make([]map[int]bool, n)
 	addHint := func(a, b int) {
 		if a == b || isXMM[a] != isXMM[b] {
@@ -543,6 +545,9 @@ func allocateCoreRegisters(fn *core.Function, skip map[*core.Value]coreRematAddr
 						continue
 					}
 					if v, ok := idx[inc.Value]; ok {
+						if v != r {
+							phiPairs = append(phiPairs, phiColorPair{r, v})
+						}
 						addHint(r, v)
 					}
 				}
@@ -798,6 +803,49 @@ func allocateCoreRegisters(fn *core.Function, skip map[*core.Value]coreRematAddr
 		if chosen != "" {
 			colors[id] = chosen
 			coloredMask[id>>6] |= uint64(1) << uint(id&63)
+		}
+	}
+
+	// Post-coloring phi move coalescing: if a phi result and an incoming value
+	// got different colors, recolor one to match the other whenever its
+	// palette allows it and no interfering neighbor already uses that color.
+	// This removes edge copies without changing the interference graph.
+	neighborHasColor := func(id int, bit uint32) bool {
+		base := id * words
+		for w := 0; w < words; w++ {
+			word := adj[base+w]
+			for word != 0 {
+				t := bits.TrailingZeros64(word)
+				nb := w*64 + t
+				if nb < n {
+					if c := colors[nb]; c != "" && colorBit[c] == bit {
+						return true
+					}
+				}
+				word &= word - 1
+			}
+		}
+		return false
+	}
+	for pass := 0; pass < 4; pass++ {
+		coalesced := false
+		for _, pp := range phiPairs {
+			ca, cb := colors[pp.a], colors[pp.b]
+			if ca == "" || cb == "" || ca == cb {
+				continue
+			}
+			if allowMask[pp.a]&colorBit[cb] != 0 && !neighborHasColor(pp.a, colorBit[cb]) {
+				colors[pp.a] = cb
+				coalesced = true
+				continue
+			}
+			if allowMask[pp.b]&colorBit[ca] != 0 && !neighborHasColor(pp.b, colorBit[ca]) {
+				colors[pp.b] = ca
+				coalesced = true
+			}
+		}
+		if !coalesced {
+			break
 		}
 	}
 

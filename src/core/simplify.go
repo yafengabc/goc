@@ -960,7 +960,10 @@ func isHoistableInstr(in *Instr, loop map[*Block]bool) bool {
 	case OpAdd, OpSub, OpMul,
 		OpShl, OpLShr, OpAShr, OpAnd, OpOr, OpXor,
 		OpFAdd, OpFSub, OpFMul, OpFDiv,
-		OpICmp, OpFCmp,
+		// Comparisons are cheap to rematerialize and are usually consumed by
+		// a branch/select; hoisting one out of a loop turns a fused compare
+		// into a long-lived boolean that tends to be spilled and later tested
+		// with cmp/test again. Keep them in place.
 		OpTrunc, OpZExt, OpSExt, OpPtrToInt, OpIntToPtr, OpBitCast,
 		OpSIToFP, OpUIToFP, OpFPToSI, OpFPToUI, OpFPExt, OpFPTrunc,
 		OpGEP, OpSelect:
@@ -1659,9 +1662,6 @@ func simplifyCFG(fn *Function) (bool, error) {
 			mergeCFG := BuildCFG(fn)
 			for _, a := range fn.Blocks {
 				if a == nil || len(a.Instrs) == 0 {
-					continue
-				}
-				if a.Instrs[0] != nil && a.Instrs[0].Op == OpPhi {
 					continue
 				}
 				term := a.Instrs[len(a.Instrs)-1]

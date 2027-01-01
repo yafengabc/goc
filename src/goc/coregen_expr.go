@@ -803,14 +803,7 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 			}
 			return fg.b.Sub(fg.b.ConstInt(0, ct), v), pt, nil
 		case "!":
-			v, vt, err := fg.evalExpr(x.E)
-			if err != nil {
-				return nil, nil, err
-			}
-			if frontend.IsBig(decayType(vt)) {
-				return fg.evalBigUnary("!", v, decayType(vt))
-			}
-			bv, err := fg.toBool(v)
+			bv, err := fg.evalTruth(x.E)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1427,6 +1420,16 @@ func (fg *funcGen) evalBinaryValues(op string, lv *core.Value, lt *frontend.Type
 }
 
 func (fg *funcGen) evalCompare(op string, lv *core.Value, lt *frontend.Type, rv *core.Value, rt *frontend.Type) (*core.Value, *frontend.Type, error) {
+	cmp, t, err := fg.evalCompareRaw(op, lv, lt, rv, rt)
+	if err != nil {
+		return nil, nil, err
+	}
+	return fg.b.ZExt(cmp, core.I32), t, nil
+}
+
+// evalCompareRaw emits only the i1 comparison. Control-flow consumers use this
+// directly so a comparison never has to be widened to i32 and tested again.
+func (fg *funcGen) evalCompareRaw(op string, lv *core.Value, lt *frontend.Type, rv *core.Value, rt *frontend.Type) (*core.Value, *frontend.Type, error) {
 	var pred core.CmpPred
 	var ct *core.Type
 	if isFrontendFloat(lt) || isFrontendFloat(rt) {
@@ -1461,7 +1464,7 @@ func (fg *funcGen) evalCompare(op string, lv *core.Value, lt *frontend.Type, rv 
 			pred = core.CmpOge
 		}
 		cmp := fg.b.FCmp(pred, lv, rv)
-		return fg.b.ZExt(cmp, core.I32), frontend.IntType(), nil
+		return cmp, frontend.IntType(), nil
 	}
 	if lt.Kind == frontend.KPtr || rt.Kind == frontend.KPtr {
 		if lt.Kind != frontend.KPtr || rt.Kind != frontend.KPtr {
@@ -1567,11 +1570,42 @@ func (fg *funcGen) evalCompare(op string, lv *core.Value, lt *frontend.Type, rv 
 		}
 	}
 	cmp := fg.b.ICmp(pred, lv, rv)
-	res := fg.b.ZExt(cmp, core.I32)
-	return res, frontend.IntType(), nil
+	return cmp, frontend.IntType(), nil
 }
 
 func (fg *funcGen) evalTruth(e frontend.Expr) (*core.Value, error) {
+	if b, ok := e.(*frontend.Binary); ok {
+		switch b.Op {
+		case "==", "!=", "<", "<=", ">", ">=":
+			lv, lt, err := fg.evalExpr(b.L)
+			if err != nil {
+				return nil, err
+			}
+			rv, rt, err := fg.evalExpr(b.R)
+			if err != nil {
+				return nil, err
+			}
+			lt, rt = decayType(lt), decayType(rt)
+			if frontend.IsBig(lt) || frontend.IsBig(rt) {
+				v, _, err := fg.evalBigBinary(b.Op, lv, lt, rv, rt)
+				if err != nil {
+					return nil, err
+				}
+				return fg.b.ICmp(core.CmpNe, v, fg.b.ConstInt(0, core.I32)), nil
+			}
+			cmp, _, err := fg.evalCompareRaw(b.Op, lv, lt, rv, rt)
+			return cmp, err
+		case "&&", "||":
+			return fg.evalLogicalRaw(b)
+		}
+	}
+	if u, ok := e.(*frontend.Unary); ok && u.Op == "!" {
+		bv, err := fg.evalTruth(u.E)
+		if err != nil {
+			return nil, err
+		}
+		return fg.b.ICmp(core.CmpEq, bv, fg.b.ConstInt(0, core.I1)), nil
+	}
 	v, t, err := fg.evalExpr(e)
 	if err != nil {
 		return nil, err
@@ -1583,9 +1617,17 @@ func (fg *funcGen) evalTruth(e frontend.Expr) (*core.Value, error) {
 }
 
 func (fg *funcGen) evalLogical(x *frontend.Binary) (*core.Value, *frontend.Type, error) {
-	lb, err := fg.evalTruth(x.L)
+	res, err := fg.evalLogicalRaw(x)
 	if err != nil {
 		return nil, nil, err
+	}
+	return fg.b.ZExt(res, core.I32), frontend.IntType(), nil
+}
+
+func (fg *funcGen) evalLogicalRaw(x *frontend.Binary) (*core.Value, error) {
+	lb, err := fg.evalTruth(x.L)
+	if err != nil {
+		return nil, err
 	}
 	leftBlock := fg.cur
 	rhsBlock := fg.newBlock("logic_rhs")
@@ -1599,7 +1641,7 @@ func (fg *funcGen) evalLogical(x *frontend.Binary) (*core.Value, *frontend.Type,
 	fg.useBlock(rhsBlock)
 	rb, err := fg.evalTruth(x.R)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	rhsEnd := fg.cur
 	fg.b.Br(merge)
@@ -1612,8 +1654,7 @@ func (fg *funcGen) evalLogical(x *frontend.Binary) (*core.Value, *frontend.Type,
 	phi := fg.b.Phi(core.I1)
 	fg.b.AddIncoming(phi, leftBlock, leftVal)
 	fg.b.AddIncoming(phi, rhsEnd, rb)
-	res := fg.b.ZExt(phi.Result, core.I32)
-	return res, frontend.IntType(), nil
+	return phi.Result, nil
 }
 
 func (fg *funcGen) evalCondExpr(x *frontend.CondExpr) (*core.Value, *frontend.Type, error) {
