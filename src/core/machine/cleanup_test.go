@@ -1,0 +1,157 @@
+package machine
+
+import "testing"
+
+func TestMachineThreadBranchesWithCFG(t *testing.T) {
+	m := NewModule("thread", "test")
+	m.Info = NewTargetInfo("test", 32, 32)
+	fn := &Function{Name: "f", Entry: 0, RetBits: 32, ParamBits: []int{32}, ParamPtr: []bool{false}}
+	m.Functions = append(m.Functions, fn)
+	p := fn.NewVReg(GPR32, 32, true, false, "p")
+	fn.Params = []int{p.ID}
+	cond := fn.NewVReg(GPR32, 1, false, false, "cond")
+	entry := fn.NewBlock("entry")
+	tb := fn.NewBlock("t")
+	fb := fn.NewBlock("f")
+	merge := fn.NewBlock("merge")
+	entry.Instrs = []*Instr{
+		{Op: OpCmp, Dst: cond.ID, Cond: CondNe, Width: 32, Args: []Operand{Reg(p.ID), Imm(0)}},
+		{Op: OpCondBr, Dst: -1, Args: []Operand{Reg(cond.ID)}, True: tb.Index, False: fb.Index},
+	}
+	tb.Instrs = []*Instr{{Op: OpBr, Dst: -1, Target: merge.Index}}
+	fb.Instrs = []*Instr{{Op: OpBr, Dst: -1, Target: merge.Index}}
+	merge.Instrs = []*Instr{{Op: OpRet, Dst: -1, Args: []Operand{Reg(p.ID)}}}
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	n := ThreadBranches(fn)
+	if n == 0 {
+		t.Fatalf("ThreadBranches made no change")
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify after thread: %v\n%s", err, fn)
+	}
+}
+
+func TestMachineFoldSharedEpilogues(t *testing.T) {
+	m := NewModule("epi", "test")
+	m.Info = NewTargetInfo("test", 32, 32)
+	fn := &Function{Name: "f", Entry: 0, RetBits: 32, ParamBits: []int{32}, ParamPtr: []bool{false}}
+	m.Functions = append(m.Functions, fn)
+	p := fn.NewVReg(GPR32, 32, true, false, "p")
+	fn.Params = []int{p.ID}
+	cond := fn.NewVReg(GPR32, 1, false, false, "cond")
+	entry := fn.NewBlock("entry")
+	b1 := fn.NewBlock("b1")
+	b2 := fn.NewBlock("b2")
+	entry.Instrs = []*Instr{
+		{Op: OpCmp, Dst: cond.ID, Cond: CondNe, Width: 32, Args: []Operand{Reg(p.ID), Imm(0)}},
+		{Op: OpCondBr, Dst: -1, Args: []Operand{Reg(cond.ID)}, True: b1.Index, False: b2.Index},
+	}
+	b1.Instrs = []*Instr{{Op: OpRet, Dst: -1, Args: []Operand{Reg(p.ID)}}}
+	b2.Instrs = []*Instr{{Op: OpRet, Dst: -1, Args: []Operand{Reg(p.ID)}}}
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	if n := FoldSharedEpilogues(fn); n != 1 {
+		t.Fatalf("FoldSharedEpilogues = %d, want 1\n%s", n, fn)
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify after shared epilogue: %v\n%s", err, fn)
+	}
+	rets := 0
+	for _, b := range fn.Blocks {
+		for _, in := range b.Instrs {
+			if in != nil && in.Op == OpRet {
+				rets++
+			}
+		}
+	}
+	if rets != 1 {
+		t.Fatalf("ret count = %d, want 1\n%s", rets, fn)
+	}
+}
+
+func TestMachineCleanupSpillSlots(t *testing.T) {
+	m := NewModule("slot", "test")
+	m.Info = NewTargetInfo("test", 32, 32)
+	fn := &Function{Name: "f", Entry: 0, RetBits: 32}
+	m.Functions = append(m.Functions, fn)
+	a := fn.NewVReg(GPR32, 32, true, false, "a")
+	b := fn.NewVReg(GPR32, 32, true, false, "b")
+	slot := fn.NewStackSlot(4, 4)
+	slot.VReg = a.ID
+	slotOp := StackOperand(slot.ID)
+	blk := fn.NewBlock("entry")
+	blk.Instrs = []*Instr{
+		{Op: OpSw, Dst: -1, Args: []Operand{slotOp, Imm(7)}},
+		{Op: OpSw, Dst: -1, Args: []Operand{slotOp, Imm(7)}}, // redundant
+		{Op: OpLw, Dst: a.ID, Args: []Operand{slotOp}},
+		{Op: OpSw, Dst: -1, Args: []Operand{slotOp, Imm(7)}}, // redundant
+		{Op: OpLw, Dst: b.ID, Args: []Operand{slotOp}},
+		{Op: OpAdd, Dst: b.ID, Args: []Operand{Reg(b.ID), Reg(a.ID)}},
+		{Op: OpRet, Dst: -1, Args: []Operand{Reg(b.ID)}},
+	}
+	// Fix: single-def SSA; use a third vreg for the add result.
+	c := fn.NewVReg(GPR32, 32, true, false, "c")
+	blk.Instrs[5].Dst = c.ID
+	blk.Instrs[6].Args = []Operand{Reg(c.ID)}
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	n := CleanupSpillSlots(fn)
+	if n == 0 {
+		t.Fatalf("CleanupSpillSlots made no change\n%s", fn)
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify after slot cleanup: %v\n%s", err, fn)
+	}
+	// First sw kept, two duplicate sw removed, two loads become li; add/ret stay.
+	var ops []Op
+	for _, in := range blk.Instrs {
+		ops = append(ops, in.Op)
+	}
+	want := []Op{OpSw, OpLi, OpLi, OpAdd, OpRet}
+	if len(ops) != len(want) {
+		t.Fatalf("ops = %v, want %v\n%s", ops, want, fn)
+	}
+	for i := range want {
+		if ops[i] != want[i] {
+			t.Fatalf("ops = %v, want %v\n%s", ops, want, fn)
+		}
+	}
+}
+
+func TestMachineCleanupSpillSlotsRegForwarding(t *testing.T) {
+	m := NewModule("slotreg", "test")
+	m.Info = NewTargetInfo("test", 32, 32)
+	fn := &Function{Name: "f", Entry: 0, RetBits: 32, ParamBits: []int{32}, ParamPtr: []bool{false}}
+	m.Functions = append(m.Functions, fn)
+	p := fn.NewVReg(GPR32, 32, true, false, "p")
+	fn.Params = []int{p.ID}
+	a := fn.NewVReg(GPR32, 32, true, false, "a")
+	sum := fn.NewVReg(GPR32, 32, true, false, "sum")
+	slot := fn.NewStackSlot(4, 4)
+	slot.VReg = p.ID
+	slotOp := StackOperand(slot.ID)
+	blk := fn.NewBlock("entry")
+	blk.Instrs = []*Instr{
+		{Op: OpSw, Dst: -1, Args: []Operand{slotOp, Reg(p.ID)}},
+		{Op: OpLw, Dst: a.ID, Args: []Operand{slotOp}},
+		{Op: OpAdd, Dst: sum.ID, Args: []Operand{Reg(a.ID), Reg(p.ID)}},
+		{Op: OpRet, Dst: -1, Args: []Operand{Reg(sum.ID)}},
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	n := CleanupSpillSlots(fn)
+	if n == 0 {
+		t.Fatalf("expected load forwarding")
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify: %v\n%s", err, fn)
+	}
+	if blk.Instrs[1].Op != OpMv || blk.Instrs[1].Args[0].Reg != p.ID {
+		t.Fatalf("load not forwarded to copy of p:\n%s", fn)
+	}
+}

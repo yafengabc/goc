@@ -115,13 +115,14 @@ func layoutFrame(fn *machine.Function, color map[int]int) (*rvFrame, error) {
 }
 
 type asmEmitter struct {
-	b        strings.Builder
-	m        *machine.Module
-	fn       *machine.Function
-	color    map[int]int
-	frame    *rvFrame
-	labelSeq int
-	needTrap bool
+	b         strings.Builder
+	m         *machine.Module
+	fn        *machine.Function
+	color     map[int]int
+	frame     *rvFrame
+	labelSeq  int
+	needTrap  bool
+	nextBlock int // emitted next block index for fallthrough, or -1
 }
 
 func blockLabel(fnName string, idx int) string {
@@ -679,6 +680,9 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		if in.Target < 0 || in.Target >= len(e.fn.Blocks) {
 			return fmt.Errorf("br bad target b%d", in.Target)
 		}
+		if in.Target == e.nextBlock {
+			return nil // fallthrough
+		}
 		e.emitf("j %s", blockLabel(e.fn.Name, in.Target))
 		return nil
 	case machine.OpCondBr:
@@ -689,12 +693,24 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 			return fmt.Errorf("condbr needs condition operand")
 		}
 		if in.True == in.False {
-			e.emitf("j %s", blockLabel(e.fn.Name, in.True))
+			if in.True != e.nextBlock {
+				e.emitf("j %s", blockLabel(e.fn.Name, in.True))
+			}
 			return nil
 		}
 		cond, err := e.regOf(in.Args[0])
 		if err != nil {
 			return fmt.Errorf("condbr condition: %w", err)
+		}
+		// Branch reversal / fallthrough: if one arm is the next emitted block,
+		// branch on the other condition and let layout supply the jump.
+		if in.True == e.nextBlock {
+			e.emitf("beq %s, zero, %s", regName(cond), blockLabel(e.fn.Name, in.False))
+			return nil
+		}
+		if in.False == e.nextBlock {
+			e.emitf("bne %s, zero, %s", regName(cond), blockLabel(e.fn.Name, in.True))
+			return nil
 		}
 		e.emitf("bne %s, zero, %s", regName(cond), blockLabel(e.fn.Name, in.True))
 		e.emitf("j %s", blockLabel(e.fn.Name, in.False))
@@ -721,7 +737,9 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		if in.Default < 0 || in.Default >= len(e.fn.Blocks) {
 			return fmt.Errorf("switch bad default target b%d", in.Default)
 		}
-		e.emitf("j %s", blockLabel(e.fn.Name, in.Default))
+		if in.Default != e.nextBlock {
+			e.emitf("j %s", blockLabel(e.fn.Name, in.Default))
+		}
 		return nil
 	case machine.OpCall:
 		return e.emitCall(in)
@@ -907,10 +925,14 @@ func EmitModule(m *machine.Module) (string, error) {
 		if fn == nil || fn.External {
 			continue
 		}
+		// RV32 epilogues (save/restore/frame restore/ret) are longer than a
+		// branch, so share identical return blocks before allocation.
+		machine.FoldSharedEpilogues(fn)
 		res, err := machine.AllocateRegisters(fn, rv32AllocSpec())
 		if err != nil {
 			return "", fmt.Errorf("RV32 regalloc @%s: %w", fn.Name, err)
 		}
+		machine.CleanupSpillSlots(fn)
 		if err := eliminatePhis(fn, res.Color); err != nil {
 			return "", fmt.Errorf("RV32 phi elimination @%s: %w", fn.Name, err)
 		}
@@ -927,10 +949,19 @@ func EmitModule(m *machine.Module) (string, error) {
 		if err := e.emitPrologue(fn, res.ParamColors); err != nil {
 			return "", fmt.Errorf("RV32 emit @%s: %w", fn.Name, err)
 		}
+		nextNonNil := func(idx int) int {
+			for j := idx + 1; j < len(fn.Blocks); j++ {
+				if fn.Blocks[j] != nil {
+					return j
+				}
+			}
+			return -1
+		}
 		for bi, b := range fn.Blocks {
 			if b == nil {
 				continue
 			}
+			e.nextBlock = nextNonNil(bi)
 			fmt.Fprintf(&e.b, "%s:\n", blockLabel(fn.Name, bi))
 			for _, in := range b.Instrs {
 				if err := e.emitInstr(in); err != nil {

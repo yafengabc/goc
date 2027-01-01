@@ -315,6 +315,7 @@ func Optimize(fn *Function) int {
 		changed += LocalCSE(fn)
 		changed += FoldTrivialPhis(fn)
 		changed += SimplifyBranches(fn)
+		changed += ThreadBranches(fn)
 		changed += DeadCodeElim(fn)
 		total += changed
 		if changed == 0 {
