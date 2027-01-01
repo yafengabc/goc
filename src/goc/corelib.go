@@ -71,16 +71,28 @@ func collectCoreVarNames(prog *frontend.Program) map[string]bool {
 // walking the AST. Only needed library definitions enter the core module, so
 // unsupported constructs in unrelated goclib files do not block a program.
 func attachCoreLibrary(prog *frontend.Program, linux bool) (*frontend.Program, error) {
+	merged, _, err := attachCoreLibrarySyms(prog, linux)
+	return merged, err
+}
+
+// CoreLibrarySymbols reports the goclib function/global symbols that
+// attachCoreLibrary would define for prog, for COFF library-symbol metadata.
+func CoreLibrarySymbols(prog *frontend.Program, linux bool) (map[string]bool, error) {
+	_, syms, err := attachCoreLibrarySyms(prog, linux)
+	return syms, err
+}
+
+func attachCoreLibrarySyms(prog *frontend.Program, linux bool) (*frontend.Program, map[string]bool, error) {
 	if prog == nil {
-		return nil, fmt.Errorf("nil program")
+		return nil, nil, fmt.Errorf("nil program")
 	}
 	common.Ensure()
 	if common.Err != nil {
-		return nil, fmt.Errorf("goclib: %w", common.Err)
+		return nil, nil, fmt.Errorf("goclib: %w", common.Err)
 	}
 	lib := common.Store(linux)
 	if lib == nil {
-		return prog, nil
+		return prog, nil, nil
 	}
 
 	userFuncs := map[string]bool{}
@@ -108,6 +120,7 @@ func attachCoreLibrary(prog *frontend.Program, linux bool) (*frontend.Program, e
 
 	wantFuncs := map[string]bool{}
 	wantGlobals := map[string]bool{}
+	needVLA := false
 	var scanExpr func(frontend.Expr)
 	var scanStmt func(frontend.Stmt)
 	noteName := func(name string) {
@@ -208,6 +221,9 @@ func attachCoreLibrary(prog *frontend.Program, linux bool) (*frontend.Program, e
 				scanStmt(d)
 			}
 		case *frontend.DeclStmt:
+			if n.Typ != nil && n.Typ.HasVLA() {
+				needVLA = true
+			}
 			scanExpr(n.Init)
 		case *frontend.AssignStmt:
 			scanExpr(n.Lhs)
@@ -252,6 +268,13 @@ func attachCoreLibrary(prog *frontend.Program, linux bool) (*frontend.Program, e
 	for _, g := range prog.Globals {
 		if g != nil {
 			scanExpr(g.Init)
+		}
+	}
+	if needVLA {
+		for _, name := range []string{"malloc", "free"} {
+			if fd := lib.Funcs[name]; fd != nil && fd.Body != nil && !userFuncs[name] {
+				wantFuncs[name] = true
+			}
 		}
 	}
 	// Transitive closure through the needed library functions and globals.
@@ -359,5 +382,14 @@ func attachCoreLibrary(prog *frontend.Program, linux bool) (*frontend.Program, e
 	for _, name := range protoOrder {
 		out.Prototypes = append(out.Prototypes, protoMap[name])
 	}
-	return &out, nil
+	libSyms := map[string]bool{}
+	for name := range wantFuncs {
+		if _, ok := lib.Funcs[name]; ok && !userFuncs[name] {
+			libSyms[name] = true
+		}
+	}
+	for name := range wantGlobals {
+		libSyms["G_"+asmIdent(name)] = true
+	}
+	return &out, libSyms, nil
 }

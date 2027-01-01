@@ -1085,11 +1085,27 @@ __goc_iat_thunk_GetCurrentProcessId:
   int 存指针前提）；i32→ptr 转换对直接来自 `PtrToInt` 的 SSA 值保留完整指针
   位（兼容 `goclib2` 的 `int s = "..."` 旧式写法）。
 - 验证：全部 Go 模块测试通过；旧原生路径黄金用例 82 例 × `-O0/-O1/-Os`
-  共 246/246 通过；`-core-x64` 黄金用例 80/82 通过（`bitint` 的 `_BitInt`
-  大整数 lowering 与 `vla_loop` 的 VLA 仍是明确的未实现错误，编译阶段拒绝，
-  其余 80 例输出逐字节一致、退出码正确，编译/运行无超时）。当前 benchmark
-  `.text`：toscc 总 1620 B（比 clang 2720 B 小约 40.4%），input
-  array_sum/sort_input/calls_input 450/274/125 B。
+  共 246/246 通过；`-core-x64` 黄金用例 81/82 通过（仅 `bitint` 的 `_BitInt`
+  大整数 lowering 仍是明确的未实现错误，编译阶段拒绝，其余 81 例输出逐字节
+  一致、退出码正确，编译/运行无超时）。当前 benchmark `.text`：toscc 总
+  1620 B（比 clang 2720 B 小约 40.4%），input array_sum/sort_input/calls_input
+  450/274/125 B。
+- 后续硬化（本计划落地）：
+  - 对象模式 goclib 多单元链接：`CoreLibrarySymbols` 把 core 模块里来自
+    goclib 的函数/全局符号表传给 `goa.AssembleOpts.LibSyms`，COFF 的
+    `.goc_lib:` 元数据让链接器把多个目标内联的同一库定义识别为同一份库
+    而不是重复定义；新增 `TestCoreX64ObjectModeGoclibShared` 验证两个都调用
+    `strlen` 的 core 对象可链接运行。
+  - float mem2reg：`PromoteAllocas` 纳入 F32/F64 alloca（零初值用
+    `VConstFloat`），double/float 参数与局部变量不再全部走栈槽；新增
+    `TestPromoteFloatAllocas`。
+  - 自动化 core-x64 黄金入口：新增 `tools/coregolden`（`cd tools && go run
+    ./coregolden`），逐例 `-core-x64` 编译、运行、对比 `src/expected`，已知
+    未支持的 `bitint` 输出 SKIP，其余失败以非零退出。
+  - VLA：块作用域 `T a[n]` lower 为 `malloc(n*sizeof(T))` 存入指针槽并按
+    decayed pointer 类型绑定；块正常结束和 `continue`/`break` 越过作用域时
+    插入 `free`（循环记录 `vlaMark`）；`corelib` 检测 VLA 自动拉入
+    `malloc`/`free`；`vla_loop` 黄金通过，运行输出 `sum=691650`。
 
 ## 9. 风险与控制
 

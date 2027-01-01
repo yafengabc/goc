@@ -498,8 +498,13 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 					return "", err
 				}
 			}
+			libSyms, err := CoreLibrarySymbols(prog, cfg.linux)
+			if err != nil {
+				return "", fmt.Errorf("core library symbols: %w", err)
+			}
 			n, err := goa.AssembleObject(asm, objPath, false, goa.AssembleOpts{
 				InternalSyms: CoreX64InternalSymbols(mod),
+				LibSyms:      libSyms,
 			})
 			if err != nil {
 				return "", fmt.Errorf("goa (core x64 object): %w", err)

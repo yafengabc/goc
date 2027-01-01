@@ -404,6 +404,29 @@ func coreRelocAsmForUnit(t *testing.T, src, unit string) string {
 	return asm
 }
 
+// coreRelocAsmLinkForUnit emits an object-mode unit with goclib attached and
+// returns its internal and library symbol sets for AssembleOpts.
+func coreRelocAsmLinkForUnit(t *testing.T, src, unit string) (string, map[string]bool, map[string]bool) {
+	t.Helper()
+	prog, err := parseCoreModule(t, src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod, err := GenCoreModuleUnitWithLibrary(prog, false, unit)
+	if err != nil {
+		t.Fatalf("GenCoreModuleUnitWithLibrary: %v", err)
+	}
+	libSyms, err := CoreLibrarySymbols(prog, false)
+	if err != nil {
+		t.Fatalf("CoreLibrarySymbols: %v", err)
+	}
+	asm, err := EmitCoreX64WithOptions(mod, CoreX64Options{Relocatable: true})
+	if err != nil {
+		t.Fatalf("EmitCoreX64WithOptions: %v", err)
+	}
+	return asm, CoreX64InternalSymbols(mod), libSyms
+}
+
 func linkCoreObjectsAndExit(t *testing.T, srcs ...string) int {
 	t.Helper()
 	return linkCoreObjectsWithUnits(t, false, srcs...)
@@ -429,7 +452,7 @@ func linkCoreObjectsWithUnitsArgs(t *testing.T, sameUnit bool, args []string, sr
 		if sameUnit {
 			unit = "same"
 		}
-		asm, internals := coreRelocAsmInternalsForUnit(t, src, unit)
+		asm, internals, libSyms := coreRelocAsmLinkForUnit(t, src, unit)
 		hasStart := strings.Contains(asm, "global _start") || strings.Contains(asm, "\n_start:")
 		if strings.Contains(src, "main(") {
 			// The unit defining main carries the PE entry stub (and argc/argv
@@ -441,7 +464,7 @@ func linkCoreObjectsWithUnitsArgs(t *testing.T, sameUnit bool, args []string, sr
 			t.Fatalf("relocatable library unit %d unexpectedly contains _start:\n%s", i, asm)
 		}
 		objPath := filepath.Join(dir, fmt.Sprintf("u%d.o", i))
-		if _, err := goa.AssembleObject(asm, objPath, false, goa.AssembleOpts{InternalSyms: internals}); err != nil {
+		if _, err := goa.AssembleObject(asm, objPath, false, goa.AssembleOpts{InternalSyms: internals, LibSyms: libSyms}); err != nil {
 			t.Fatalf("AssembleObject unit %d: %v\n%s", i, err, asm)
 		}
 		data, err := os.ReadFile(objPath)
@@ -2006,6 +2029,22 @@ int main(void) {
 		if got != tc.want {
 			t.Errorf("%s: vectorized = %v, want %v", tc.name, got, tc.want)
 		}
+	}
+}
+
+func TestCoreX64ObjectModeGoclibShared(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("linked Win64 execution is Windows-only")
+	}
+	mainSrc := `
+#include <string.h>
+extern int len2(const char *s);
+int main(void) { return (int)strlen("abc") + len2("de"); }`
+	libSrc := `
+#include <string.h>
+int len2(const char *s) { return (int)strlen(s); }`
+	if got := linkCoreObjectsAndExit(t, mainSrc, libSrc); got != 5 {
+		t.Fatalf("linked goclib objects exit = %d, want 5", got)
 	}
 }
 

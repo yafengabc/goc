@@ -65,7 +65,7 @@ func promoteFunctionAllocas(fn *Function) error {
 			if in.Op != OpAlloca || in.Result == nil || in.AllocType == nil {
 				continue
 			}
-			if !(in.AllocType.IsInt() || in.AllocType.IsPtr()) {
+			if !(in.AllocType.IsInt() || in.AllocType.IsPtr() || in.AllocType.IsFloat()) {
 				continue
 			}
 			st.allocas[in] = in.Result
@@ -210,9 +210,13 @@ func promoteFunctionAllocas(fn *Function) error {
 	for _, ai := range order {
 		typ := ai.AllocType
 		var z *Value
-		if typ.IsPtr() {
+		switch {
+		case typ.IsPtr():
 			z = fn.newValue(VConstNull, typ, "")
-		} else {
+		case typ.IsFloat():
+			z = fn.newValue(VConstFloat, typ, "")
+			z.Float = 0
+		default:
 			z = fn.newValue(VConstInt, typ, "")
 			z.Int = 0
 		}

@@ -25,6 +25,12 @@ type coreVar struct {
 type coreLoop struct {
 	breakBlk *core.Block
 	contBlk  *core.Block
+	vlaMark  int
+}
+
+type vlaCleanup struct {
+	slot *core.Value
+	typ  *frontend.Type
 }
 
 type coreGen struct {
@@ -57,6 +63,7 @@ type funcGen struct {
 	blockCounts map[string]int
 	sret        *core.Value
 	labels      map[string]*core.Block
+	vla         []vlaCleanup
 }
 
 // GenCoreModule lowers a checked frontend.Program to a core module.

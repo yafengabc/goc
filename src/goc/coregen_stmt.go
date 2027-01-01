@@ -10,6 +10,7 @@ import (
 )
 
 func (fg *funcGen) emitBlockStmts(stmts []frontend.Stmt, newScope bool) error {
+	mark := len(fg.vla)
 	if newScope {
 		fg.pushScope()
 		defer fg.popScope()
@@ -19,6 +20,43 @@ func (fg *funcGen) emitBlockStmts(stmts []frontend.Stmt, newScope bool) error {
 			continue
 		}
 		if err := fg.emitStmt(st); err != nil {
+			return err
+		}
+	}
+	if !fg.terminated() && len(fg.vla) > mark {
+		if err := fg.emitVLAFrees(mark); err != nil {
+			return err
+		}
+	}
+	fg.vla = fg.vla[:mark]
+	return nil
+}
+
+// emitVLAFrees emits free() calls for active VLA allocations at indices >= mark
+// (most recent first). It is called before leaving a block or looping branch.
+func (fg *funcGen) emitVLAFrees(mark int) error {
+	if mark >= len(fg.vla) {
+		return nil
+	}
+	freeFn, err := fg.lookupFunction("free")
+	if err != nil {
+		return err
+	}
+	if freeFn.Type == nil || len(freeFn.Type.Params) != 1 || freeFn.Type.Ret == nil || !freeFn.Type.Ret.IsVoid() {
+		return fmt.Errorf("VLA lowering requires a void free(void*) function")
+	}
+	for i := len(fg.vla) - 1; i >= mark; i-- {
+		e := fg.vla[i]
+		ptr, pt, err := fg.loadLValue(e.slot, e.typ)
+		if err != nil {
+			return err
+		}
+		arg, err := fg.convertForType(ptr, pt, freeFn.Type.Params[0])
+		if err != nil {
+			return err
+		}
+		fg.b.Call(freeFn, arg)
+		if err := fg.b.Err(); err != nil {
 			return err
 		}
 	}
@@ -83,12 +121,24 @@ func (fg *funcGen) emitStmt(st frontend.Stmt) error {
 		if len(fg.loops) == 0 {
 			return fmt.Errorf("break outside loop or switch")
 		}
-		fg.b.Br(fg.loops[len(fg.loops)-1].breakBlk)
+		loop := fg.loops[len(fg.loops)-1]
+		if err := fg.emitVLAFrees(loop.vlaMark); err != nil {
+			return err
+		}
+		fg.b.Br(loop.breakBlk)
 		return nil
 	case *frontend.ContinueStmt:
 		target := fg.continueTarget()
 		if target == nil {
 			return fmt.Errorf("continue outside loop")
+		}
+		for i := len(fg.loops) - 1; i >= 0; i-- {
+			if fg.loops[i].contBlk == target {
+				if err := fg.emitVLAFrees(fg.loops[i].vlaMark); err != nil {
+					return err
+				}
+				break
+			}
 		}
 		fg.b.Br(target)
 		return nil
@@ -237,7 +287,8 @@ func (fg *funcGen) emitLabel(x *frontend.LabelStmt) error {
 // is skipped (control jumped over it), except for static locals whose storage
 // and constant initializer have static lifetime.
 func (fg *funcGen) bindSkippedLocalDecl(d *frontend.DeclStmt) error {
-	if d == nil || d.Storage == "extern" || (d.Name == "__func__" && d.Storage == "static") {
+	if d == nil || d.Storage == "extern" || (d.Name == "__func__" && d.Storage == "static") ||
+		(d.Typ != nil && d.Typ.IsVLA()) {
 		return nil
 	}
 	if old := fg.scopes[len(fg.scopes)-1][d.Name]; old != nil {
@@ -259,12 +310,85 @@ func (fg *funcGen) bindSkippedLocalDecl(d *frontend.DeclStmt) error {
 	return nil
 }
 
+// emitVLADecl lowers a block-scope variable-length array to a heap allocation
+// stored in a pointer slot; reads/indexing see the decayed pointer type. frees
+// are emitted on block exit and on continue/break out of enclosing scopes.
+func (fg *funcGen) emitVLADecl(d *frontend.DeclStmt) error {
+	if d == nil || d.Typ == nil || d.Typ.Elem == nil || d.Typ.VLALen == nil {
+		return fmt.Errorf("invalid VLA declaration")
+	}
+	if d.Storage == "static" {
+		return fmt.Errorf("static VLA %q is not supported", d.Name)
+	}
+	if d.Name == "__func__" {
+		return nil
+	}
+	if old := fg.scopes[len(fg.scopes)-1][d.Name]; old != nil {
+		return fmt.Errorf("duplicate local declaration %q", d.Name)
+	}
+	elemCt, err := fg.cg.convertType(d.Typ.Elem)
+	if err != nil {
+		return fmt.Errorf("local VLA %s: %w", d.Name, err)
+	}
+	elemSize, err := fg.cg.ti.SizeOf(elemCt)
+	if err != nil {
+		return fmt.Errorf("local VLA %s: %w", d.Name, err)
+	}
+	if elemSize <= 0 {
+		elemSize = 1
+	}
+	cnt, _, err := fg.evalExpr(d.Typ.VLALen)
+	if err != nil {
+		return fmt.Errorf("local VLA %s length: %w", d.Name, err)
+	}
+	cnt, err = fg.convertValue(cnt, core.I64)
+	if err != nil {
+		return fmt.Errorf("local VLA %s length: %w", d.Name, err)
+	}
+	bytes := fg.b.Mul(cnt, fg.b.ConstInt(elemSize, core.I64))
+	if err := fg.b.Err(); err != nil {
+		return err
+	}
+	mallocFn, err := fg.lookupFunction("malloc")
+	if err != nil {
+		return fmt.Errorf("local VLA %s: %w", d.Name, err)
+	}
+	if mallocFn.Type == nil || len(mallocFn.Type.Params) != 1 || mallocFn.Type.Ret == nil || !mallocFn.Type.Ret.IsPtr() {
+		return fmt.Errorf("local VLA %s requires malloc(size_t) returning a pointer", d.Name)
+	}
+	arg, err := fg.convertValue(bytes, mallocFn.Type.Params[0])
+	if err != nil {
+		return fmt.Errorf("local VLA %s size: %w", d.Name, err)
+	}
+	call := fg.b.Call(mallocFn, arg)
+	if call == nil {
+		return fg.b.Err()
+	}
+	ptrFt := frontend.PtrType(d.Typ.Elem)
+	ptrCt, err := fg.cg.convertType(ptrFt)
+	if err != nil {
+		return err
+	}
+	ptr, err := fg.convertValue(call, ptrCt)
+	if err != nil {
+		return err
+	}
+	slot := fg.b.Alloca(ptrCt, 0)
+	fg.b.Store(slot, ptr, 0, false)
+	fg.bindVar(d.Name, &coreVar{typ: ptrFt, ct: ptrCt, addr: slot})
+	fg.vla = append(fg.vla, vlaCleanup{slot: slot, typ: ptrFt})
+	return nil
+}
+
 func (fg *funcGen) emitLocalDecl(d *frontend.DeclStmt) error {
 	if d == nil {
 		return nil
 	}
 	if d.Storage == "extern" {
 		return nil // refers to a file-scope object; no local storage
+	}
+	if d.Typ != nil && d.Typ.IsVLA() {
+		return fg.emitVLADecl(d)
 	}
 	// C99 implicitly injects `static const char __func__[]` at the start of
 	// every function body. M1 has no string-literal support, so skip the
@@ -1070,7 +1194,7 @@ func (fg *funcGen) emitWhile(x *frontend.WhileStmt) error {
 	}
 	fg.b.CondBr(cb, bodyBlk, exitBlk)
 
-	fg.loops = append(fg.loops, coreLoop{breakBlk: exitBlk, contBlk: condBlk})
+	fg.loops = append(fg.loops, coreLoop{breakBlk: exitBlk, contBlk: condBlk, vlaMark: len(fg.vla)})
 	fg.useBlock(bodyBlk)
 	if err := fg.emitStmt(x.Body); err != nil {
 		fg.loops = fg.loops[:len(fg.loops)-1]
@@ -1120,7 +1244,7 @@ func (fg *funcGen) emitFor(x *frontend.ForStmt) error {
 		fg.b.Br(bodyBlk)
 	}
 
-	fg.loops = append(fg.loops, coreLoop{breakBlk: exitBlk, contBlk: postBlk})
+	fg.loops = append(fg.loops, coreLoop{breakBlk: exitBlk, contBlk: postBlk, vlaMark: len(fg.vla)})
 	fg.useBlock(bodyBlk)
 	if err := fg.emitStmt(x.Body); err != nil {
 		fg.loops = fg.loops[:len(fg.loops)-1]
@@ -1254,7 +1378,7 @@ func (fg *funcGen) emitSwitch(x *frontend.SwitchStmt) error {
 	// exit; `continue` skips the switch frame and finds the enclosing loop.
 	fg.pushScope()
 	defer fg.popScope()
-	fg.loops = append(fg.loops, coreLoop{breakBlk: exitBlk, contBlk: fg.continueTarget()})
+	fg.loops = append(fg.loops, coreLoop{breakBlk: exitBlk, contBlk: fg.continueTarget(), vlaMark: len(fg.vla)})
 	for i := range groups {
 		fg.useBlock(groups[i].block)
 		if err := fg.emitBlockStmts(groups[i].stmts, false); err != nil {
@@ -1316,7 +1440,7 @@ func (fg *funcGen) emitDoWhile(x *frontend.DoWhileStmt) error {
 	exitBlk := fg.newBlock("do_exit")
 	fg.b.Br(bodyBlk)
 
-	fg.loops = append(fg.loops, coreLoop{breakBlk: exitBlk, contBlk: condBlk})
+	fg.loops = append(fg.loops, coreLoop{breakBlk: exitBlk, contBlk: condBlk, vlaMark: len(fg.vla)})
 	fg.useBlock(bodyBlk)
 	if err := fg.emitStmt(x.Body); err != nil {
 		fg.loops = fg.loops[:len(fg.loops)-1]
