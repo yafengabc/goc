@@ -203,24 +203,17 @@ func (o Op) String() string {
 	return fmt.Sprintf("op%d", o)
 }
 
+// IsTerminator reports whether the opcode ends a basic block.
 func (o Op) IsTerminator() bool {
-	switch o {
-	case OpBr, OpCondBr, OpSwitch, OpRet, OpUnreachable:
-		return true
-	}
-	return false
+	info, ok := o.Info()
+	return ok && info.Terminator
 }
 
+// IsPure reports whether the opcode has no side effects and can be removed
+// when its result is unused.
 func (o Op) IsPure() bool {
-	switch o {
-	case OpMv, OpLi, OpLa, OpTrunc, OpZExt, OpSExt, OpBitCast,
-		OpAdd, OpSub, OpMul, OpAnd, OpOr, OpXor,
-		OpShl, OpShr, OpSar, OpSlt, OpSltu, OpCmp,
-		OpAddi, OpAndi, OpOri, OpXori, OpSlli, OpSrli, OpSrai,
-		OpSlti, OpSltiu, OpSeqz, OpSnez, OpSelect, OpPhi:
-		return true
-	}
-	return false
+	info, ok := o.Info()
+	return ok && info.Pure
 }
 
 type VReg struct {
@@ -285,6 +278,9 @@ type Module struct {
 	Name      string
 	Target    string
 	Functions []*Function
+	// Info is the explicit target descriptor (opcode table and data layout).
+	// It is owned by the module and never registered in a global init().
+	Info *TargetInfo
 }
 
 func NewModule(name, target string) *Module {
@@ -327,10 +323,17 @@ func (in *Instr) String() string {
 			fmt.Fprintf(&b, " b%d:%s", inc.Block, inc.Value.String())
 		}
 	case OpCondBr:
-		fmt.Fprintf(&b, ".%s %s, %s, b%d, b%d", in.Cond, in.Args[0], in.Args[1], in.True, in.False)
+		if len(in.Args) > 0 {
+			fmt.Fprintf(&b, " %s, b%d, b%d", in.Args[0], in.True, in.False)
+		} else {
+			fmt.Fprintf(&b, " b%d, b%d", in.True, in.False)
+		}
 	case OpBr:
 		fmt.Fprintf(&b, " b%d", in.Target)
 	case OpSwitch:
+		if len(in.Args) > 0 {
+			fmt.Fprintf(&b, " %s", in.Args[0])
+		}
 		fmt.Fprintf(&b, " default=b%d", in.Default)
 		for _, c := range in.Cases {
 			fmt.Fprintf(&b, " case %d:b%d", c.Value, c.Dest)
@@ -385,10 +388,16 @@ func (f *Function) String() string {
 		r := f.VRegs[p]
 		fmt.Fprintf(&b, "v%d:%s/%d", p, r.Class, r.Bits)
 		if r.Ptr {
-			b.WriteString("ptr")
+			b.WriteString(" ptr")
 		}
 	}
 	b.WriteString(")")
+	if f.RetBits > 0 {
+		fmt.Fprintf(&b, " -> %d", f.RetBits)
+		if f.RetPtr {
+			b.WriteString(" ptr")
+		}
+	}
 	if f.External {
 		b.WriteString(" external\n")
 		return b.String()

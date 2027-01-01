@@ -47,13 +47,39 @@ func TestLowerRV32LoopToMIR(t *testing.T) {
 	}
 	mf := mir.Functions[0]
 	dump := mf.String()
-	if !strings.Contains(dump, "condbr.lt") {
-		t.Fatalf("loop branch did not fuse compare:\n%s", dump)
+	condReg, ok := findCondBrCond(mf)
+	if !ok {
+		t.Fatalf("loop has no condition-value condbr:\n%s", dump)
+	}
+	if op := findDefOp(mf, condReg); op != machine.OpCmp {
+		t.Fatalf("branch condition is not produced by cmp (%v):\n%s", op, dump)
 	}
 	st := mf.Stats()
 	if st.Phis != 2 || st.Blocks != 4 {
 		t.Fatalf("unexpected stats %+v\n%s", st, dump)
 	}
+}
+
+func findCondBrCond(fn *machine.Function) (int, bool) {
+	for _, b := range fn.Blocks {
+		for _, in := range b.Instrs {
+			if in.Op == machine.OpCondBr && len(in.Args) == 1 && in.Args[0].Kind == machine.OpndReg {
+				return in.Args[0].Reg, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func findDefOp(fn *machine.Function, vreg int) machine.Op {
+	for _, b := range fn.Blocks {
+		for _, in := range b.Instrs {
+			if in.Dst == vreg {
+				return in.Op
+			}
+		}
+	}
+	return machine.OpNop
 }
 
 func TestLowerRV32CopyPropagation(t *testing.T) {

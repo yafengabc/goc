@@ -35,6 +35,7 @@ type cseKey struct {
 	nargs    int
 	args     [3]Operand
 	cond     Cond
+	width    int
 	size     int64
 	align    int64
 	unsigned bool
@@ -77,7 +78,7 @@ func LocalCSE(fn *Function) int {
 			}
 			cls, bits, signed, ptr := fn.vregKey(in.Dst)
 			key := cseKey{
-				op: in.Op, nargs: len(in.Args), cond: in.Cond,
+				op: in.Op, nargs: len(in.Args), cond: in.Cond, width: in.Width,
 				size: in.Size, align: in.Align, unsigned: in.Unsigned,
 				cls: cls, bits: bits, signed: signed, ptr: ptr,
 			}
@@ -193,10 +194,37 @@ func evalCond(c Cond, a, b int64, width int) bool {
 	return false
 }
 
-// SimplifyBranches folds conditional branches with identical targets or two
-// immediate operands (using the branch's explicit comparison width) into
-// unconditional branches, updates phi incoming edges, and prunes unreachable
-// blocks so the CFG remains verifier-valid.
+// constCondValue evaluates a condition vreg whose definition is visible
+// earlier in the same block. It understands constant OpCmp comparisons (using
+// their explicit operand width) and constant OpLi boolean loads. Unknown or
+// non-local definitions are reported as not foldable.
+func constCondValue(b *Block, before, condReg int) (bool, bool) {
+	for i := before - 1; i >= 0; i-- {
+		in := b.Instrs[i]
+		if in == nil || in.Dst != condReg {
+			continue
+		}
+		switch in.Op {
+		case OpCmp:
+			if in.Width > 0 && len(in.Args) == 2 &&
+				in.Args[0].Kind == OpndImm && in.Args[1].Kind == OpndImm {
+				return evalCond(in.Cond, in.Args[0].Imm, in.Args[1].Imm, in.Width), true
+			}
+		case OpLi:
+			if len(in.Args) == 1 && in.Args[0].Kind == OpndImm {
+				return in.Args[0].Imm != 0, true
+			}
+		}
+		return false, false
+	}
+	return false, false
+}
+
+// SimplifyBranches folds conditional branches with identical targets or a
+// statically known condition value (constant OpCmp/OpLi in the same block,
+// using OpCmp's explicit width) into unconditional branches, updates phi
+// incoming edges, and prunes unreachable blocks so the CFG remains
+// verifier-valid.
 func SimplifyBranches(fn *Function) int {
 	if fn == nil {
 		return 0
@@ -208,7 +236,7 @@ func SimplifyBranches(fn *Function) int {
 		if b == nil {
 			continue
 		}
-		for _, in := range b.Instrs {
+		for ii, in := range b.Instrs {
 			if in == nil || in.Op != OpCondBr {
 				continue
 			}
@@ -220,19 +248,31 @@ func SimplifyBranches(fn *Function) int {
 				changes++
 				continue
 			}
-			if in.Width > 0 && len(in.Args) == 2 &&
-				in.Args[0].Kind == OpndImm && in.Args[1].Kind == OpndImm {
-				target, dropped := in.False, in.True
-				if evalCond(in.Cond, in.Args[0].Imm, in.Args[1].Imm, in.Width) {
-					target, dropped = in.True, in.False
-				}
-				lost = append(lost, lostEdge{from: bi, to: dropped})
-				in.Op = OpBr
-				in.Target = target
-				in.True, in.False = -1, -1
-				in.Args = nil
-				changes++
+			if len(in.Args) != 1 {
+				continue
 			}
+			cond := in.Args[0]
+			var value bool
+			known := false
+			switch cond.Kind {
+			case OpndImm:
+				value, known = cond.Imm != 0, true
+			case OpndReg:
+				value, known = constCondValue(b, ii, cond.Reg)
+			}
+			if !known {
+				continue
+			}
+			target, dropped := in.False, in.True
+			if value {
+				target, dropped = in.True, in.False
+			}
+			lost = append(lost, lostEdge{from: bi, to: dropped})
+			in.Op = OpBr
+			in.Target = target
+			in.True, in.False = -1, -1
+			in.Args = nil
+			changes++
 		}
 	}
 	for _, le := range lost {

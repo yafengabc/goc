@@ -1,0 +1,551 @@
+package machine
+
+import (
+	"fmt"
+	"strconv"
+	"strings"
+)
+
+// ParseModule parses the limited textual MachineIR printed by Module.String().
+// It is intentionally a readback format for tooling/debugging, not a general
+// assembly language: only the forms emitted by the printer are accepted, and
+// malformed input returns an error rather than being silently dropped. It is
+// used by cmd/mirtool and round-trip tests; full-fidelity source parsing is not
+// a prerequisite for any compiler phase.
+func ParseModule(text string) (*Module, error) {
+	lines := strings.Split(text, "\n")
+	var m *Module
+	var fn *Function
+	var blk *Block
+	wordBits := 32
+	for ln, raw := range lines {
+		lineNo := ln + 1
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "//") {
+			continue
+		}
+		if m == nil {
+			mod, err := parseModuleHeader(line)
+			if err != nil {
+				return nil, fmt.Errorf("line %d: %w", lineNo, err)
+			}
+			m = mod
+			if m.Info != nil && m.Info.WordBits > 0 {
+				wordBits = m.Info.WordBits
+			}
+			continue
+		}
+		if fn == nil {
+			if !strings.HasPrefix(line, "func @") {
+				return nil, fmt.Errorf("line %d: expected func declaration, got %q", lineNo, line)
+			}
+			f, err := parseFunctionHeader(line)
+			if err != nil {
+				return nil, fmt.Errorf("line %d: %w", lineNo, err)
+			}
+			if err := addFunction(m, f); err != nil {
+				return nil, fmt.Errorf("line %d: %w", lineNo, err)
+			}
+			fn = f
+			blk = nil
+			if f.External {
+				fn = nil
+			}
+			continue
+		}
+		if line == "}" {
+			fn = nil
+			blk = nil
+			continue
+		}
+		if strings.HasPrefix(line, "b") && strings.HasSuffix(line, ":") {
+			parts := strings.SplitN(strings.TrimSuffix(line, ":"), " ", 2)
+			idx, err := strconv.Atoi(strings.TrimPrefix(parts[0], "b"))
+			if err != nil {
+				return nil, fmt.Errorf("line %d: bad block label %q", lineNo, parts[0])
+			}
+			name := ""
+			if len(parts) == 2 {
+				name = strings.TrimSpace(parts[1])
+			}
+			if idx != len(fn.Blocks) {
+				return nil, fmt.Errorf("line %d: block label b%d out of order (want b%d)", lineNo, idx, len(fn.Blocks))
+			}
+			blk = fn.NewBlock(name)
+			continue
+		}
+		if blk == nil {
+			return nil, fmt.Errorf("line %d: instruction outside block: %q", lineNo, line)
+		}
+		in, err := parseInstr(fn, line, wordBits)
+		if err != nil {
+			return nil, fmt.Errorf("line %d: %w", lineNo, err)
+		}
+		blk.Instrs = append(blk.Instrs, in)
+	}
+	if m == nil {
+		return nil, fmt.Errorf("empty machine module")
+	}
+	if fn != nil {
+		return nil, fmt.Errorf("func @%s: missing closing brace", fn.Name)
+	}
+	return m, nil
+}
+
+func parseModuleHeader(line string) (*Module, error) {
+	if !strings.HasPrefix(line, "machine ") {
+		return nil, fmt.Errorf("expected machine header, got %q", line)
+	}
+	rest := strings.TrimPrefix(line, "machine ")
+	namePart, targetPart, ok := strings.Cut(rest, " target=")
+	if !ok {
+		return nil, fmt.Errorf("missing target in header %q", line)
+	}
+	name, err := strconv.Unquote(strings.TrimSpace(namePart))
+	if err != nil {
+		return nil, fmt.Errorf("bad module name %q", namePart)
+	}
+	target, err := strconv.Unquote(strings.TrimSpace(targetPart))
+	if err != nil {
+		return nil, fmt.Errorf("bad target %q", targetPart)
+	}
+	m := NewModule(name, target)
+	ptr, word := 32, 32
+	if target == "x64" {
+		ptr, word = 64, 64
+	}
+	m.Info = NewTargetInfo(target, ptr, word)
+	return m, nil
+}
+
+func parseRegClass(s string) (RegClass, error) {
+	switch s {
+	case "gpr32":
+		return GPR32, nil
+	case "gpr64":
+		return GPR64, nil
+	case "fpr32":
+		return FPR32, nil
+	case "fpr64":
+		return FPR64, nil
+	}
+	return 0, fmt.Errorf("unknown register class %q", s)
+}
+
+func parseFunctionHeader(line string) (*Function, error) {
+	rest := strings.TrimPrefix(line, "func @")
+	open := strings.IndexByte(rest, '(')
+	if open < 0 {
+		return nil, fmt.Errorf("function header missing '(': %q", line)
+	}
+	f := &Function{Name: rest[:open], Entry: 0}
+	closeRel := strings.IndexByte(rest[open:], ')')
+	if closeRel < 0 {
+		return nil, fmt.Errorf("function header missing ')': %q", line)
+	}
+	closeIdx := open + closeRel
+	params := strings.TrimSpace(rest[open+1 : closeIdx])
+	if params != "" {
+		for _, p := range strings.Split(params, ",") {
+			p = strings.TrimSpace(p)
+			if p == "" {
+				continue
+			}
+			sp := strings.SplitN(p, ":", 2)
+			if len(sp) != 2 || !strings.HasPrefix(sp[0], "v") {
+				return nil, fmt.Errorf("bad parameter %q", p)
+			}
+			id, err := strconv.Atoi(strings.TrimPrefix(sp[0], "v"))
+			if err != nil || id < 0 {
+				return nil, fmt.Errorf("bad parameter vreg %q", sp[0])
+			}
+			meta := strings.Fields(sp[1])
+			if len(meta) == 0 {
+				return nil, fmt.Errorf("bad parameter metadata %q", p)
+			}
+			clsBits := strings.SplitN(meta[0], "/", 2)
+			if len(clsBits) != 2 {
+				return nil, fmt.Errorf("bad parameter type %q", meta[0])
+			}
+			cls, err := parseRegClass(clsBits[0])
+			if err != nil {
+				return nil, err
+			}
+			bits, err := strconv.Atoi(clsBits[1])
+			if err != nil {
+				return nil, fmt.Errorf("bad parameter bits %q", clsBits[1])
+			}
+			ptr := len(meta) > 1 && meta[1] == "ptr"
+			v := ensureParseVReg(f, id, cls, bits, true, ptr, "")
+			f.Params = append(f.Params, v.ID)
+		}
+	}
+	tail := strings.TrimSpace(rest[closeIdx+1:])
+	if strings.HasSuffix(tail, "{") {
+		tail = strings.TrimSpace(strings.TrimSuffix(tail, "{"))
+	}
+	if strings.HasSuffix(tail, "external") {
+		f.External = true
+		tail = strings.TrimSpace(strings.TrimSuffix(tail, "external"))
+	}
+	if strings.HasPrefix(tail, "->") {
+		tail = strings.TrimSpace(strings.TrimPrefix(tail, "->"))
+		flds := strings.Fields(tail)
+		if len(flds) == 0 {
+			return nil, fmt.Errorf("missing return width")
+		}
+		bits, err := strconv.Atoi(flds[0])
+		if err != nil {
+			return nil, fmt.Errorf("bad return width %q", flds[0])
+		}
+		f.RetBits = bits
+		if len(flds) > 1 && flds[1] == "ptr" {
+			f.RetPtr = true
+		}
+	}
+	return f, nil
+}
+
+func addFunction(m *Module, f *Function) error {
+	for _, old := range m.Functions {
+		if old != nil && old.Name == f.Name {
+			return fmt.Errorf("duplicate function @%s", f.Name)
+		}
+	}
+	m.Functions = append(m.Functions, f)
+	return nil
+}
+
+func ensureParseVReg(f *Function, id int, cls RegClass, bits int, signed, ptr bool, name string) *VReg {
+	for len(f.VRegs) <= id {
+		i := len(f.VRegs)
+		f.VRegs = append(f.VRegs, &VReg{ID: i})
+	}
+	v := f.VRegs[id]
+	if v.Class == 0 && v.Bits == 0 {
+		v.Class, v.Bits, v.Signed, v.Ptr, v.Name = cls, bits, signed, ptr, name
+	}
+	return v
+}
+
+var opByName = func() map[string]Op {
+	t := map[string]Op{}
+	for op, name := range opNames {
+		if name != "" {
+			t[name] = Op(op)
+		}
+	}
+	return t
+}()
+
+func parseInstr(fn *Function, line string, wordBits int) (*Instr, error) {
+	in := &Instr{Op: OpNop, Dst: -1, Target: -1, True: -1, False: -1, Default: -1}
+	rest := line
+	if strings.HasPrefix(rest, "v") {
+		if eq := strings.Index(rest, " = "); eq > 0 {
+			id, err := strconv.Atoi(strings.TrimPrefix(rest[:eq], "v"))
+			if err != nil || id < 0 {
+				return nil, fmt.Errorf("bad destination %q", rest[:eq])
+			}
+			in.Dst = id
+			cls := GPR32
+			if wordBits == 64 {
+				cls = GPR64
+			}
+			ensureParseVReg(fn, id, cls, wordBits, true, false, "")
+			rest = strings.TrimSpace(rest[eq+3:])
+		}
+	}
+	opTok, argStr := rest, ""
+	if sp := strings.IndexAny(rest, " \t"); sp >= 0 {
+		opTok = rest[:sp]
+		argStr = strings.TrimSpace(rest[sp:])
+	}
+
+	if opTok == "phi" {
+		in.Op = OpPhi
+		if argStr == "" {
+			return in, nil
+		}
+		for _, part := range strings.Split(argStr, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				continue
+			}
+			bi, val, ok := strings.Cut(part, ":")
+			if !ok {
+				return nil, fmt.Errorf("bad phi incoming %q", part)
+			}
+			b, err := parseBlockRef(bi)
+			if err != nil {
+				return nil, err
+			}
+			op, err := parseOperand(fn, wordBits, val)
+			if err != nil {
+				return nil, err
+			}
+			in.Phi = append(in.Phi, PhiIncoming{Block: b, Value: op})
+		}
+		return in, nil
+	}
+	if opTok == "cmp" || strings.HasPrefix(opTok, "cmp.") {
+		in.Op = OpCmp
+		if strings.HasPrefix(opTok, "cmp.") {
+			c, err := parseCond(strings.TrimPrefix(opTok, "cmp."))
+			if err != nil {
+				return nil, err
+			}
+			in.Cond = c
+		}
+		ops, err := parseOperands(fn, wordBits, argStr)
+		if err != nil {
+			return nil, err
+		}
+		in.Args = ops
+		return in, nil
+	}
+	op, ok := opByName[opTok]
+	if !ok {
+		return nil, fmt.Errorf("unknown opcode %q", opTok)
+	}
+	in.Op = op
+	if strings.HasSuffix(argStr, "[unsigned]") {
+		in.Unsigned = true
+		argStr = strings.TrimSpace(strings.TrimSuffix(argStr, "[unsigned]"))
+	}
+	switch in.Op {
+	case OpBr:
+		t, err := parseBlockRef(argStr)
+		if err != nil {
+			return nil, err
+		}
+		in.Target = t
+	case OpCondBr:
+		parts := strings.Split(argStr, ",")
+		if len(parts) != 3 {
+			return nil, fmt.Errorf("condbr needs cond, true, false: %q", argStr)
+		}
+		ops, err := parseOperands(fn, wordBits, parts[0])
+		if err != nil {
+			return nil, err
+		}
+		if len(ops) != 1 {
+			return nil, fmt.Errorf("condbr needs one condition operand")
+		}
+		in.Args = ops
+		if in.True, err = parseBlockRef(parts[1]); err != nil {
+			return nil, err
+		}
+		if in.False, err = parseBlockRef(parts[2]); err != nil {
+			return nil, err
+		}
+	case OpSwitch:
+		fields := strings.Fields(argStr)
+		if len(fields) == 0 {
+			return nil, fmt.Errorf("switch missing value")
+		}
+		ops, err := parseOperands(fn, wordBits, fields[0])
+		if err != nil {
+			return nil, err
+		}
+		if len(ops) != 1 {
+			return nil, fmt.Errorf("switch needs one value operand")
+		}
+		in.Args = ops
+		for i := 1; i < len(fields); i++ {
+			fld := fields[i]
+			switch {
+			case strings.HasPrefix(fld, "default="):
+				if in.Default, err = parseBlockRef(strings.TrimPrefix(fld, "default=")); err != nil {
+					return nil, err
+				}
+			case fld == "case":
+				if i+1 >= len(fields) {
+					return nil, fmt.Errorf("switch case missing value")
+				}
+				i++
+				val, dst, ok := strings.Cut(fields[i], ":")
+				if !ok {
+					return nil, fmt.Errorf("bad switch case %q", fields[i])
+				}
+				v, err := strconv.ParseInt(val, 0, 64)
+				if err != nil {
+					return nil, fmt.Errorf("bad switch case value %q", val)
+				}
+				d, err := parseBlockRef(dst)
+				if err != nil {
+					return nil, err
+				}
+				in.Cases = append(in.Cases, SwitchCase{Value: v, Dest: d})
+			default:
+				return nil, fmt.Errorf("unexpected switch token %q", fld)
+			}
+		}
+	case OpCall:
+		if argStr == "" {
+			return nil, fmt.Errorf("call missing callee")
+		}
+		if strings.HasPrefix(argStr, "*") {
+			in.Indirect = true
+			argStr = strings.TrimSpace(strings.TrimPrefix(argStr, "*"))
+			ops, err := parseCallArgs(fn, wordBits, argStr)
+			if err != nil {
+				return nil, err
+			}
+			in.Args = ops
+		} else {
+			name := argStr
+			if lp := strings.IndexByte(argStr, '('); lp >= 0 {
+				name = strings.TrimSpace(argStr[:lp])
+				ops, err := parseCallArgs(fn, wordBits, argStr[lp:])
+				if err != nil {
+					return nil, err
+				}
+				in.Args = ops
+			}
+			in.Callee = name
+			if in.Callee == "" {
+				return nil, fmt.Errorf("empty callee name")
+			}
+		}
+	case OpAlloca:
+		for _, fld := range strings.Fields(argStr) {
+			k, v, ok := strings.Cut(fld, "=")
+			if !ok {
+				return nil, fmt.Errorf("bad alloca field %q", fld)
+			}
+			n, err := strconv.ParseInt(v, 0, 64)
+			if err != nil {
+				return nil, fmt.Errorf("bad alloca %s=%q", k, v)
+			}
+			switch k {
+			case "size":
+				in.Size = n
+			case "align":
+				in.Align = n
+			default:
+				return nil, fmt.Errorf("unknown alloca field %q", k)
+			}
+		}
+	case OpRet:
+		if argStr != "" {
+			ops, err := parseOperands(fn, wordBits, argStr)
+			if err != nil {
+				return nil, err
+			}
+			in.Args = ops
+		}
+	case OpNop, OpUnreachable:
+		if argStr != "" {
+			return nil, fmt.Errorf("%s takes no operands", in.Op)
+		}
+	default:
+		if argStr != "" {
+			ops, err := parseOperands(fn, wordBits, argStr)
+			if err != nil {
+				return nil, err
+			}
+			in.Args = ops
+		}
+	}
+	return in, nil
+}
+
+func parseCallArgs(fn *Function, wordBits int, s string) ([]Operand, error) {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "(") || !strings.HasSuffix(s, ")") {
+		return nil, fmt.Errorf("bad call argument list %q", s)
+	}
+	inner := strings.TrimSpace(s[1 : len(s)-1])
+	if inner == "" {
+		return nil, nil
+	}
+	return parseOperands(fn, wordBits, inner)
+}
+
+func parseOperands(fn *Function, wordBits int, s string) ([]Operand, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return nil, nil
+	}
+	parts := strings.Split(s, ",")
+	out := make([]Operand, 0, len(parts))
+	for _, p := range parts {
+		op, err := parseOperand(fn, wordBits, p)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, op)
+	}
+	return out, nil
+}
+
+func parseOperand(fn *Function, wordBits int, s string) (Operand, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return Operand{}, fmt.Errorf("empty operand")
+	}
+	if strings.HasPrefix(s, "v") && len(s) > 1 && s[1] >= '0' && s[1] <= '9' {
+		i := 1
+		for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		id, err := strconv.Atoi(s[1:i])
+		if err != nil || id < 0 {
+			return Operand{}, fmt.Errorf("bad vreg operand %q", s)
+		}
+		cls := GPR32
+		if wordBits == 64 {
+			cls = GPR64
+		}
+		ensureParseVReg(fn, id, cls, wordBits, true, false, "")
+		if i == len(s) {
+			return Reg(id), nil
+		}
+		off, err := strconv.ParseInt(s[i:], 0, 64)
+		if err != nil {
+			return Operand{}, fmt.Errorf("bad register offset in %q", s)
+		}
+		return RegOff(id, off), nil
+	}
+	if v, err := strconv.ParseInt(s, 0, 64); err == nil {
+		return Imm(v), nil
+	}
+	name, off := s, int64(0)
+	for i := len(s) - 1; i > 0; i-- {
+		if s[i] == '+' || s[i] == '-' {
+			if n, err := strconv.ParseInt(s[i:], 0, 64); err == nil {
+				name, off = strings.TrimSpace(s[:i]), n
+			}
+			break
+		}
+		if s[i] < '0' || s[i] > '9' {
+			break
+		}
+	}
+	if name == "" {
+		return Operand{}, fmt.Errorf("bad symbol operand %q", s)
+	}
+	return Sym(name, off), nil
+}
+
+func parseBlockRef(s string) (int, error) {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "b") {
+		return 0, fmt.Errorf("bad block reference %q", s)
+	}
+	n, err := strconv.Atoi(strings.TrimPrefix(s, "b"))
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("bad block reference %q", s)
+	}
+	return n, nil
+}
+
+func parseCond(s string) (Cond, error) {
+	for c := CondEq; c <= CondGeu; c++ {
+		if c.String() == s {
+			return c, nil
+		}
+	}
+	return 0, fmt.Errorf("unknown condition %q", s)
+}

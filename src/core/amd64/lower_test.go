@@ -47,8 +47,15 @@ func TestLowerX64LoopToMIR(t *testing.T) {
 	}
 	mf := mir.Functions[0]
 	dump := mf.String()
-	if !strings.Contains(dump, "condbr.lt") {
-		t.Fatalf("loop branch did not fuse compare:\n%s", dump)
+	if !strings.Contains(dump, "cmp.lt") {
+		t.Fatalf("loop compare was not lowered to a condition value:\n%s", dump)
+	}
+	condReg, ok := findCondBrCond(mf)
+	if !ok {
+		t.Fatalf("loop has no condition-value condbr:\n%s", dump)
+	}
+	if findDefOp(mf, condReg) != machine.OpCmp {
+		t.Fatalf("branch condition is not produced by cmp:\n%s", dump)
 	}
 	if st := mf.Stats(); st.Phis != 2 || st.Blocks != 4 {
 		t.Fatalf("unexpected stats %+v\n%s", st, dump)
@@ -56,6 +63,28 @@ func TestLowerX64LoopToMIR(t *testing.T) {
 	if len(mf.VRegs) == 0 || mf.VRegs[0].Class != machine.GPR64 {
 		t.Fatalf("x64 MIR should use 64-bit virtual registers:\n%s", dump)
 	}
+}
+
+func findCondBrCond(fn *machine.Function) (int, bool) {
+	for _, b := range fn.Blocks {
+		for _, in := range b.Instrs {
+			if in.Op == machine.OpCondBr && len(in.Args) == 1 && in.Args[0].Kind == machine.OpndReg {
+				return in.Args[0].Reg, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func findDefOp(fn *machine.Function, vreg int) machine.Op {
+	for _, b := range fn.Blocks {
+		for _, in := range b.Instrs {
+			if in.Dst == vreg {
+				return in.Op
+			}
+		}
+	}
+	return machine.OpNop
 }
 
 func TestLowerX64MemoryAndGlobal(t *testing.T) {

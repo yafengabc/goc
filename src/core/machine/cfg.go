@@ -179,18 +179,22 @@ type defSite struct {
 }
 
 func (m *Module) verifyStrong() error {
+	ops := m.OpTable()
+	if m.Target != "" && m.Info != nil && m.Info.Name != "" && m.Info.Name != m.Target {
+		return fmt.Errorf("target mismatch: module %q vs target info %q", m.Target, m.Info.Name)
+	}
 	for _, f := range m.Functions {
 		if f == nil || f.External {
 			continue
 		}
-		if err := verifyFunctionStrong(f); err != nil {
+		if err := verifyFunctionStrong(f, ops); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func verifyFunctionStrong(f *Function) error {
+func verifyFunctionStrong(f *Function, ops *OpTable) error {
 	nb := len(f.Blocks)
 	if nb == 0 {
 		return fmt.Errorf("func @%s: no blocks", f.Name)
@@ -331,51 +335,37 @@ func verifyFunctionStrong(f *Function) error {
 					return fmt.Errorf("func @%s: b%d: %w", f.Name, bi, err)
 				}
 			}
-			// Operand shape and result/terminator checks.
-			needResult := false
+			// OpInfo-driven operand/result checks shared by all targets.
+			info, ok := ops.Lookup(in.Op)
+			if !ok {
+				return fmt.Errorf("func @%s: b%d op %s not in target op table %q", f.Name, bi, in.Op, ops.Name())
+			}
+			if info.NArgs >= 0 && len(in.Args) != info.NArgs {
+				return fmt.Errorf("func @%s: b%d %s needs %d operands, got %d", f.Name, bi, in.Op, info.NArgs, len(in.Args))
+			}
+			if info.HasResult {
+				if in.Dst < 0 {
+					return fmt.Errorf("func @%s: b%d %s missing result", f.Name, bi, in.Op)
+				}
+			} else if in.Op != OpCall && in.Dst != -1 {
+				return fmt.Errorf("func @%s: b%d %s must not define a result", f.Name, bi, in.Op)
+			}
 			switch in.Op {
-			case OpMv, OpLi, OpLa, OpTrunc, OpZExt, OpSExt, OpBitCast,
-				OpLb, OpLbu, OpLh, OpLhu, OpLw, OpLd,
-				OpSeqz, OpSnez:
-				if len(in.Args) != 1 {
-					return fmt.Errorf("func @%s: b%d %s needs 1 operand", f.Name, bi, in.Op)
-				}
-				needResult = true
-			case OpAlloca:
-				if len(in.Args) != 0 {
-					return fmt.Errorf("func @%s: b%d alloca takes no operands", f.Name, bi)
-				}
-				needResult = true
-			case OpAdd, OpSub, OpMul, OpDiv, OpRem, OpAnd, OpOr, OpXor,
-				OpShl, OpShr, OpSar, OpSlt, OpSltu, OpCmp,
-				OpAddi, OpAndi, OpOri, OpXori, OpSlli, OpSrli, OpSrai,
-				OpSlti, OpSltiu:
-				if len(in.Args) != 2 {
-					return fmt.Errorf("func @%s: b%d %s needs 2 operands", f.Name, bi, in.Op)
-				}
-				needResult = true
-			case OpSb, OpSh, OpSw, OpSt:
-				if len(in.Args) != 2 || in.Dst != -1 {
-					return fmt.Errorf("func @%s: b%d %s malformed", f.Name, bi, in.Op)
+			case OpCmp:
+				if in.Width != 0 && (in.Width < 8 || in.Width > 64) {
+					return fmt.Errorf("func @%s: b%d cmp bad width %d", f.Name, bi, in.Width)
 				}
 			case OpSelect:
-				if len(in.Args) != 3 {
-					return fmt.Errorf("func @%s: b%d select needs 3 operands", f.Name, bi)
+				if in.Args[0].Kind != OpndReg || in.Args[0].Offset != 0 {
+					return fmt.Errorf("func @%s: b%d select condition must be a vreg", f.Name, bi)
 				}
-				needResult = true
 			case OpBr:
-				if len(in.Args) != 0 || in.Dst != -1 {
-					return fmt.Errorf("func @%s: b%d br malformed", f.Name, bi)
-				}
 				if err := checkTarget(in.Target); err != nil {
 					return fmt.Errorf("func @%s: b%d: %w", f.Name, bi, err)
 				}
 			case OpCondBr:
-				if len(in.Args) != 2 || in.Dst != -1 {
-					return fmt.Errorf("func @%s: b%d condbr malformed", f.Name, bi)
-				}
-				if in.Width != 0 && (in.Width < 8 || in.Width > 64) {
-					return fmt.Errorf("func @%s: b%d condbr bad width %d", f.Name, bi, in.Width)
+				if in.Args[0].Kind != OpndReg || in.Args[0].Offset != 0 {
+					return fmt.Errorf("func @%s: b%d condbr condition must be a vreg", f.Name, bi)
 				}
 				if err := checkTarget(in.True); err != nil {
 					return fmt.Errorf("func @%s: b%d: %w", f.Name, bi, err)
@@ -384,9 +374,6 @@ func verifyFunctionStrong(f *Function) error {
 					return fmt.Errorf("func @%s: b%d: %w", f.Name, bi, err)
 				}
 			case OpSwitch:
-				if len(in.Args) != 1 || in.Dst != -1 {
-					return fmt.Errorf("func @%s: b%d switch malformed", f.Name, bi)
-				}
 				if err := checkTarget(in.Default); err != nil {
 					return fmt.Errorf("func @%s: b%d: %w", f.Name, bi, err)
 				}
@@ -403,9 +390,6 @@ func verifyFunctionStrong(f *Function) error {
 					return fmt.Errorf("func @%s: b%d indirect call without target", f.Name, bi)
 				}
 			case OpRet:
-				if in.Dst != -1 {
-					return fmt.Errorf("func @%s: b%d ret has dst", f.Name, bi)
-				}
 				if f.RetBits == 0 {
 					if len(in.Args) != 0 {
 						return fmt.Errorf("func @%s: b%d void ret has value", f.Name, bi)
@@ -413,15 +397,6 @@ func verifyFunctionStrong(f *Function) error {
 				} else if len(in.Args) != 1 {
 					return fmt.Errorf("func @%s: b%d ret needs value", f.Name, bi)
 				}
-			case OpUnreachable, OpNop:
-				if len(in.Args) != 0 || in.Dst != -1 {
-					return fmt.Errorf("func @%s: b%d %s malformed", f.Name, bi, in.Op)
-				}
-			default:
-				return fmt.Errorf("func @%s: b%d unknown op %d", f.Name, bi, in.Op)
-			}
-			if needResult && in.Dst < 0 {
-				return fmt.Errorf("func @%s: b%d %s missing result", f.Name, bi, in.Op)
 			}
 			if !in.Op.IsTerminator() && in.Op != OpPhi && ii == len(b.Instrs)-1 {
 				return fmt.Errorf("func @%s: b%d last instruction is not a terminator", f.Name, bi)

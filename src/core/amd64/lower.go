@@ -25,6 +25,7 @@ func LowerModule(m *core.Module) (*machine.Module, error) {
 		return nil, fmt.Errorf("x64 MIR requires a 64-bit target (got %s/%d)", m.Target.Name, m.Target.PointerBits)
 	}
 	out := machine.NewModule(m.Name, TargetName)
+	out.Info = machine.NewTargetInfo(TargetName, 64, 64)
 	for _, fn := range m.Functions {
 		if fn == nil {
 			continue
@@ -70,7 +71,6 @@ type lowerer struct {
 	vreg     map[*core.Value]int
 	blockIdx map[*core.Block]int
 	cur      *machine.Block
-	fusedCmp map[*core.Instr]bool
 	prelude  []*machine.Instr
 }
 
@@ -94,7 +94,6 @@ func lowerFunction(fn *core.Function, ti *core.TargetInfo) (*machine.Function, e
 		mir:      &machine.Function{Name: fn.Name, Entry: 0, Internal: fn.Internal, RetBits: retBits, RetPtr: retPtr},
 		vreg:     map[*core.Value]int{},
 		blockIdx: map[*core.Block]int{},
-		fusedCmp: map[*core.Instr]bool{},
 	}
 	for _, p := range fn.Params {
 		b, signed, ptr, err := legalScalarType(p.Type)
@@ -144,37 +143,6 @@ func lowerFunction(fn *core.Function, ti *core.TargetInfo) (*machine.Function, e
 			return nil, fmt.Errorf("malformed address constant %s", v)
 		}
 		l.prelude = append(l.prelude, in)
-	}
-	useCount := map[*core.Value]int{}
-	for _, b := range fn.Blocks {
-		for _, in := range b.Instrs {
-			for _, a := range in.Args {
-				if a != nil {
-					useCount[a]++
-				}
-			}
-			if in.Indirect != nil {
-				useCount[in.Indirect]++
-			}
-			for _, inc := range in.Incoming {
-				if inc.Value != nil {
-					useCount[inc.Value]++
-				}
-			}
-		}
-	}
-	for _, b := range fn.Blocks {
-		for _, in := range b.Instrs {
-			if in == nil || in.Op != core.OpCondBr || len(in.Args) != 1 || in.Args[0] == nil {
-				continue
-			}
-			cond := in.Args[0]
-			def := cond.Def
-			if def == nil || def.Op != core.OpICmp || len(def.Args) != 2 || cond.Block != b || useCount[cond] != 1 {
-				continue
-			}
-			l.fusedCmp[def] = true
-		}
 	}
 	for _, b := range fn.Blocks {
 		if b == nil {
@@ -468,6 +436,12 @@ func (l *lowerer) lowerICmp(in *core.Instr) error {
 	ci := newInstr(machine.OpCmp)
 	ci.Dst = dst
 	ci.Cond = c
+	ci.Width = 64
+	if in.Args[0] != nil && in.Args[0].Type != nil {
+		if w := in.Args[0].Type.BitWidthOf(64); w > 0 {
+			ci.Width = w
+		}
+	}
 	ci.Args = []machine.Operand{machine.Reg(a), machine.Reg(b)}
 	l.emit(ci)
 	return nil
@@ -729,9 +703,6 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 		if in == nil {
 			continue
 		}
-		if l.fusedCmp[in] {
-			continue
-		}
 		switch in.Op {
 		case core.OpAdd, core.OpSub, core.OpMul, core.OpUDiv, core.OpSDiv,
 			core.OpURem, core.OpSRem, core.OpAnd, core.OpOr, core.OpXor,
@@ -785,7 +756,7 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 			}
 		case core.OpSelect:
 			dst := l.vreg[in.Result]
-			cond, err := l.operand(in.Args[0])
+			cond, err := l.regOperand(in.Args[0])
 			if err != nil {
 				return err
 			}
@@ -799,7 +770,7 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 			}
 			sel := newInstr(machine.OpSelect)
 			sel.Dst = dst
-			sel.Args = []machine.Operand{cond, tv, fv}
+			sel.Args = []machine.Operand{machine.Reg(cond), tv, fv}
 			l.emit(sel)
 		case core.OpPhi:
 			dst := l.vreg[in.Result]
@@ -862,40 +833,14 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 				return fmt.Errorf("condbr target unknown")
 			}
 			cb.True, cb.False = ti, fi
-			var cond *core.Instr
-			if in.Args[0] != nil && in.Args[0].Def != nil && l.fusedCmp[in.Args[0].Def] {
-				cond = in.Args[0].Def
+			// Unified condition value: CondBr consumes the i1 vreg produced by
+			// OpCmp or any other boolean value; compare/flag fusion is a later
+			// x64-specific selection step.
+			r, err := l.regOperand(in.Args[0])
+			if err != nil {
+				return err
 			}
-			if cond != nil {
-				c, ok := condForPred(cond.Pred)
-				if !ok {
-					return fmt.Errorf("unsupported branch predicate %s", cond.Pred)
-				}
-				cb.Cond = c
-				if cond.Args[0] != nil && cond.Args[0].Type != nil {
-					cb.Width = cond.Args[0].Type.BitWidthOf(64)
-				}
-				if cb.Width == 0 {
-					cb.Width = 64
-				}
-				a, err := l.regOperand(cond.Args[0])
-				if err != nil {
-					return err
-				}
-				b, err := l.regOperand(cond.Args[1])
-				if err != nil {
-					return err
-				}
-				cb.Args = []machine.Operand{machine.Reg(a), machine.Reg(b)}
-			} else {
-				cb.Cond = machine.CondNe
-				cb.Width = 64
-				r, err := l.regOperand(in.Args[0])
-				if err != nil {
-					return err
-				}
-				cb.Args = []machine.Operand{machine.Reg(r), machine.Imm(0)}
-			}
+			cb.Args = []machine.Operand{machine.Reg(r)}
 			l.emit(cb)
 		case core.OpBr:
 			ti, ok := l.blockIdx[in.Target]

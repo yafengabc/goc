@@ -59,6 +59,7 @@ func TestMachineLocalCSEPhiAndBranches(t *testing.T) {
 	li1 := fn.NewVReg(GPR32, 32, true, false, "")
 	li2 := fn.NewVReg(GPR32, 32, true, false, "")
 	addReg := fn.NewVReg(GPR32, 32, true, false, "")
+	cmpReg := fn.NewVReg(GPR32, 1, false, false, "")
 	blk0 := fn.NewBlock("b0")
 	blk1 := fn.NewBlock("b1")
 	addIn := &Instr{Op: OpAdd, Dst: addReg.ID, Args: []Operand{Reg(p.ID), Reg(li2.ID)}}
@@ -66,7 +67,8 @@ func TestMachineLocalCSEPhiAndBranches(t *testing.T) {
 		{Op: OpLi, Dst: li1.ID, Args: []Operand{Imm(64)}},
 		{Op: OpLi, Dst: li2.ID, Args: []Operand{Imm(64)}},
 		addIn,
-		{Op: OpCondBr, Dst: -1, Cond: CondLt, Width: 32, Args: []Operand{Reg(p.ID), Reg(li1.ID)}, True: 1, False: 1},
+		{Op: OpCmp, Dst: cmpReg.ID, Cond: CondLt, Width: 32, Args: []Operand{Reg(p.ID), Reg(li1.ID)}},
+		{Op: OpCondBr, Dst: -1, Args: []Operand{Reg(cmpReg.ID)}, True: 1, False: 1},
 	}
 	fn.Blocks = []*Block{blk0, blk1}
 	blk1.Instrs = []*Instr{{Op: OpRet, Dst: -1, Args: []Operand{Reg(addReg.ID)}}}
@@ -163,11 +165,14 @@ func TestMachineVerifierRejectsSSABreaks(t *testing.T) {
 	def := fn2.NewVReg(GPR32, 32, true, false, "")
 	param := fn2.NewVReg(GPR32, 32, true, false, "x")
 	fn2.Params = append(fn2.Params, param.ID)
+	cond := fn2.NewVReg(GPR32, 1, false, false, "")
 	entry := fn2.NewBlock("entry")
 	left := fn2.NewBlock("left")
 	right := fn2.NewBlock("right")
-	entry.Instrs = []*Instr{{Op: OpCondBr, Dst: -1, Cond: CondEq, Width: 32,
-		Args: []Operand{Reg(param.ID), Imm(0)}, True: left.Index, False: right.Index}}
+	entry.Instrs = []*Instr{
+		{Op: OpCmp, Dst: cond.ID, Cond: CondEq, Width: 32, Args: []Operand{Reg(param.ID), Imm(0)}},
+		{Op: OpCondBr, Dst: -1, Args: []Operand{Reg(cond.ID)}, True: left.Index, False: right.Index},
+	}
 	left.Instrs = []*Instr{{Op: OpLi, Dst: def.ID, Args: []Operand{Imm(7)}}, {Op: OpRet, Dst: -1, Args: []Operand{Reg(def.ID)}}}
 	right.Instrs = []*Instr{{Op: OpRet, Dst: -1, Args: []Operand{Reg(def.ID)}}}
 	if err := m2.Verify(); err == nil {
@@ -185,8 +190,12 @@ func TestMachineSimplifyBranchesWidthAndPrune(t *testing.T) {
 		fb := fn.NewBlock("false")
 		v1 := fn.NewVReg(GPR32, 32, true, false, "")
 		v2 := fn.NewVReg(GPR32, 32, true, false, "")
-		entry.Instrs = []*Instr{{Op: OpCondBr, Dst: -1, Cond: CondLt, Width: width,
-			Args: []Operand{Imm(0x100000000), Imm(1)}, True: tb.Index, False: fb.Index}}
+		vcond := fn.NewVReg(GPR32, 1, false, false, "")
+		entry.Instrs = []*Instr{
+			{Op: OpCmp, Dst: vcond.ID, Cond: CondLt, Width: width,
+				Args: []Operand{Imm(0x100000000), Imm(1)}},
+			{Op: OpCondBr, Dst: -1, Args: []Operand{Reg(vcond.ID)}, True: tb.Index, False: fb.Index},
+		}
 		tb.Instrs = []*Instr{{Op: OpLi, Dst: v1.ID, Args: []Operand{Imm(1)}}, {Op: OpRet, Dst: -1, Args: []Operand{Reg(v1.ID)}}}
 		fb.Instrs = []*Instr{{Op: OpLi, Dst: v2.ID, Args: []Operand{Imm(2)}}, {Op: OpRet, Dst: -1, Args: []Operand{Reg(v2.ID)}}}
 		return m
@@ -220,6 +229,142 @@ func TestMachineSimplifyBranchesWidthAndPrune(t *testing.T) {
 	}
 	if fn64.Blocks[0].Instrs[len(fn64.Blocks[0].Instrs)-1].Target != 1 {
 		t.Fatalf("width64 branch target wrong:\n%s", fn64)
+	}
+}
+
+func TestMachineUnifiedConditionAndVerifierNegative(t *testing.T) {
+	// A CondBr must now consume a condition vreg, not inline compare operands.
+	m := NewModule("oldcond", "test")
+	fn := &Function{Name: "f", Entry: 0, RetBits: 32}
+	m.Functions = append(m.Functions, fn)
+	p := fn.NewVReg(GPR32, 32, true, false, "x")
+	fn.Params = append(fn.Params, p.ID)
+	blk := fn.NewBlock("entry")
+	blk.Instrs = []*Instr{
+		{Op: OpCondBr, Dst: -1, Cond: CondLt, Width: 32, Args: []Operand{Reg(p.ID), Imm(0)}, True: 0, False: 0},
+		{Op: OpRet, Dst: -1, Args: []Operand{Reg(p.ID)}},
+	}
+	if err := m.Verify(); err == nil {
+		t.Fatalf("legacy inline CondBr condition accepted")
+	}
+	// A conditional branch consuming an OpCmp vreg is valid and folds when the
+	// comparison operands are constants.
+	m2 := NewModule("fold", "test")
+	fn2 := &Function{Name: "f", Entry: 0, RetBits: 32}
+	m2.Functions = append(m2.Functions, fn2)
+	cond := fn2.NewVReg(GPR32, 1, false, false, "")
+	tv := fn2.NewVReg(GPR32, 32, true, false, "")
+	fv := fn2.NewVReg(GPR32, 32, true, false, "")
+	entry := fn2.NewBlock("entry")
+	tb := fn2.NewBlock("t")
+	fb := fn2.NewBlock("f")
+	entry.Instrs = []*Instr{
+		{Op: OpCmp, Dst: cond.ID, Cond: CondEq, Width: 64, Args: []Operand{Imm(5), Imm(5)}},
+		{Op: OpCondBr, Dst: -1, Args: []Operand{Reg(cond.ID)}, True: tb.Index, False: fb.Index},
+	}
+	tb.Instrs = []*Instr{{Op: OpLi, Dst: tv.ID, Args: []Operand{Imm(1)}}, {Op: OpRet, Dst: -1, Args: []Operand{Reg(tv.ID)}}}
+	fb.Instrs = []*Instr{{Op: OpLi, Dst: fv.ID, Args: []Operand{Imm(2)}}, {Op: OpRet, Dst: -1, Args: []Operand{Reg(fv.ID)}}}
+	if err := m2.Verify(); err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	if n := SimplifyBranches(fn2); n == 0 {
+		t.Fatalf("const condition branch was not folded:\n%s", fn2)
+	}
+	if err := m2.Verify(); err != nil {
+		t.Fatalf("verify after fold: %v", err)
+	}
+	if len(fn2.Blocks) != 2 {
+		t.Fatalf("expected dead branch block pruned:\n%s", fn2)
+	}
+	last := fn2.Blocks[0].Instrs[len(fn2.Blocks[0].Instrs)-1]
+	if last.Op != OpBr || last.Target != 1 {
+		t.Fatalf("expected true target to survive:\n%s", fn2)
+	}
+}
+
+func TestMachineOpTableOwnershipAndDefUse(t *testing.T) {
+	m := NewModule("t", "test")
+	fn := &Function{Name: "f", Entry: 0, RetBits: 32}
+	m.Functions = append(m.Functions, fn)
+	p := fn.NewVReg(GPR32, 32, true, false, "x")
+	fn.Params = append(fn.Params, p.ID)
+	r := fn.NewVReg(GPR32, 32, true, false, "")
+	blk := fn.NewBlock("entry")
+	blk.Instrs = []*Instr{
+		{Op: OpAddi, Dst: r.ID, Args: []Operand{Reg(p.ID), Imm(1)}},
+		{Op: OpRet, Dst: -1, Args: []Operand{Reg(r.ID)}},
+	}
+	du := AnalyzeDefUse(fn)
+	if d, ok := du.Def(r.ID); !ok || d.Block != 0 || d.Instr != 0 || d.Param {
+		t.Fatalf("bad def: %+v", d)
+	}
+	uses := du.UsesOf(r.ID)
+	if len(uses) != 1 || uses[0].Instr != 1 || uses[0].Arg != 0 || du.UseCount(r.ID) != 1 {
+		t.Fatalf("bad uses: %+v", uses)
+	}
+	if d, ok := du.Def(p.ID); !ok || !d.Param {
+		t.Fatalf("param def missing: %+v", d)
+	}
+
+	// Explicit target table: clone generic + private op range; unknown ops are
+	// rejected by the verifier and no global registration is involved.
+	ti := NewTargetInfo("test", 64, 64)
+	if ti.Ops.Name() != "test" || GenericOpTable().Name() != "generic" {
+		t.Fatalf("op table ownership confusion: %q / %q", ti.Ops.Name(), GenericOpTable().Name())
+	}
+	const opTestMagic Op = OpTargetBase + 1
+	ti.Ops.Register(opTestMagic, OpInfo{Name: "test.magic", NArgs: 0, HasResult: true, Pure: true, Target: true})
+	if !opTestMagic.IsTargetSpecific() || OpAddi.IsTargetSpecific() {
+		t.Fatalf("target opcode range boundary broken")
+	}
+	m.Info = ti
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify with explicit target: %v", err)
+	}
+	// A target private op is accepted only when its own table describes it.
+	m2 := NewModule("t2", "test")
+	fn2 := &Function{Name: "g", Entry: 0, RetBits: 32}
+	m2.Functions = append(m2.Functions, fn2)
+	magic := fn2.NewVReg(GPR32, 32, true, false, "")
+	b := fn2.NewBlock("entry")
+	b.Instrs = []*Instr{
+		{Op: opTestMagic, Dst: magic.ID},
+		{Op: OpRet, Dst: -1, Args: []Operand{Reg(magic.ID)}},
+	}
+	if err := m2.Verify(); err == nil {
+		t.Fatalf("target-private op accepted without target table")
+	}
+	m2.Info = ti
+	if err := m2.Verify(); err != nil {
+		t.Fatalf("target-private op rejected with target table: %v", err)
+	}
+}
+
+func TestMachineVerifyLoopPhiEdgeDomination(t *testing.T) {
+	m := NewModule("loop", "test")
+	fn := &Function{Name: "f", Entry: 0, RetBits: 32}
+	m.Functions = append(m.Functions, fn)
+	entry := fn.NewBlock("entry")
+	hdr := fn.NewBlock("header")
+	body := fn.NewBlock("body")
+	n := fn.NewVReg(GPR32, 32, true, false, "n")
+	fn.Params = append(fn.Params, n.ID)
+	iv := fn.NewVReg(GPR32, 32, true, false, "iv")
+	nxt := fn.NewVReg(GPR32, 32, true, false, "")
+	entry.Instrs = []*Instr{{Op: OpBr, Dst: -1, Target: hdr.Index}}
+	hdr.Instrs = []*Instr{
+		{Op: OpPhi, Dst: iv.ID, Phi: []PhiIncoming{
+			{Block: entry.Index, Value: Reg(n.ID)},
+			{Block: body.Index, Value: Reg(nxt.ID)},
+		}},
+		{Op: OpCondBr, Dst: -1, Args: []Operand{Reg(iv.ID)}, True: body.Index, False: body.Index},
+	}
+	body.Instrs = []*Instr{
+		{Op: OpAddi, Dst: nxt.ID, Args: []Operand{Reg(iv.ID), Imm(1)}},
+		{Op: OpBr, Dst: -1, Target: hdr.Index},
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("legal loop phi rejected: %v", err)
 	}
 }
 
