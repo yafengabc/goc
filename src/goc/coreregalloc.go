@@ -54,6 +54,8 @@ var coreTempXMM = []string{"xmm1", "xmm2", "xmm3", "xmm4"}
 var coreCalleeXMM = []string{"xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"}
 var coreXMMRegs = append(append([]string{}, coreTempXMM...), coreCalleeXMM...)
 var coreArgXMM = append(append([]string{}, coreCallerXMM...), coreCalleeXMM...)
+var coreCrossGPRPalette = append(append([]string{}, coreCalleeGPR...), coreCallerGPR...)
+var coreCrossXMMPalette = append(append([]string{}, coreCalleeXMM...), coreTempXMM...)
 
 func coreIsCalleeXMM(r string) bool {
 	for _, c := range coreCalleeXMM {
@@ -64,10 +66,20 @@ func coreIsCalleeXMM(r string) bool {
 	return false
 }
 
+func coreIsCallerColor(r string) bool {
+	switch r {
+	case "r8", "r9", "r10", "r11", "xmm1", "xmm2", "xmm3", "xmm4":
+		return true
+	}
+	return false
+}
+
 type coreRegAllocResult struct {
-	color   map[*core.Value]string
-	usedGPR []string
-	usedXMM []string
+	color     map[*core.Value]string
+	usedGPR   []string
+	usedXMM   []string
+	callSpill map[*core.Value]bool          // caller-saved values live across calls need a save slot
+	callSaves map[*core.Instr][]*core.Value // values to save/restore around each call
 }
 
 func (r *coreRegAllocResult) colorOf(v *core.Value) string {
@@ -370,6 +382,7 @@ func allocateCoreRegisters(fn *core.Function, skip map[*core.Value]coreRematAddr
 	callArgXMM := make([]bool, n)
 	callArgGPR := make([]bool, n)
 	callArgIndirect := make([]bool, n)
+	callLive := make(map[*core.Instr][]int)
 	for bi, b := range fn.Blocks {
 		if b == nil {
 			continue
@@ -389,15 +402,20 @@ func allocateCoreRegisters(fn *core.Function, skip map[*core.Value]coreRematAddr
 						resID = id
 					}
 				}
+				var liveAcross []int
 				for w, word := range live {
 					for word != 0 {
 						t := bits.TrailingZeros64(word)
 						id := w*64 + t
 						if id < n && id != resID {
 							crossesCall[id] = true
+							liveAcross = append(liveAcross, id)
 						}
 						word &= word - 1
 					}
+				}
+				if len(liveAcross) > 0 {
+					callLive[in] = liveAcross
 				}
 				for _, id := range ops {
 					// XMM argument values are not live across the call; they
@@ -553,6 +571,7 @@ func allocateCoreRegisters(fn *core.Function, skip map[*core.Value]coreRematAddr
 
 	_, weight := coreBlockWeights(fn, cfg, bidx)
 	cost := make([]int64, n)
+	saveCost := make([]int64, n)
 	for bi, b := range fn.Blocks {
 		if b == nil {
 			continue
@@ -564,6 +583,11 @@ func allocateCoreRegisters(fn *core.Function, skip map[*core.Value]coreRematAddr
 		for _, in := range b.Instrs {
 			if in == nil {
 				continue
+			}
+			if in.Op == core.OpCall {
+				for _, id := range callLive[in] {
+					saveCost[id] += 2 * w
+				}
 			}
 			if in.Result != nil {
 				if id, ok := idx[in.Result]; ok {
@@ -598,9 +622,24 @@ func allocateCoreRegisters(fn *core.Function, skip map[*core.Value]coreRematAddr
 		}
 	}
 
+	allowCallerCross := make([]bool, n)
+	for id := 0; id < n; id++ {
+		if !crossesCall[id] || callArgGPR[id] || callArgXMM[id] || callArgIndirect[id] {
+			continue
+		}
+		if isXMM[id] && !extraXMM {
+			continue
+		}
+		if cost[id] > 4*saveCost[id] {
+			allowCallerCross[id] = true
+		}
+	}
 	paletteFor := func(id int) []string {
 		if isXMM[id] {
 			if crossesCall[id] {
+				if allowCallerCross[id] {
+					return coreCrossXMMPalette
+				}
 				return coreCalleeXMM
 			}
 			if callArgXMM[id] || !extraXMM {
@@ -609,6 +648,9 @@ func allocateCoreRegisters(fn *core.Function, skip map[*core.Value]coreRematAddr
 			return coreXMMRegs
 		}
 		if crossesCall[id] {
+			if allowCallerCross[id] {
+				return coreCrossGPRPalette
+			}
 			return calleeGPR
 		}
 		if callArgGPR[id] {
@@ -761,6 +803,8 @@ func allocateCoreRegisters(fn *core.Function, skip map[*core.Value]coreRematAddr
 
 	usedG := map[string]bool{}
 	usedX := map[string]bool{}
+	res.callSpill = map[*core.Value]bool{}
+	res.callSaves = map[*core.Instr][]*core.Value{}
 	for id := 0; id < n; id++ {
 		c := colors[id]
 		if c == "" {
@@ -771,6 +815,21 @@ func allocateCoreRegisters(fn *core.Function, skip map[*core.Value]coreRematAddr
 			usedX[c] = true
 		} else {
 			usedG[c] = true
+		}
+		if coreIsCallerColor(c) && crossesCall[id] {
+			res.callSpill[vals[id]] = true
+		}
+	}
+	for in, ids := range callLive {
+		var saves []*core.Value
+		for _, id := range ids {
+			c := colors[id]
+			if c != "" && coreIsCallerColor(c) {
+				saves = append(saves, vals[id])
+			}
+		}
+		if len(saves) > 0 {
+			res.callSaves[in] = saves
 		}
 	}
 	for _, r := range allGPR {

@@ -677,6 +677,14 @@ func (g *x64Gen) prepareFrame(fn *core.Function) error {
 			frameItems = append(frameItems, frameItem{v: v, size: 8, align: 8, uses: g.useCount[v] + defCount[v]})
 		}
 	}
+	// Caller-saved values that live across calls need a dedicated save slot
+	// for the per-call save/restore pairs emitted around each crossing call.
+	for _, v := range fn.Values {
+		if v == nil || !g.regAlloc.callSpill[v] {
+			continue
+		}
+		frameItems = append(frameItems, frameItem{v: v, size: 8, align: 8, uses: g.useCount[v] + defCount[v]})
+	}
 	for _, b := range fn.Blocks {
 		for _, in := range b.Instrs {
 			if in.Op != core.OpAlloca {
@@ -1843,6 +1851,28 @@ func (g *x64Gen) emitInstr(fn *core.Function, b *core.Block, in *core.Instr) err
 			default:
 				fmt.Fprintf(&g.out, "\tjz %s\n",
 					falseLbl)
+				fmt.Fprintf(&g.out, "\tjmp %s\n", trueLbl)
+			}
+			return nil
+		}
+		if !truePhi {
+			// True edge needs no copies: branch straight there; the false edge
+			// runs its phi copies on the fall-through path.
+			fmt.Fprintf(&g.out, "\tjnz %s\n", trueLbl)
+			if err := g.emitEdgeCopiesAndVec(b, in.False); err != nil {
+				return err
+			}
+			if !falseNext {
+				fmt.Fprintf(&g.out, "\tjmp %s\n", falseLbl)
+			}
+			return nil
+		}
+		if !falsePhi {
+			fmt.Fprintf(&g.out, "\tjz %s\n", falseLbl)
+			if err := g.emitEdgeCopiesAndVec(b, in.True); err != nil {
+				return err
+			}
+			if !trueNext {
 				fmt.Fprintf(&g.out, "\tjmp %s\n", trueLbl)
 			}
 			return nil
@@ -3458,6 +3488,24 @@ func (g *x64Gen) emitCall(in *core.Instr) error {
 	if in.Result != nil && in.Result.Type.IsAggregate() {
 		return fmt.Errorf("aggregate call results are not implemented in M2")
 	}
+	saves := g.regAlloc.callSaves[in]
+	for _, v := range saves {
+		c := g.regAlloc.colorOf(v)
+		off, ok := g.slots[v]
+		if c == "" || !ok {
+			return fmt.Errorf("call-saved value has no register/slot")
+		}
+		mem := g.frameOperand(int64(off))
+		if v.Type != nil && v.Type.IsFloat() {
+			op := "movsd"
+			if v.Type.Bits == 32 {
+				op = "movss"
+			}
+			fmt.Fprintf(&g.out, "\t%s %s, %s\n", op, mem, c)
+		} else {
+			fmt.Fprintf(&g.out, "\tmov %s, %s\n", mem, c)
+		}
+	}
 	// Evaluate the indirect target into r10 before loading arguments: r10 is
 	// not an argument register on Win64 and loadVal never clobbers it.
 	if in.Indirect != nil {
@@ -3552,16 +3600,35 @@ func (g *x64Gen) emitCall(in *core.Instr) error {
 		fmt.Fprintf(&g.out, "\tcall %s\n", g.fnLabel(in.Callee.Name))
 	}
 	if in.Result != nil {
-		if g.directRet[in.Result] {
-			return nil
+		if !g.directRet[in.Result] {
+			if in.Result.Type.IsFloat() {
+				if err := g.storeResultFloat(in, "xmm0"); err != nil {
+					return err
+				}
+			} else {
+				if !(in.Result.Type.IsInt() && in.Result.Type.Bits == 32) {
+					g.canon(in.Result.Type)
+				}
+				if err := g.storeResult(in, "rax"); err != nil {
+					return err
+				}
+			}
 		}
-		if in.Result.Type.IsFloat() {
-			return g.storeResultFloat(in, "xmm0")
+	}
+	for i := len(saves) - 1; i >= 0; i-- {
+		v := saves[i]
+		c := g.regAlloc.colorOf(v)
+		off := g.slots[v]
+		mem := g.frameOperand(int64(off))
+		if v.Type != nil && v.Type.IsFloat() {
+			op := "movsd"
+			if v.Type.Bits == 32 {
+				op = "movss"
+			}
+			fmt.Fprintf(&g.out, "\t%s %s, %s\n", op, c, mem)
+		} else {
+			fmt.Fprintf(&g.out, "\tmov %s, %s\n", c, mem)
 		}
-		if !(in.Result.Type.IsInt() && in.Result.Type.Bits == 32) {
-			g.canon(in.Result.Type)
-		}
-		return g.storeResult(in, "rax")
 	}
 	return nil
 }

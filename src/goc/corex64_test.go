@@ -1895,6 +1895,62 @@ int main(void) {
 }`, 7)
 }
 
+func TestCoreX64CallerSavedAcrossCall(t *testing.T) {
+	// Eight loop-carried accumulators compete for seven nonvolatile GPRs while
+	// a call sits in the loop. The high-use values are allowed into caller-saved
+	// registers and must be explicitly saved/restored around the call.
+	asm := coreAsmFor(t, `
+int inc(int x) { return x * 3 + 1; }
+int f(int n) {
+    int (*fp)(int) = inc;
+    int x0 = 1, x1 = 2, x2 = 3, x3 = 4, x4 = 5, x5 = 6, x6 = 7, x7 = 8;
+    int i;
+    for (i = 0; i < n; i++) {
+        if (i == 5) x0 += fp(i);
+        x0 = x0 + (x0&1) + (x0&3) + (x0&7) + (x0&15) + (x0&31) + (x0&63) + (x0&127) + (x0&255) + (x0&511) + (x0&1023) + (x0&2047) + (x0&4095);
+        x1 = x1 + (x1&1) + (x1&3) + (x1&7) + (x1&15) + (x1&31) + (x1&63) + (x1&127) + (x1&255) + (x1&511) + (x1&1023) + (x1&2047) + (x1&4095);
+        x2 = x2 + (x2&1) + (x2&3) + (x2&7) + (x2&15) + (x2&31) + (x2&63) + (x2&127) + (x2&255) + (x2&511) + (x2&1023) + (x2&2047) + (x2&4095);
+        x3 = x3 + (x3&1) + (x3&3) + (x3&7) + (x3&15) + (x3&31) + (x3&63) + (x3&127) + (x3&255) + (x3&511) + (x3&1023) + (x3&2047) + (x3&4095);
+        x4 = x4 + (x4&1) + (x4&3) + (x4&7) + (x4&15) + (x4&31) + (x4&63) + (x4&127) + (x4&255) + (x4&511) + (x4&1023) + (x4&2047) + (x4&4095);
+        x5 = x5 + (x5&1) + (x5&3) + (x5&7) + (x5&15) + (x5&31) + (x5&63) + (x5&127) + (x5&255) + (x5&511) + (x5&1023) + (x5&2047) + (x5&4095);
+        x6 = x6 + (x6&1) + (x6&3) + (x6&7) + (x6&15) + (x6&31) + (x6&63) + (x6&127) + (x6&255) + (x6&511) + (x6&1023) + (x6&2047) + (x6&4095);
+        x7 = x7 + (x7&1) + (x7&3) + (x7&7) + (x7&15) + (x7&31) + (x7&63) + (x7&127) + (x7&255) + (x7&511) + (x7&1023) + (x7&2047) + (x7&4095);
+    }
+    return (x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7) & 255;
+}
+int main(void) { return f(10); }`)
+	lines := strings.Split(asm, "\n")
+	covered := false
+	for i, l := range lines {
+		if strings.TrimSpace(l) != "call r10" {
+			continue
+		}
+		saved := map[string]string{}
+		for j := i - 1; j >= 0 && j >= i-24; j-- {
+			s := strings.TrimSpace(lines[j])
+			if strings.HasPrefix(s, "mov [rbp-") && strings.Contains(s, "], r") {
+				if k := strings.Index(s, ", "); k > 4 {
+					saved[s[4:k]] = s[k+2:]
+				}
+			}
+		}
+		for j := i + 1; j < len(lines) && j < i+48; j++ {
+			s := strings.TrimSpace(lines[j])
+			for mem, reg := range saved {
+				if s == "mov "+reg+", "+mem {
+					covered = true
+				}
+			}
+		}
+	}
+	if !covered {
+		t.Fatalf("expected caller-saved save/restore around indirect call\n%s", asm)
+	}
+	if got := assembleAndExitCode(t, asm); got != 212 {
+		t.Fatalf("exit = %d, want 212", got)
+	}
+}
+
 func TestCoreX64RejectsExternal(t *testing.T) {
 	prog, err := parseCoreModule(t, `int putchar(int c); int main(void) { return putchar(65); }`)
 	if err != nil {
