@@ -796,19 +796,20 @@ func simplifyFunction(fn *Function) error {
 		for inner := 0; inner < 16; inner++ {
 			phiChanged := foldTrivialPhis(fn, repl, resolve)
 			selChanged := foldDiamondSelect(fn, repl)
+			impliedChanged := foldImpliedSelects(fn, repl, resolve)
 			threadChanged := runThreadPhiBranches(fn)
 			cmpThreadChanged := false
 			if !threadChanged {
 				cmpThreadChanged = runThreadImpliedCompareBranches(fn)
 			}
-			if phiChanged || selChanged {
+			if phiChanged || selChanged || impliedChanged {
 				applyRewrites()
 			}
 			cfgChanged, err := simplifyCFG(fn)
 			if err != nil {
 				return err
 			}
-			if phiChanged || selChanged || threadChanged || cmpThreadChanged || cfgChanged {
+			if phiChanged || selChanged || impliedChanged || threadChanged || cmpThreadChanged || cfgChanged {
 				changed = true
 			} else {
 				break
@@ -1508,6 +1509,104 @@ func foldDiamondSelect(fn *Function, repl map[*Value]*Value) bool {
 		}
 	}
 	return false
+}
+
+// sameCondition reports whether two branch/select conditions compute the same
+// value. GVN intentionally avoids sharing integer comparisons across blocks,
+// so the same source condition may survive as two equal ICmp definitions; an
+// edge proven by one still determines the other.
+func sameCondition(a, b *Value, resolve func(*Value) *Value) bool {
+	if resolve != nil {
+		a = resolve(a)
+		b = resolve(b)
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	if a == b {
+		return true
+	}
+	if a.Def == nil || b.Def == nil || a.Def.Op != b.Def.Op {
+		return false
+	}
+	if a.Def.Op != OpICmp && a.Def.Op != OpFCmp {
+		return false
+	}
+	if a.Def.Pred != b.Def.Pred || len(a.Def.Args) != 2 || len(b.Def.Args) != 2 {
+		return false
+	}
+	for i := 0; i < 2; i++ {
+		x, y := a.Def.Args[i], b.Def.Args[i]
+		if resolve != nil {
+			x, y = resolve(x), resolve(y)
+		}
+		if simplifyValueKey(x, resolve) != simplifyValueKey(y, resolve) {
+			return false
+		}
+	}
+	return true
+}
+
+// foldImpliedSelects simplifies a select in a block with a single conditional
+// predecessor when the select condition is the same condition that selected
+// this edge: on the true edge the select always takes its true arm and on the
+// false edge its false arm. This removes the duplicate compare/select left by
+// if-conversion of else-if chains.
+func foldImpliedSelects(fn *Function, repl map[*Value]*Value, resolve func(*Value) *Value) bool {
+	if fn == nil {
+		return false
+	}
+	cfg := BuildCFG(fn)
+	changed := false
+	for _, b := range fn.Blocks {
+		if b == nil || b == fn.Entry {
+			continue
+		}
+		preds := cfg.Preds[b]
+		if len(preds) != 1 || preds[0] == nil || preds[0] == b {
+			continue
+		}
+		p := preds[0]
+		if len(p.Instrs) == 0 {
+			continue
+		}
+		term := p.Instrs[len(p.Instrs)-1]
+		if term == nil || term.Op != OpCondBr || len(term.Args) != 1 || term.Args[0] == nil {
+			continue
+		}
+		if term.True != b && term.False != b {
+			continue
+		}
+		if term.True == term.False {
+			continue
+		}
+		cond := term.Args[0]
+		takeTrue := term.True == b
+		for _, in := range b.Instrs {
+			if in == nil || in.Op != OpSelect || in.Result == nil || len(in.Args) != 3 {
+				continue
+			}
+			if !sameCondition(cond, in.Args[0], resolve) {
+				continue
+			}
+			arm := in.Args[2]
+			if takeTrue {
+				arm = in.Args[1]
+			}
+			if arm == nil {
+				continue
+			}
+			if resolve != nil {
+				arm = resolve(arm)
+			}
+			if arm == in.Result {
+				continue
+			}
+			repl[in.Result] = arm
+			changed = true
+		}
+	}
+	return changed
 }
 
 func simplifyCFG(fn *Function) (bool, error) {

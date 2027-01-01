@@ -467,6 +467,7 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 			Relocatable: cfg.mode == "object",
 			OptLevel:    cfg.opt,
 			OptSet:      cfg.optSet,
+			NoPeephole:  cfg.coreNoPeephole,
 		})
 		if err != nil {
 			return "", fmt.Errorf("core x64 backend: %w", err)
@@ -755,15 +756,16 @@ type buildCfg struct {
 	// time; without one the build fails with an explanation rather than
 	// silently falling back, so a missing library is never mistaken for a
 	// successful build.
-	llvm    bool
-	dumpIR  bool // -dump-ir: keep the LLVM IR (and object) beside the output
-	coreIR  bool // -emit-core-ir: dump the new typed SSA core IR instead of codegen
-	coreX64 bool // -core-x64: use the new core IR + x64 backend (M2 initial)
-	rtdiag  bool // -rtdiag: compile-time diagnostic runtime (memory tracker)
-	outFile string
-	defines []string
-	incDirs []string
-	inputs  []string
+	llvm           bool
+	dumpIR         bool // -dump-ir: keep the LLVM IR (and object) beside the output
+	coreIR         bool // -emit-core-ir: dump the new typed SSA core IR instead of codegen
+	coreX64        bool // -core-x64: use the new core IR + x64 backend (M2 initial)
+	coreNoPeephole bool // -core-no-peephole: disable final asm peephole (diagnostics)
+	rtdiag         bool // -rtdiag: compile-time diagnostic runtime (memory tracker)
+	outFile        string
+	defines        []string
+	incDirs        []string
+	inputs         []string
 }
 
 // optFromSuffix maps the suffix of an -O flag to a numeric optimisation
@@ -884,6 +886,10 @@ func parseArgs(args []string) (buildCfg, bool) {
 		}
 		if arg == "-core-x64" || arg == "--core-x64" {
 			cfg.coreX64 = true
+			continue
+		}
+		if arg == "-core-no-peephole" || arg == "--core-no-peephole" {
+			cfg.coreNoPeephole = true
 			continue
 		}
 		if len(arg) > 2 {

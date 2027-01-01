@@ -1438,6 +1438,35 @@ func TestSimplifyDiamondSelect(t *testing.T) {
 	}
 }
 
+func TestSimplifyImpliedEdgeSelect(t *testing.T) {
+	m := NewModule("impliedsel", X86_64Windows())
+	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{I32}, false), []string{"x"})
+	x := fn.Params[0]
+	thenB := fn.NewBlock("then")
+	elseB := fn.NewBlock("else")
+	b := NewBuilder(fn)
+	c1 := b.ICmp(CmpEq, x, b.ConstInt(35, I32))
+	b.CondBr(c1, thenB, elseB)
+	b.SetBlock(thenB)
+	c2 := b.ICmp(CmpEq, x, b.ConstInt(35, I32))
+	sel := b.Select(c2, b.ConstInt(1, I32), b.ConstInt(9, I32))
+	b.Ret(sel)
+	b.SetBlock(elseB)
+	b.Ret(b.ConstInt(0, I32))
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	if n := countOps(fn, OpSelect); n != 0 {
+		t.Fatalf("implied edge select survived: %d\n%s", n, fn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
 func TestSimplifyDiamondBothArmsIfConvert(t *testing.T) {
 	m := NewModule("diamond2", X86_64Windows())
 	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{I32, I1}, false), []string{"x", "c"})

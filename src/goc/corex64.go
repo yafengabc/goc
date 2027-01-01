@@ -70,8 +70,9 @@ type CoreX64Options struct {
 	// OptLevel is the numeric goc optimisation level (0..4) and is only
 	// consulted when OptSet is true. When no explicit -O flag was given
 	// (OptSet false), the backend keeps its default pipeline.
-	OptLevel int
-	OptSet   bool
+	OptLevel   int
+	OptSet     bool
+	NoPeephole bool // disable the final assembly peephole (diagnostics/A-B)
 }
 
 // CoreX64InternalSymbols returns the emitted assembly symbol names for core
@@ -245,6 +246,9 @@ func EmitCoreX64WithOptions(m *core.Module, opts CoreX64Options) (string, error)
 	g.emitVecConsts()
 	if err := g.emitGlobals(); err != nil {
 		return "", err
+	}
+	if opts.NoPeephole {
+		return g.out.String(), nil
 	}
 	return peepholeCoreX64(g.out.String(), m), nil
 }

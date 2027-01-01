@@ -1238,6 +1238,7 @@ __goc_iat_thunk_GetCurrentProcessId:
 - `src/core/simplify.go`：LICM 不再提升 `icmp/fcmp` 到循环外（避免把可融合的廉价比较变成长生命周期 bool 后 spill）；CFG 线性合并允许前驱块带 phi（后继仍要求无 phi、单前驱）。
 - `src/goc/coreregalloc.go`：图着色后增加 phi 边的局部 recoloring 合并（允许调色板且无冲突邻居时把 phi result/incoming 改同色），减少 phi edge `mov`。
 - 验证：`src/goc` 全量测试、`src/core`/`src/goa`/`src/frontend`/`src/gocld`/`tools` 测试通过；`coregolden` 82/82；相对 1304177，`printf("%.2f\n", 3.25)` 的 `.text` 17,500→17,164 B（-336 B）、PE 18,944→18,432 B；`vfmt` 指令 1530→1491、`__goclib_tf128_fmt` 680→653、`__goclib_double_to_hex` 380→365。新增 `TestCoreX64FusedCompareWithEntryAlloca`、`TestCoreX64FusedFCmpUnorderedBranch`。toscc 总 `.text` 1434 B、input `array_sum/sort_input/calls_input` 422/241/113 B 保持不回退。
+- 新增 `-core-no-peephole`（`CoreX64Options.NoPeephole`）临时关闭最终汇编 peephole，按“先 IR/no-peephole 分析、再开 peephole 复验”的流程评估 IR 优化。据此新增 `foldImpliedSelects`：单条件前驱块内若 select 使用同一条件（包括 GVN 不跨块共享而保留的等价 `icmp` 定义），直接选择对应边方向的臂，消除 else-if if-conversion 留下的重复 `cmp`+`cmov`。no-peephole 下 `vfmt` 汇编 7202→7182 行，开 peephole 后 6062→6045 行，`.text` 17,164→16,980 B（0x42d4）；新增 `TestSimplifyImpliedEdgeSelect`。
 
 ## 9. 当前评估与下一步优先级（95b1ef5 评估；最新快照见上条记录）
 
