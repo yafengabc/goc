@@ -240,6 +240,9 @@ func (img *Image) buildIData(idataBase int) (data []byte, iatSymOff map[string]i
 // in one 512-byte file block, and it avoids paying FileAlignment padding three
 // times over.
 func (img *Image) BuildPE(outPath string) error {
+	if err := img.gcText(); err != nil {
+		return err
+	}
 	text := sectionByName(img, ".text")
 	if text == nil || len(text.Data) == 0 {
 		return fmt.Errorf("no code in .text section")

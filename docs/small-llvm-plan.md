@@ -1144,7 +1144,26 @@ __goc_iat_thunk_GetCurrentProcessId:
 
   `printf("%d")` 的 PE 文件虽仅 3,584 B，但 `.bss` 有 0x18008（Windows argv 缓冲），SizeOfImage 114,688 B；`%.2f` 的异常体积来自上述 `bi_to_digits` 逐字节聚合拷贝 + 大函数全栈槽。
 - **已做的前端按需裁剪**：`src/goc/corelib.go` 的 `attachCoreLibrarySyms` 从用户 AST 做符号扫描和传递闭包，只把用到的 goclib 函数/全局对象/原型并入 core 模块；`PruneUnreachableFunctions` 再删除不可达定义。`printf` 常量格式特化把纯文本导向 `fwrite`、简单整数导向 `printf_lite`，避免拉入整套浮点格式机。因此单文件整程序 PE 只含可达的 goclib 代码（`return 0` 仅 28 B `.text`，不会带入 printf/malloc）。
-- **尚不是链接期按需抽取**：独立 `-c` 的每个目标会把该翻译单元需要的 goclib 函数内联进自身并写入 `.goc_lib:` 元数据；`gocld` 遇到重复库符号只保留第一个符号定义（`img.deduped`），不会删除后一个目标 `.text` 中已并入的字节（无归档 `.lib/.a` 成员抽取，也无 `--gc-sections` 级段回收）。实测两个都调用 `printf("%d")` 的单元各约 0x7bb `.text`，三对象链接后 `.text` 为 0x101e（近似两份之和）；两个都调用 `strlen` 的单元也各带一份 `strlen`。后续若要在对象链接期真正按需，需要按函数分段/COMDAT + 丢弃未引用段，或改为库对象按符号抽取。
+- **实现前的链接期限制**：独立 `-c` 的每个目标会把该翻译单元需要的 goclib 函数内联进自身并写入 `.goc_lib:` 元数据；`gocld` 遇到重复库符号只保留第一个符号定义（`img.deduped`），不会删除后一个目标 `.text` 中已并入的字节（无归档 `.lib/.a` 成员抽取，也无 `--gc-sections` 级段回收）。实测两个都调用 `printf("%d")` 的单元各约 0x7bb `.text`，三对象链接后 `.text` 为 0x101e（近似两份之和）；两个都调用 `strlen` 的单元也各带一份 `strlen`。链接期函数级 GC 已按下节计划落地（见实现记录）。
+
+### 按需链接与重复库代码消除计划
+
+当前只有前端可达闭包，没有链接期按需抽取；按以下顺序补齐，先从收益最大的 COFF 对象路径开始：
+
+1. **函数分段 + COMDAT/段级 GC（优先）**
+   - `goa` COFF 输出：让 core x64 的函数按函数分节（`.text$<name>` 或 `.text.<name>`，`IMAGE_COMDAT_SELECT_ANY`，COMDAT aux 记录 selection 与关联段），至少覆盖 goclib 函数；静态数据同样按依赖分节，或在 `.rdata/.data` 中通过重定位保活；同步补齐 COFF 段表、重定位和 `goa` 测试。现有 `coffwrite.go` 整段 `.text` 输出需要扩展，不要改坏 ELF 路径。
+   - `gocld` COFF 合并：解析 COMDAT 并按签名/符号名去重副本；生成可执行文件时以 `_start`/`main`、导入表、全局函数/数据指针初值、需要导出的符号为根，沿重定位建立可达性，布局前丢弃未引用段（含未被引用的库函数和死用户函数）；`-c` 产出的可重定位对象保持完整，不做裁剪。无 COMDAT 的旧对象继续走现有 `.goc_lib:` 符号去重和整段合并路径，保证兼容。
+   - 验收：两个都调用 `printf("%d")` 的单元链接后 `.text` 从当前两份之和降到单份；两个 `strlen` 单元只保留一份；覆盖跨目标函数指针/全局数据引用、Win64 重定位、`TestCoreX64ObjectModeGoclibShared`、全部 `gocld` 测试、`-core-x64` 黄金 82/82；记录 PE 文件大小、`.text` 与链接耗时。
+2. **库对象按需抽取（中期，可选）**
+   - 若后续需要真正的独立库链接，把 goclib 按函数或小组预编译成 COFF/ELF 归档/库对象，前端只发未解析符号，链接器按成员抽取；需要同时处理 Windows/Linux 两套平台库、库内静态状态归属，以及 `corelib.go`/`CoreLibrarySymbols`/`gocld` 的输入格式。短期先完成第 1 项，避免改变单文件整程序的前端可达闭包与编译耗时。
+3. **多文件路径约束**
+   - `goc a.c b.c` 经 `common.Translate` 合并后只计算一次 goclib 可达闭包并生成单模块，不应退化为逐 TU 复制；用测试固化该行为，并在 CLI 帮助/计划中明确它与 `-c` 多对象路径在体积上的差异。
+
+**实现记录（链接期函数级 GC 已完成，行为等价版本）**：
+
+- 采用 `gocld` 侧按函数符号切分对象 `.text` 的方案，不改变 `goa` 对象格式。`coffmerge.go` 合并 COFF 对象时用顶层函数符号划定 `Image.textChunks`（跳过 section symbol 与含 `.L` 的基本块标签）；新增 `src/gocld/gctext.go`，以 `img.Entry`、非代码区 fixup（`.data`/`.rdata` 全局函数指针、跳转表、`.pdata` 等）为根沿重定位做可达性分析，删除不可达 chunk 与重复库定义对应的 chunk，并压缩 `.text`。被删 chunk 的符号移除；指向被压缩区间的 fixup 同步改偏移，section-base+addend 或跨 chunk 的目标改写为映射到新偏移的合成锚点符号；`UWRecs` 同步更新。`BuildPE`/`BuildELF` 入口调用该 pass。
+- 当前边界：`-c` 生成的可重定位对象仍完整保留本 TU 的 goclib 副本（不做对象内裁剪），COMDAT/函数分段对象格式和库归档按需抽取仍留作后续增强；压缩只作用于 `.text`，重复的 `.rdata/.data` 小数据未回收。
+- 验证：`gocld` 全测通过（新增 `TestGCTextDropsUnreachableAndDuplicateLibraryCode`，覆盖入口可达、数据段函数指针根保活、死函数删除、重复 `.goc_lib` 函数副本删除）；`goa` 全测通过；`src/goc` 的 `TestCoreX64Object*`、`TestCoreX64Golden`、`TestCoreX64ObjectMode*` 通过。实测两个都调用 `printf("%d")` 的单元加 main 链接：PE 5632 B -> 3584 B，`.text` 0x101e(4126 B) -> 0x88a(2186 B)；两个 `strlen` 单元加 main：`.text` 0x13a(314 B) -> 0x10f(271 B)；输出正确。`goc -core-x64 lib.o main.c` 混合链接（函数指针全局初始化 + 死函数）运行输出 `9`、PE 3584 B；`goc -core-x64 a.c b.c` 整程序路径输出正确、PE 3584 B。
 
 ## 9. 风险与控制
 

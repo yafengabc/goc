@@ -83,6 +83,9 @@ const (
 // AArch64, RV64) into an ELF64. Both callers go through this one entry point so
 // the choice is made in one place rather than duplicated at every link site.
 func (img *Image) BuildELF(outPath string) error {
+	if err := img.gcText(); err != nil {
+		return err
+	}
 	if img.Class == elfClass32 {
 		return img.buildELF32(outPath)
 	}

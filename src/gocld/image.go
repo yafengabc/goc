@@ -229,6 +229,13 @@ type Image struct {
 	// the second object's table bases from overwriting the first's.
 	coffObjSeq int
 
+	// textChunks records the half-open ranges of .text that came from COFF
+	// object functions. It lets the final link drop unreachable functions and
+	// duplicate inlined goclib copies before layout (see gctext.go). Bytes
+	// outside these ranges -- goa's entry stub, __chkstk, import thunks -- are
+	// synthetic fixed regions and are always kept.
+	textChunks []textChunk
+
 	// pending is the undefined-name set deferred mode has accumulated.
 	pending map[string]bool
 

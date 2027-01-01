@@ -422,6 +422,15 @@ func (img *Image) ingestParsedCOFF(o *coffObj, src []byte) error {
 			}
 		}
 		sectOf[i+1] = sectionIndexOf(img, gs)
+		// Remember each object function's range in the merged .text. The final
+		// link uses these ranges to drop unreachable functions and duplicate
+		// library copies before layout; goa emits one symbol per top-level
+		// function and qualifies block labels with ".L", so adjacent function
+		// starts delimit each function exactly.
+		if name == ".text" && len(cs.data) > 0 {
+			starts := coffTextFuncStarts(o, i+1, len(cs.data))
+			appendTextChunks(img, baseOf[i+1], len(cs.data), starts)
+		}
 	}
 
 	// --- symbols ---
