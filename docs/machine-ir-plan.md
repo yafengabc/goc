@@ -177,8 +177,9 @@ MachineIR 框架（goc/core/machine + 各 ISA 包）
    - **发射策略**：x64 MIR 优先发射汇编文本给现有 `goa` 汇编/链接链路，复用已有编码器与 COFF/ELF 支持，不另写一套 x64 机器码编码器；若要改成直接对象发射，单独立项。
 3. **ABI/对象格式拆分**
    - win64/sysv64 共用 x64 指令模型；COFF/ELF、符号修饰、调用/栈规则、导入库独立。
-4. **迁移结构化优化**
-   - 把现有 `coreregalloc.go` 与文本 peephole 中依赖 liveness/CFG/栈槽的 pass（死 store、栈槽复用、分支/块布局、共享 epilogue、直接立即数 store 等）迁到 MIR；最终仅保留编码/指令形态相关的短 peephole。
+4. **迁移结构化优化与 peephole 分层**
+   - 按 §5.1 执行迁移：先落共享 MIR 的 CFG/copy/栈槽清理（共享 epilogue/tail merging、copy 链/死 move、spill reload/noop store/RMW 意图），再实现 x64 目标 MIR/isel 的寻址/访存/立即数/load 扩展模式，最后收缩 x64 文本 peephole，仅保留 flags/编码/ABI 尾部规则。
+   - 把现有 `coreregalloc.go` 与文本 peephole 中依赖 liveness/CFG/栈槽的 pass（死 store、栈槽复用、分支/块布局、共享 epilogue、直接立即数 store 等）迁到 MIR；每条规则用 `-core-no-peephole` 做归因，禁止在共享层解析 x64 汇编文本或假设物理寄存器。
 5. **开关与 A/B**
    - 旧 x64 路径保留为 oracle；CLI 增加 `-core-mir-x64`；对 82 个 core golden、PE/ELF 输出、`printf("%.2f\n", 3.25)`、`bench/toscc`、`bench/input` 做 A/B；`-O` 大小/速度 gating 保持一致。
    - 只有第 2 项 parity 清单全部通过，才允许把 `-core-mir-x64` 评估为默认路径；旧路径移除前至少稳定一轮。
@@ -204,6 +205,26 @@ MachineIR 框架（goc/core/machine + 各 ISA 包）
 - 在引入 phi 消除、ABI move、spill 多定义之前，明确切换到基于 def-use/支配的替换策略，或分阶段禁止依赖全局 `replaceReg` 的 pass。
 - 不把文本 peephole 当主要优化层；最终只保留指令编码尾巴。
 
+### 5.1 x64 汇编 peephole 的抽取分层
+
+现状：`src/goc/corepeephole.go` 中包含大量基于汇编文本、物理寄存器和 x64 指令形状的规则。当前端到端 `.text` 结果有效，但这不等于全部收益都来自 peephole，也不能把这些规则整体翻译成 IR/MIR pass。按语义归属分四层处理，最终只保留一个薄的 x64 发射后 peephole。
+
+| 归属 | 规则候选（现 `corepeephole.go`） | 约束 |
+|---|---|---|
+| **Core SSA IR** | 常量/代数化简、冗余 cast/ext 消除、GVN/CSE、load 转发、DCE、select/branch 简化 | 与 ISA 无关。SSA 中没有 `mov`；诸如 `mov A,B; op A,x; mov C,A` 在 IR 本质是 copy prop + DCE，不照搬汇编模式；已经在 core 实现的不要重复造 |
+| **共享 MIR（pre/post RA）** | copy 清理：`matchCopyOpCopy`、`matchCopyUseFold`、`matchCopyDefineUseFold`、`matchDeadMov`、`matchCopyChain`、`matchDeadLea`；栈槽/访存清理：`foldStackReloads`、`matchStackNoopStore`、`matchLoadRMWStore`（先形成 load-op-store/RMW 意图）；CFG/布局：`foldSharedEpilogues`、`foldSharedBranchBodies`、`matchBranchFold`、分支反转与块布局 | 只操作 vreg/slot/OpInfo/TargetInfo，不解析汇编字符串、不出现物理寄存器名。copy/spill/栈槽清理必须在 **RA 之后**的 post-RA MIR 跑，IR/pre-RA 阶段尚无 spill；共享 epilogue/tail merging 由目标提供可共享尾段描述和成本模型；RMW 最终是否落成内存目的 ALU 由目标决定；栈槽转发必须 alias-aware，遇 volatile/atomic/inline asm/未知调用保守终止 |
+| **目标 MIR / isel 模式** | 地址折叠：`matchMovAddLea`、全部 `matchGep*`、`matchStoreAddrFold`、`matchLeaStoreFold`、`matchLeaImmStoreFold`、`matchIndexedStoreFold`、`matchStoreRunFold`；立即数折叠：`matchMovImmAluFold`、`matchMovImmStoreFold`；访存/转换合并：`matchLoadUseFold`、`foldMovsxdLoad`、`matchBitcastStoreLoad`；比较链集合：`foldSharedBranchSets` | 依赖 `base+index*scale+disp`、`lea`、内存目的 ALU、imm32 编码、32 位零扩展、位测试/范围检查等目标能力与成本模型。共享 MIR 可提供规范化的地址树或扩展 load 语义，具体形态由 x64 isel/目标 peephole 选择；`foldSharedBranchSets` 的 64 位字约束和 scratch 寄存器条件由 x64 判断，也可作为 switch/if-chain 的分析结果交给目标 lowering |
+| **保留在 x64 发射后 peephole** | `foldAlignPad` 的栈帧调整、`foldSetccMovzx`、`foldRedundantSelfMovs`、`foldLoadSelfMovGap`、`matchSelfMovsxByte`、`matchIncChain`/`matchIncDec`、flags liveness 相关局部规则、goa 的 rel8 短跳松弛 | 这些节省的是机器码字节数（inc/dec 短编码、32 位写零扩展、REX/disp、短跳），IR/MIR 看不到对应收益；留在编码前最后一步，规模要逐步缩小，只做标志/编码/ABI 尾部清理 |
+
+迁移顺序与验证要求：
+
+1. **先做共享 MIR 的 CFG/copy/栈槽清理**：优先 `foldSharedEpilogues`、`foldSharedBranchBodies`、copy 链/死 move、栈槽 reload/noop store。它们同时惠及 RV32/x64，并可能通过减少寄存器压力在 RA 前产生比晚期指令形态修补更大的收益。
+2. **再做 x64 目标 MIR/isel 模式**：地址折叠、内存操作数融合、立即数折叠、load 扩展合并和比较链集合。共享 IR 不做 `lea`/x86 寻址特判；否则共享层会重新长出一批 x64 特例。
+3. **最后收缩 x64 文本 peephole**：每条被删除的旧规则必须确认已有 MIR 等价实现或明确归入保留的编码尾巴；“迁移”不能变成同一规则两处重复维护。
+4. **用 `-core-no-peephole` 做逐条归因**：对每条规则对比“新分层实现 + 关 peephole”与“旧路径 + 开 peephole”的 `.text`、golden 和 benchmark；若前移后总体积回退，先检查是否丢失了 RA 后信息或编码收益，再决定规则归属，不能把 x64 晚期收益当成 IR 收益。
+
+**阶段顺序**：`Core SSA IR → MIR pre-RA（copy/CSE/DCE/访存转发/CFG 清理）→ RA/spill → MIR post-RA（copy/栈槽清理、tail merging、块布局）→ 目标 isel/peephole → 汇编文本/编码 peephole`。任何依赖 spill 槽、物理寄存器别名或编码长度的规则不得强行前移。
+
 ## 6. 测试与验收矩阵
 
 每个阶段必须通过：
@@ -212,6 +233,7 @@ MachineIR 框架（goc/core/machine + 各 ISA 包）
 - 运行时对拍：小 C 语料在 x64/RV32（后续 RV64/AArch64/ARM32）执行结果一致，使用模拟器/QEMU/板；
 - 现有回归：`coregolden` 82/82，`src/goc`/`src/core`/`src/goa` 测试通过，`bench/toscc`/`bench/input` 回退需明确记录；
 - 体积门槛：x64 `printf("%.2f\n", 3.25)` 等基线不回退；新后端记录 `.text`；
+- peephole 归因：使用 `-core-no-peephole` 对每条迁移规则做“MIR/IR 实现关 peephole”与“旧路径开 peephole”的 `.text`/golden/benchmark 对照，确认收益来源且不重复维护；
 - 编译耗时门槛：大函数（`vfmt`/`tf128_fmt`）不得因 MIR/verifier 超时或明显退化；
 - 测试命令：`cd src/core && go test ./...`；`cd src/goc && go test -run 'TestCoreX64|TestCoreGen' .`。
 
@@ -226,6 +248,7 @@ MachineIR 框架（goc/core/machine + 各 ISA 包）
 - **正确性**：先建立 SSA 单定义/支配/phi 前驱 verifier，再让任何优化 pass 依赖它；phi 支配检查按前驱边语义；每次 pass 变更配负例/回归；共享 pass 必须在 x64/RV32 两目标上验证。
 - **验证开销**：全量 verifier 默认只在测试/CI/`mirtool -verify` 开启，生产路径可关闭；用 `vfmt`/`tf128_fmt` 等大函数监控编译耗时；发现不可接受退化时优化 verifier 复杂度而不是直接删检查。
 - **性能/体积回退**：每项改动做旧路径/clang/gcc A/B，不以估计替代实测。
+- **peephole 迁移失真**：晚期汇编 peephole 能利用 RA 后的 spill 形状和 x64 编码长度，前移可能丢失信息。共享 MIR 只接语义/CFG/栈槽类规则，目标 MIR 接寻址/imm/内存操作数模式，编码与 flags 规则留在 x64 尾部；用 `-core-no-peephole` 逐条归因，不在共享层复制汇编文本匹配。
 
 ## 8. 立即可执行的下一步
 
@@ -235,4 +258,4 @@ MachineIR 框架（goc/core/machine + 各 ISA 包）
 4. **P0a**：增加 `src/core/cmd/mirtool` 与 verifier/pass 负例测试，确保 x64/RV32 双 MIR 通过强 verifier；同时记录大函数验证/优化耗时。
 5. **P0b**：补 Module Global/符号/外部函数签名模型，随后开启外部调用签名/参数数量校验。
 6. **进入 P1**：先实现 RV32 `StackSlot` + ABI + liveness/phi 消除 + 参数化 Chaitin-Briggs RA + 汇编文本发射，固定可复现的 RV32 运行验证环境；先跑通 `bench/toscc` 纯 32 位整数/指针用例。
-7. **P1 最小闭环通过后**：立即并行启动 P2 x64 MIR 的 flag 融合、XMM/浮点/varargs/聚合/重定位 parity 工作，并明确“发射汇编给现有 `goa`”的边界。
+7. **P1 最小闭环通过后**：立即并行启动 P2 x64 MIR 的 flag 融合、XMM/浮点/varargs/聚合/重定位 parity 工作，并明确“发射汇编给现有 `goa`”的边界；peephole 按 §5.1 先迁共享 MIR 的 CFG/copy/栈槽清理，再迁 x64 目标 MIR 地址/访存模式，最后用 `-core-no-peephole` 归因并收缩文本 peephole。
