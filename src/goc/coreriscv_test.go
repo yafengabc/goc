@@ -97,6 +97,119 @@ int main(void) {
 	}
 }
 
+func TestCoreRiscvAsmRunI64Pairs(t *testing.T) {
+	src := `
+long long g;
+long long sumto(int n) {
+    long long acc = 0;
+    int i;
+    for (i = 0; i < n; i++) acc += (long long)i * 3LL;
+    g = acc;
+    if (acc > 100000000000LL) acc = acc - 1;
+    else acc = acc + 1;
+    return acc;
+}
+int main(void) {
+    long long x;
+    long long y;
+    unsigned long long u;
+    int c;
+    long long t;
+    x = sumto(100);
+    y = x >> 3;
+    u = (unsigned long long)x;
+    u = u << 3;
+    c = (x > y) + (u > (unsigned long long)x);
+    t = x > y ? x : y;
+    return (int)((x + y + (long long)u + t) & 65535) + c;
+}`
+	// Reference computed by host gcc for the same source (see docs log).
+	if got := runRiscvCoreSrc(t, src); got != 19296 {
+		t.Fatalf("rv32 i64 pair program returned %d, want 19296", got)
+	}
+}
+
+func TestCoreRiscvAsmRunI64ParamsAndCalls(t *testing.T) {
+	src := `
+long long mix(int a, long long b, int c) {
+    long long x;
+    x = b * 3LL + (long long)a - (long long)c;
+    x = x ^ 0x123456789aLL;
+    return x;
+}
+long long addpair(long long a, long long b) { return a + b; }
+int main(void) {
+    long long r;
+    r = addpair(mix(5, 1000000000000LL, 7), 0x7000000000LL);
+    return (int)(r & 65535) + (int)((r >> 40) & 15);
+}`
+	if got := runRiscvCoreSrc(t, src); got != 22375 {
+		t.Fatalf("rv32 i64 param/call program returned %d, want 22375", got)
+	}
+}
+
+func TestCoreRiscvAsmRunI64Spills(t *testing.T) {
+	src := `
+int many(int n) {
+  long long a0=n+1LL; long long a1=n+2LL; long long a2=n+3LL; long long a3=n+4LL;
+  long long a4=n+5LL; long long a5=n+6LL; long long a6=n+7LL; long long a7=n+8LL;
+  long long a8=n+9LL; long long a9=n+10LL; long long a10=n+11LL; long long a11=n+12LL;
+  long long a12=n+13LL; long long a13=n+14LL; long long a14=n+15LL; long long a15=n+16LL;
+  long long s;
+  s = a0*3LL + a1*5LL + a2*7LL + a3*11LL + a4*13LL + a5*17LL + a6*19LL + a7*23LL;
+  s = s + a8*29LL + a9*31LL + a10*37LL + a11*41LL + a12*43LL + a13*47LL + a14*53LL + a15*59LL;
+  return (int)(s & 0x7fffffff) % 100000;
+}
+int main(void){ return many(7); }`
+	if got := runRiscvCoreSrc(t, src); got != 8054 {
+		t.Fatalf("rv32 i64 spill program returned %d, want 8054", got)
+	}
+}
+
+func TestCoreRiscvAsmRunI64ComparesAndVariableShifts(t *testing.T) {
+	src := `
+long long va;
+long long vb;
+unsigned long long ua;
+unsigned long long ub;
+long long sa;
+long long sb;
+int sh;
+int cmpall(void) {
+    int r;
+    r = 0;
+    if (va == vb) r = r | 1;
+    if (va != vb) r = r | 2;
+    if (va < vb) r = r | 4;
+    if (va <= vb) r = r | 8;
+    if (va > vb) r = r | 16;
+    if (va >= vb) r = r | 32;
+    if (ua < ub) r = r | 64;
+    if (ua <= ub) r = r | 128;
+    if (ua > ub) r = r | 256;
+    if (ua >= ub) r = r | 512;
+    return r;
+}
+int main(void) {
+    int r;
+    va = -5; vb = 7; ua = 0xffffffff00000000ULL; ub = 0x0000000100000000ULL;
+    r = cmpall();
+    va = -5; vb = -5; ua = 1234ULL; ub = 1234ULL;
+    r = r ^ (cmpall() << 3);
+    sh = 11;
+    sa = -1234567890123LL; sb = 9876543210123LL;
+    sa = sa >> sh;
+    sb = sb >> sh;
+    ua = 0xfedcba9876543210ULL; ub = 0x0123456789abcdefULL;
+    ua = ua << sh;
+    ub = ub >> sh;
+    return r ^ (int)((sa ^ sb ^ (long long)ua ^ (long long)ub) & 0xffff);
+}`
+	if got := runRiscvCoreSrc(t, src); got != 39056 {
+		t.Fatalf("rv32 i64 compare/shift program returned %d, want 39056", got)
+	}
+}
+
 func TestCoreRiscvAsmRunGlobalsArraysCalls(t *testing.T) {
 	src := `
 int g = 5;

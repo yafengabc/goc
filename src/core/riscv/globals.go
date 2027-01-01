@@ -140,11 +140,15 @@ func lowerExternalFunction(fn *core.Function) (*machine.Function, error) {
 		Variadic: fn.Type.Variadic, ImportLibrary: fn.ImportLibrary,
 	}
 	if fn.Type.Ret != nil && !fn.Type.Ret.IsVoid() {
-		b, _, p, err := legalScalarType(fn.Type.Ret)
-		if err != nil {
-			return nil, fmt.Errorf("return type: %w", err)
+		if isWide(fn.Type.Ret) {
+			mf.RetBits, mf.RetWords = 64, 2
+		} else {
+			b, _, p, err := legalScalarType(fn.Type.Ret)
+			if err != nil {
+				return nil, fmt.Errorf("return type: %w", err)
+			}
+			mf.RetBits, mf.RetPtr = b, p
 		}
-		mf.RetBits, mf.RetPtr = b, p
 	}
 	paramTypes := fn.Type.Params
 	if len(paramTypes) == 0 && len(fn.Params) > 0 {
@@ -156,6 +160,14 @@ func lowerExternalFunction(fn *core.Function) (*machine.Function, error) {
 		}
 	}
 	for _, pt := range paramTypes {
+		if isWide(pt) {
+			lo := mf.NewVReg(machine.GPR32, 32, false, false, "")
+			hi := mf.NewVReg(machine.GPR32, 32, false, false, "")
+			mf.Params = append(mf.Params, lo.ID, hi.ID)
+			mf.ParamBits = append(mf.ParamBits, 32, 32)
+			mf.ParamPtr = append(mf.ParamPtr, false, false)
+			continue
+		}
 		b, signed, ptr, err := legalScalarType(pt)
 		if err != nil {
 			return nil, fmt.Errorf("param type: %w", err)

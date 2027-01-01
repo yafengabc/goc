@@ -62,6 +62,11 @@ func AnalyzeDefUse(fn *Function) *DefUse {
 					du.Defs[in.Dst] = Def{VReg: in.Dst, Block: bi, Instr: ii}
 				}
 			}
+			if in.HasDstHi && in.DstHi >= 0 {
+				if _, exists := du.Defs[in.DstHi]; !exists {
+					du.Defs[in.DstHi] = Def{VReg: in.DstHi, Block: bi, Instr: ii}
+				}
+			}
 			for ai, a := range in.Args {
 				if a.Kind != OpndReg {
 					continue

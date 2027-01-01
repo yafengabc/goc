@@ -157,6 +157,7 @@ const (
 	OpAdd
 	OpSub
 	OpMul
+	OpMulhu
 	OpDiv
 	OpRem
 	OpAnd
@@ -206,7 +207,7 @@ const (
 var opNames = [...]string{
 	OpNop: "nop", OpMv: "mv", OpLi: "li", OpLa: "la", OpAlloca: "alloca",
 	OpTrunc: "trunc", OpZExt: "zext", OpSExt: "sext", OpBitCast: "bitcast",
-	OpAdd: "add", OpSub: "sub", OpMul: "mul", OpDiv: "div", OpRem: "rem",
+	OpAdd: "add", OpSub: "sub", OpMul: "mul", OpMulhu: "mulhu", OpDiv: "div", OpRem: "rem",
 	OpAnd: "and", OpOr: "or", OpXor: "xor", OpShl: "shl", OpShr: "shr",
 	OpSar: "sar", OpSlt: "slt", OpSltu: "sltu",
 	OpAddi: "addi", OpAndi: "andi", OpOri: "ori", OpXori: "xori",
@@ -260,6 +261,8 @@ type SwitchCase struct {
 type Instr struct {
 	Op         Op
 	Dst        int // virtual register id, or -1
+	HasDstHi   bool
+	DstHi      int // second result vreg for legalized pair-returning OpCall
 	HasPhysDst bool
 	DstPhys    int // physical destination when HasPhysDst
 	Slot       int // OpAlloca symbolic stack slot (-1 = unassigned)
@@ -308,6 +311,10 @@ type Function struct {
 	Variadic bool
 	RetBits  int
 	RetPtr   bool
+	// RetWords, when > 0, explicitly gives the number of machine words
+	// returned by OpRet (used by 32-bit targets for legalized 64-bit pairs).
+	// Zero means the legacy single-register return determined by RetBits.
+	RetWords int
 	// ParamBits/ParamPtr describe the ABI-level parameter signature. They are
 	// filled for both defined and external functions so direct calls can be
 	// checked by the verifier and later lowered by a target ABI.
@@ -389,6 +396,8 @@ func (in *Instr) String() string {
 	var b strings.Builder
 	if in.HasPhysDst {
 		fmt.Fprintf(&b, "r%d = ", in.DstPhys)
+	} else if in.HasDstHi {
+		fmt.Fprintf(&b, "v%d,v%d = ", in.Dst, in.DstHi)
 	} else if in.Dst >= 0 {
 		if in.Op != OpPhi {
 			fmt.Fprintf(&b, "v%d = ", in.Dst)
@@ -477,6 +486,9 @@ func (f *Function) String() string {
 		fmt.Fprintf(&b, " -> %d", f.RetBits)
 		if f.RetPtr {
 			b.WriteString(" ptr")
+		}
+		if f.RetWords > 0 {
+			fmt.Fprintf(&b, " words=%d", f.RetWords)
 		}
 	}
 	if f.Variadic {

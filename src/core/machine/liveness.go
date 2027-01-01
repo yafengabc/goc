@@ -85,6 +85,9 @@ func ComputeLiveness(fn *Function) *Liveness {
 			if in.Dst >= 0 && in.Dst < nv {
 				def[bi] = def[bi].Set(in.Dst)
 			}
+			if in.HasDstHi && in.DstHi >= 0 && in.DstHi < nv {
+				def[bi] = def[bi].Set(in.DstHi)
+			}
 		}
 	}
 	for iter := 0; iter < n+5; iter++ {

@@ -160,6 +160,7 @@ func buildGenericOpTable() *OpTable {
 	reg(OpAdd, "add")
 	reg(OpSub, "sub")
 	reg(OpMul, "mul")
+	reg(OpMulhu, "mulhu")
 	reg(OpDiv, "div")
 	reg(OpRem, "rem")
 	reg(OpAnd, "and")

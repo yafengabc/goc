@@ -237,8 +237,16 @@ func parseFunctionHeader(line string) (*Function, error) {
 			return nil, fmt.Errorf("bad return width %q", flds[0])
 		}
 		f.RetBits = bits
-		if len(flds) > 1 && flds[1] == "ptr" {
-			f.RetPtr = true
+		for _, fld := range flds[1:] {
+			if fld == "ptr" {
+				f.RetPtr = true
+			} else if strings.HasPrefix(fld, "words=") {
+				w, err := strconv.Atoi(strings.TrimPrefix(fld, "words="))
+				if err != nil || w < 0 {
+					return nil, fmt.Errorf("bad return words %q", fld)
+				}
+				f.RetWords = w
+			}
 		}
 	}
 	return f, nil
@@ -392,16 +400,40 @@ func parseInstr(fn *Function, line string, wordBits int) (*Instr, error) {
 	rest := line
 	if strings.HasPrefix(rest, "v") {
 		if eq := strings.Index(rest, " = "); eq > 0 {
-			id, err := strconv.Atoi(strings.TrimPrefix(rest[:eq], "v"))
-			if err != nil || id < 0 {
-				return nil, fmt.Errorf("bad destination %q", rest[:eq])
-			}
-			in.Dst = id
+			dstPart := rest[:eq]
 			cls := GPR32
 			if wordBits == 64 {
 				cls = GPR64
 			}
-			ensureParseVReg(fn, id, cls, wordBits, true, false, "")
+			parseDstID := func(tok string) (int, error) {
+				tok = strings.TrimSpace(tok)
+				if !strings.HasPrefix(tok, "v") {
+					return 0, fmt.Errorf("bad destination %q", tok)
+				}
+				id, err := strconv.Atoi(strings.TrimPrefix(tok, "v"))
+				if err != nil || id < 0 {
+					return 0, fmt.Errorf("bad destination %q", tok)
+				}
+				ensureParseVReg(fn, id, cls, wordBits, true, false, "")
+				return id, nil
+			}
+			if comma := strings.IndexByte(dstPart, ','); comma >= 0 {
+				id, err := parseDstID(dstPart[:comma])
+				if err != nil {
+					return nil, err
+				}
+				id2, err := parseDstID(dstPart[comma+1:])
+				if err != nil {
+					return nil, err
+				}
+				in.Dst, in.DstHi, in.HasDstHi = id, id2, true
+			} else {
+				id, err := parseDstID(dstPart)
+				if err != nil {
+					return nil, err
+				}
+				in.Dst = id
+			}
 			rest = strings.TrimSpace(rest[eq+3:])
 		}
 	}

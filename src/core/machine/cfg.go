@@ -247,6 +247,18 @@ func verifyFunctionStrong(m *Module, f *Function, ops *OpTable) error {
 				}
 				defs[in.Dst] = defSite{block: bi, idx: ii}
 			}
+			if in.HasDstHi {
+				if in.Dst < 0 {
+					return fmt.Errorf("func @%s: b%d has pair dst without primary dst", f.Name, bi)
+				}
+				if in.DstHi < 0 || in.DstHi >= len(f.VRegs) {
+					return fmt.Errorf("func @%s: b%d bad def v%d", f.Name, bi, in.DstHi)
+				}
+				if _, dup := defs[in.DstHi]; dup {
+					return fmt.Errorf("func @%s: duplicate definition of v%d in b%d", f.Name, in.DstHi, bi)
+				}
+				defs[in.DstHi] = defSite{block: bi, idx: ii}
+			}
 		}
 	}
 	cfg := BuildCFG(f)
@@ -425,23 +437,60 @@ func verifyFunctionStrong(m *Module, f *Function, ops *OpTable) error {
 								f.Name, bi, callee.Name, ai, v.Ptr, v.Bits, wantPtr, callee.ParamBits[ai])
 						}
 					}
-					if callee.RetBits == 0 {
-						if in.Dst >= 0 {
-							return fmt.Errorf("func @%s: b%d call to void @%s defines v%d", f.Name, bi, callee.Name, in.Dst)
+					if callee.RetWords > 0 {
+						if !in.HasDstHi {
+							return fmt.Errorf("func @%s: b%d call @%s needs pair destination", f.Name, bi, callee.Name)
+						}
+						if callee.RetWords != 2 || callee.RetBits != 64 || callee.RetPtr {
+							return fmt.Errorf("func @%s: b%d call @%s unsupported legalized return layout (words=%d bits=%d ptr=%v)",
+								f.Name, bi, callee.Name, callee.RetWords, callee.RetBits, callee.RetPtr)
+						}
+						for _, id := range []int{in.Dst, in.DstHi} {
+							if id < 0 {
+								return fmt.Errorf("func @%s: b%d call @%s missing pair result", f.Name, bi, callee.Name)
+							}
+							v := f.VRegs[id]
+							if v.Ptr || v.Bits != 32 {
+								return fmt.Errorf("func @%s: b%d call @%s pair result v%d must be 32-bit non-pointer (got ptr=%v bits=%d)",
+									f.Name, bi, callee.Name, id, v.Ptr, v.Bits)
+							}
 						}
 					} else {
-						if in.Dst < 0 {
-							return fmt.Errorf("func @%s: b%d call @%s missing result", f.Name, bi, callee.Name)
+						if in.HasDstHi {
+							return fmt.Errorf("func @%s: b%d call @%s has pair destination but single return", f.Name, bi, callee.Name)
 						}
-						v := f.VRegs[in.Dst]
-						if v.Ptr != callee.RetPtr || (!v.Ptr && v.Bits != callee.RetBits) {
-							return fmt.Errorf("func @%s: b%d call @%s result type mismatch (got ptr=%v bits=%d, want ptr=%v bits=%d)",
-								f.Name, bi, callee.Name, v.Ptr, v.Bits, callee.RetPtr, callee.RetBits)
+						if callee.RetBits == 0 {
+							if in.Dst >= 0 {
+								return fmt.Errorf("func @%s: b%d call to void @%s defines v%d", f.Name, bi, callee.Name, in.Dst)
+							}
+						} else {
+							if in.Dst < 0 {
+								return fmt.Errorf("func @%s: b%d call @%s missing result", f.Name, bi, callee.Name)
+							}
+							v := f.VRegs[in.Dst]
+							if v.Ptr != callee.RetPtr || (!v.Ptr && v.Bits != callee.RetBits) {
+								return fmt.Errorf("func @%s: b%d call @%s result type mismatch (got ptr=%v bits=%d, want ptr=%v bits=%d)",
+									f.Name, bi, callee.Name, v.Ptr, v.Bits, callee.RetPtr, callee.RetBits)
+							}
 						}
 					}
 				}
 			case OpRet:
-				if f.RetBits == 0 {
+				if f.RetWords > 0 {
+					if len(in.Args) != f.RetWords {
+						return fmt.Errorf("func @%s: b%d ret needs %d words, got %d", f.Name, bi, f.RetWords, len(in.Args))
+					}
+					for _, arg := range in.Args {
+						if arg.Kind != OpndReg || arg.Offset != 0 {
+							return fmt.Errorf("func @%s: b%d ret word must be a vreg", f.Name, bi)
+						}
+						v := f.VRegs[arg.Reg]
+						if v.Ptr || v.Bits != 32 {
+							return fmt.Errorf("func @%s: b%d ret word v%d must be 32-bit non-pointer (got ptr=%v bits=%d)",
+								f.Name, bi, arg.Reg, v.Ptr, v.Bits)
+						}
+					}
+				} else if f.RetBits == 0 {
 					if len(in.Args) != 0 {
 						return fmt.Errorf("func @%s: b%d void ret has value", f.Name, bi)
 					}

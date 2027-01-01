@@ -90,9 +90,14 @@ type lowerer struct {
 	ti       *core.TargetInfo
 	mir      *machine.Function
 	vreg     map[*core.Value]int
+	hi       map[*core.Value]int // high 32-bit word for legalized i64 values
 	blockIdx map[*core.Block]int
 	cur      *machine.Block
 	prelude  []*machine.Instr
+}
+
+func isWide(t *core.Type) bool {
+	return t != nil && t.Kind == core.IntKind && t.Bits == 64
 }
 
 func lowerFunction(fn *core.Function, ti *core.TargetInfo) (*machine.Function, error) {
@@ -102,21 +107,36 @@ func lowerFunction(fn *core.Function, ti *core.TargetInfo) (*machine.Function, e
 	if fn.Type.Variadic {
 		return nil, fmt.Errorf("variadic functions are not implemented")
 	}
-	retBits, retPtr := 0, false
+	retBits, retPtr, retWords := 0, false, 0
 	if fn.Type.Ret != nil && !fn.Type.Ret.IsVoid() {
-		b, _, p, err := legalScalarType(fn.Type.Ret)
-		if err != nil {
-			return nil, fmt.Errorf("return type: %w", err)
+		if isWide(fn.Type.Ret) {
+			retBits, retWords = 64, 2
+		} else {
+			b, _, p, err := legalScalarType(fn.Type.Ret)
+			if err != nil {
+				return nil, fmt.Errorf("return type: %w", err)
+			}
+			retBits, retPtr = b, p
 		}
-		retBits, retPtr = b, p
 	}
 	l := &lowerer{
 		fn: fn, ti: ti,
-		mir:      &machine.Function{Name: fn.Name, Entry: 0, Internal: fn.Internal, RetBits: retBits, RetPtr: retPtr},
+		mir:      &machine.Function{Name: fn.Name, Entry: 0, Internal: fn.Internal, RetBits: retBits, RetPtr: retPtr, RetWords: retWords},
 		vreg:     map[*core.Value]int{},
+		hi:       map[*core.Value]int{},
 		blockIdx: map[*core.Block]int{},
 	}
 	for _, p := range fn.Params {
+		if isWide(p.Type) {
+			lo := l.mir.NewVReg(machine.GPR32, 32, false, false, p.Name)
+			hi := l.mir.NewVReg(machine.GPR32, 32, false, false, "")
+			l.vreg[p] = lo.ID
+			l.hi[p] = hi.ID
+			l.mir.Params = append(l.mir.Params, lo.ID, hi.ID)
+			l.mir.ParamBits = append(l.mir.ParamBits, 32, 32)
+			l.mir.ParamPtr = append(l.mir.ParamPtr, false, false)
+			continue
+		}
 		b, signed, ptr, err := legalScalarType(p.Type)
 		if err != nil {
 			return nil, fmt.Errorf("param type: %w", err)
@@ -132,6 +152,13 @@ func lowerFunction(fn *core.Function, ti *core.TargetInfo) (*machine.Function, e
 			continue
 		}
 		if _, ok := l.vreg[v]; ok {
+			continue
+		}
+		if isWide(v.Type) {
+			lo := l.mir.NewVReg(machine.GPR32, 32, false, false, v.Name)
+			hi := l.mir.NewVReg(machine.GPR32, 32, false, false, "")
+			l.vreg[v] = lo.ID
+			l.hi[v] = hi.ID
 			continue
 		}
 		b, signed, ptr, err := legalScalarType(v.Type)
@@ -209,6 +236,9 @@ func (l *lowerer) operand(v *core.Value) (machine.Operand, error) {
 	if v == nil {
 		return machine.Operand{}, fmt.Errorf("nil operand")
 	}
+	if isWide(v.Type) {
+		return machine.Operand{}, fmt.Errorf("RV32 MIR: 64-bit operand %s must use pair lowering", v)
+	}
 	switch v.Kind {
 	case core.VReg, core.VParam, core.VGlobal, core.VFunc:
 		id, ok := l.vreg[v]
@@ -258,6 +288,50 @@ func (l *lowerer) regOperand(v *core.Value) (int, error) {
 func (l *lowerer) temp() int {
 	r := l.mir.NewVReg(machine.GPR32, 32, true, false, "")
 	return r.ID
+}
+
+// pairOperand returns the low/high machine operands for a legalized i64
+// core value (register pair or immediates).
+func (l *lowerer) pairOperand(v *core.Value) (machine.Operand, machine.Operand, error) {
+	if v == nil {
+		return machine.Operand{}, machine.Operand{}, fmt.Errorf("nil wide operand")
+	}
+	switch v.Kind {
+	case core.VReg, core.VParam, core.VGlobal, core.VFunc:
+		lo, ok := l.vreg[v]
+		hi, ok2 := l.hi[v]
+		if !ok || !ok2 {
+			return machine.Operand{}, machine.Operand{}, fmt.Errorf("value %s has no 64-bit register pair", v)
+		}
+		return machine.Reg(lo), machine.Reg(hi), nil
+	case core.VConstInt:
+		u := uint64(v.Int)
+		lo := int64(int32(uint32(u)))
+		hi := int64(int32(uint32(u >> 32)))
+		return machine.Imm(lo), machine.Imm(hi), nil
+	case core.VConstNull:
+		return machine.Imm(0), machine.Imm(0), nil
+	case core.VConstFloat:
+		return machine.Operand{}, machine.Operand{}, fmt.Errorf("floating constants are not supported in RV32 MIR yet")
+	}
+	return machine.Operand{}, machine.Operand{}, fmt.Errorf("unsupported wide operand kind %d", v.Kind)
+}
+
+// pairRegs materializes both words of a wide core value into machine vregs.
+func (l *lowerer) pairRegs(v *core.Value) (int, int, error) {
+	loOp, hiOp, err := l.pairOperand(v)
+	if err != nil {
+		return 0, 0, err
+	}
+	lo, err := l.operandRegFrom(loOp)
+	if err != nil {
+		return 0, 0, err
+	}
+	hi, err := l.operandRegFrom(hiOp)
+	if err != nil {
+		return 0, 0, err
+	}
+	return lo, hi, nil
 }
 
 func (l *lowerer) emit(in *machine.Instr) {
@@ -349,6 +423,9 @@ func (l *lowerer) operandRegFrom(op machine.Operand) (int, error) {
 }
 
 func (l *lowerer) lowerBinary(in *core.Instr) error {
+	if isWide(in.Result.Type) {
+		return l.lowerWideBinary(in)
+	}
 	dst, ok := l.vreg[in.Result]
 	if !ok {
 		return fmt.Errorf("binary result has no vreg")
@@ -468,6 +545,9 @@ func condForPred(p core.CmpPred) (machine.Cond, bool) {
 }
 
 func (l *lowerer) lowerICmp(in *core.Instr) error {
+	if len(in.Args) >= 1 && in.Args[0] != nil && isWide(in.Args[0].Type) {
+		return l.lowerWideICmp(in)
+	}
 	dst, ok := l.vreg[in.Result]
 	if !ok {
 		return fmt.Errorf("icmp result has no vreg")
@@ -555,7 +635,7 @@ func (l *lowerer) lowerGEP(in *core.Instr) error {
 				if err != nil {
 					return err
 				}
-				constOff += off
+				constOff = int64(int32(uint32(constOff + off)))
 				curType = ft
 				continue
 			default:
@@ -563,15 +643,27 @@ func (l *lowerer) lowerGEP(in *core.Instr) error {
 			}
 		}
 		if idx.Kind == core.VConstInt {
-			constOff += idx.Int * scale
+			constOff = int64(int32(uint32(idx.Int)*uint32(scale) + uint32(constOff)))
 			continue
 		}
 		if err := flushConst(); err != nil {
 			return err
 		}
-		ir, err := l.regOperand(idx)
-		if err != nil {
-			return err
+		var ir int
+		if isWide(idx.Type) {
+			loOp, _, err := l.pairOperand(idx)
+			if err != nil {
+				return err
+			}
+			ir, err = l.operandRegFrom(loOp)
+			if err != nil {
+				return err
+			}
+		} else {
+			ir, err = l.regOperand(idx)
+			if err != nil {
+				return err
+			}
 		}
 		var scaled int
 		if sh, ok := isPow2(scale); ok && scale > 1 {
@@ -613,6 +705,21 @@ func (l *lowerer) lowerLoad(in *core.Instr) error {
 		return err
 	}
 	t := in.Result.Type
+	if isWide(t) {
+		hi, ok := l.hi[in.Result]
+		if !ok {
+			return fmt.Errorf("i64 load result has no high vreg")
+		}
+		loLd := newInstr(machine.OpLw)
+		loLd.Dst = dst
+		loLd.Args = []machine.Operand{machine.Reg(addr)}
+		l.emit(loLd)
+		hiLd := newInstr(machine.OpLw)
+		hiLd.Dst = hi
+		hiLd.Args = []machine.Operand{machine.RegOff(addr, 4)}
+		l.emit(hiLd)
+		return nil
+	}
 	op := machine.OpLw
 	switch {
 	case t.IsPtr() || (t.IsInt() && t.Bits == 32):
@@ -652,11 +759,24 @@ func (l *lowerer) lowerStore(in *core.Instr) error {
 	if err != nil {
 		return err
 	}
+	t := in.Args[1].Type
+	if isWide(t) {
+		lo, hi, err := l.pairRegs(in.Args[1])
+		if err != nil {
+			return err
+		}
+		loSt := newInstr(machine.OpSw)
+		loSt.Args = []machine.Operand{machine.Reg(addr), machine.Reg(lo)}
+		l.emit(loSt)
+		hiSt := newInstr(machine.OpSw)
+		hiSt.Args = []machine.Operand{machine.RegOff(addr, 4), machine.Reg(hi)}
+		l.emit(hiSt)
+		return nil
+	}
 	val, err := l.regOperand(in.Args[1])
 	if err != nil {
 		return err
 	}
-	t := in.Args[1].Type
 	op := machine.OpSw
 	switch {
 	case t.IsPtr() || (t.IsInt() && t.Bits == 32):
@@ -676,9 +796,46 @@ func (l *lowerer) lowerStore(in *core.Instr) error {
 
 func (l *lowerer) lowerCast(in *core.Instr) error {
 	dst := l.vreg[in.Result]
+	srcVal := in.Args[0]
+	srcWide := isWide(srcVal.Type)
+	dstWide := isWide(in.Result.Type)
+	copyPair := func() error {
+		srcLo, srcHi, err := l.pairRegs(srcVal)
+		if err != nil {
+			return err
+		}
+		dstHi, ok := l.hi[in.Result]
+		if !ok {
+			return fmt.Errorf("wide cast result has no high vreg")
+		}
+		l.emitMv(dst, machine.Reg(srcLo))
+		l.emitMv(dstHi, machine.Reg(srcHi))
+		return nil
+	}
 	switch in.Op {
 	case core.OpTrunc:
-		src, err := l.operand(in.Args[0])
+		if srcWide {
+			loOp, _, err := l.pairOperand(srcVal)
+			if err != nil {
+				return err
+			}
+			if in.Result.Type.IsInt() && in.Result.Type.Bits < 32 {
+				return l.emitNarrowExtend(dst, loOp, in.Result.Type.Bits, in.Result.Type.Signed)
+			}
+			if dstWide {
+				return fmt.Errorf("trunc cannot keep 64-bit destination")
+			}
+			r, err := l.operandRegFrom(loOp)
+			if err != nil {
+				return err
+			}
+			l.emitMv(dst, machine.Reg(r))
+			return nil
+		}
+		if dstWide {
+			return fmt.Errorf("trunc to wider destination is invalid")
+		}
+		src, err := l.operand(srcVal)
 		if err != nil {
 			return err
 		}
@@ -692,24 +849,89 @@ func (l *lowerer) lowerCast(in *core.Instr) error {
 		l.emitMv(dst, machine.Reg(r))
 		return nil
 	case core.OpZExt, core.OpSExt:
-		src := in.Args[0]
-		srcBits := 32
-		if src.Type != nil && src.Type.IsInt() {
-			srcBits = src.Type.Bits
-		}
 		signed := in.Op == core.OpSExt
-		op, err := l.operand(src)
+		if dstWide {
+			dstHi, ok := l.hi[in.Result]
+			if !ok {
+				return fmt.Errorf("wide extend result has no high vreg")
+			}
+			if srcWide {
+				return copyPair()
+			}
+			srcBits := 32
+			if srcVal.Type != nil && srcVal.Type.IsInt() {
+				srcBits = srcVal.Type.Bits
+			}
+			op, err := l.operand(srcVal)
+			if err != nil {
+				return err
+			}
+			if srcBits < 32 {
+				if err := l.emitNarrowExtend(dst, op, srcBits, signed); err != nil {
+					return err
+				}
+			} else {
+				r, err := l.operandRegFrom(op)
+				if err != nil {
+					return err
+				}
+				l.emitMv(dst, machine.Reg(r))
+			}
+			if signed {
+				l.emitImmBin(machine.OpSrai, dstHi, dst, 31)
+			} else {
+				l.emitLi(dstHi, 0)
+			}
+			return nil
+		}
+		if srcWide {
+			return fmt.Errorf("RV32 MIR: zext/sext from i64 to %s is not supported", in.Result.Type)
+		}
+		srcBits := 32
+		if srcVal.Type != nil && srcVal.Type.IsInt() {
+			srcBits = srcVal.Type.Bits
+		}
+		op, err := l.operand(srcVal)
 		if err != nil {
 			return err
 		}
 		return l.emitNarrowExtend(dst, op, srcBits, signed)
 	case core.OpBitCast, core.OpPtrToInt, core.OpIntToPtr:
-		src, err := l.operand(in.Args[0])
+		if dstWide && srcWide {
+			return copyPair()
+		}
+		if dstWide {
+			dstHi, ok := l.hi[in.Result]
+			if !ok {
+				return fmt.Errorf("wide cast result has no high vreg")
+			}
+			src, err := l.operand(srcVal)
+			if err != nil {
+				return err
+			}
+			r, err := l.operandRegFrom(src)
+			if err != nil {
+				return err
+			}
+			l.emitMv(dst, machine.Reg(r))
+			l.emitLi(dstHi, 0)
+			return nil
+		}
+		if srcWide {
+			loOp, _, err := l.pairOperand(srcVal)
+			if err != nil {
+				return err
+			}
+			r, err := l.operandRegFrom(loOp)
+			if err != nil {
+				return err
+			}
+			l.emitMv(dst, machine.Reg(r))
+			return nil
+		}
+		src, err := l.operand(srcVal)
 		if err != nil {
 			return err
-		}
-		if in.Result.Type.IsInt() && in.Result.Type.Bits > 32 || src.Kind == machine.OpndImm {
-			// Truncating an immediate to 32 bits is still an mv/li.
 		}
 		if src.Kind == machine.OpndReg {
 			l.emitMv(dst, src)
@@ -793,6 +1015,29 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 			if err != nil {
 				return err
 			}
+			if isWide(in.Result.Type) {
+				dstHi, ok := l.hi[in.Result]
+				if !ok {
+					return fmt.Errorf("i64 select result has no high vreg")
+				}
+				tvLo, tvHi, err := l.pairOperand(in.Args[1])
+				if err != nil {
+					return err
+				}
+				fvLo, fvHi, err := l.pairOperand(in.Args[2])
+				if err != nil {
+					return err
+				}
+				loSel := newInstr(machine.OpSelect)
+				loSel.Dst = dst
+				loSel.Args = []machine.Operand{machine.Reg(cond), tvLo, fvLo}
+				l.emit(loSel)
+				hiSel := newInstr(machine.OpSelect)
+				hiSel.Dst = dstHi
+				hiSel.Args = []machine.Operand{machine.Reg(cond), tvHi, fvHi}
+				l.emit(hiSel)
+				continue
+			}
 			tv, err := l.operand(in.Args[1])
 			if err != nil {
 				return err
@@ -809,6 +1054,32 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 			dst := l.vreg[in.Result]
 			ph := newInstr(machine.OpPhi)
 			ph.Dst = dst
+			if isWide(in.Result.Type) {
+				dstHi, ok := l.hi[in.Result]
+				if !ok {
+					return fmt.Errorf("i64 phi result has no high vreg")
+				}
+				phHi := newInstr(machine.OpPhi)
+				phHi.Dst = dstHi
+				for _, inc := range in.Incoming {
+					if inc.Block == nil {
+						return fmt.Errorf("phi incoming has nil block")
+					}
+					bi, ok := l.blockIdx[inc.Block]
+					if !ok {
+						return fmt.Errorf("phi incoming from unknown block %s", inc.Block.Name)
+					}
+					lo, hi, err := l.pairOperand(inc.Value)
+					if err != nil {
+						return err
+					}
+					ph.Phi = append(ph.Phi, machine.PhiIncoming{Block: bi, Value: lo})
+					phHi.Phi = append(phHi.Phi, machine.PhiIncoming{Block: bi, Value: hi})
+				}
+				l.emit(ph)
+				l.emit(phHi)
+				continue
+			}
 			for _, inc := range in.Incoming {
 				if inc.Block == nil {
 					return fmt.Errorf("phi incoming has nil block")
@@ -828,6 +1099,14 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 			ci := newInstr(machine.OpCall)
 			if in.Result != nil {
 				ci.Dst = l.vreg[in.Result]
+				if isWide(in.Result.Type) {
+					hi, ok := l.hi[in.Result]
+					if !ok {
+						return fmt.Errorf("i64 call result has no high vreg")
+					}
+					ci.DstHi = hi
+					ci.HasDstHi = true
+				}
 			}
 			if in.Callee != nil {
 				if in.Callee.Type != nil && in.Callee.Type.Variadic {
@@ -847,6 +1126,14 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 			for _, a := range in.Args {
 				if a == nil || a.Type == nil {
 					return fmt.Errorf("call argument has no type")
+				}
+				if isWide(a.Type) {
+					lo, hi, err := l.pairRegs(a)
+					if err != nil {
+						return err
+					}
+					ci.Args = append(ci.Args, machine.Reg(lo), machine.Reg(hi))
+					continue
 				}
 				if _, _, _, err := legalScalarType(a.Type); err != nil {
 					return fmt.Errorf("call argument: %w", err)
@@ -886,11 +1173,19 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 		case core.OpRet:
 			ret := newInstr(machine.OpRet)
 			if len(in.Args) == 1 {
-				r, err := l.regOperand(in.Args[0])
-				if err != nil {
-					return err
+				if isWide(in.Args[0].Type) {
+					lo, hi, err := l.pairRegs(in.Args[0])
+					if err != nil {
+						return err
+					}
+					ret.Args = []machine.Operand{machine.Reg(lo), machine.Reg(hi)}
+				} else {
+					r, err := l.regOperand(in.Args[0])
+					if err != nil {
+						return err
+					}
+					ret.Args = []machine.Operand{machine.Reg(r)}
 				}
-				ret.Args = []machine.Operand{machine.Reg(r)}
 			}
 			l.emit(ret)
 		case core.OpSwitch:
@@ -913,6 +1208,9 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 }
 
 func (l *lowerer) lowerSwitch(in *core.Instr) error {
+	if len(in.Args) == 1 && in.Args[0] != nil && isWide(in.Args[0].Type) {
+		return fmt.Errorf("RV32 MIR: 64-bit switch values are not implemented yet")
+	}
 	val, err := l.regOperand(in.Args[0])
 	if err != nil {
 		return err

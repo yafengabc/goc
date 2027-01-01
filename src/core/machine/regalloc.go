@@ -156,21 +156,44 @@ func buildInterference(fn *Function, lv *Liveness, spec RegAllocSpec) (map[int]b
 			if in == nil || in.Op == OpPhi {
 				continue
 			}
+			var defs []int
+			if in.Dst >= 0 {
+				defs = append(defs, in.Dst)
+			}
+			if in.HasDstHi && in.DstHi >= 0 {
+				defs = append(defs, in.DstHi)
+			}
+			isDef := func(v int) bool {
+				for _, d := range defs {
+					if d == v {
+						return true
+					}
+				}
+				return false
+			}
 			if in.Op == OpCall {
 				live.ForEach(func(v int) {
-					if v != in.Dst {
+					if !isDef(v) {
 						callLive[v] = true
 					}
 				})
 			}
-			if in.Dst >= 0 {
-				d := in.Dst
-				live.ForEach(func(v int) {
-					if v != d {
-						addEdge(d, v)
+			if len(defs) > 0 {
+				for _, d := range defs {
+					live.ForEach(func(v int) {
+						if !isDef(v) {
+							addEdge(d, v)
+						}
+					})
+				}
+				for i := 0; i < len(defs); i++ {
+					for j := i + 1; j < len(defs); j++ {
+						addEdge(defs[i], defs[j])
 					}
-				})
-				live = live.Clear(d)
+				}
+				for _, d := range defs {
+					live = live.Clear(d)
+				}
 			}
 			for _, a := range in.Args {
 				if a.Kind == OpndReg {
@@ -392,19 +415,22 @@ func spillVReg(fn *Function, old, slot int) {
 						needLoad = cloneSpillVReg(fn, old)
 						newInstrs = append(newInstrs, load(needLoad))
 					}
-					*a = Reg(needLoad)
+					a.Reg = needLoad // preserve operand offset (e.g. pair hi load)
 				}
 			}
-			var storeAfter *Instr
+			var storesAfter []*Instr
 			if in.Dst == old {
 				d := cloneSpillVReg(fn, old)
 				in.Dst = d
-				storeAfter = store(d)
+				storesAfter = append(storesAfter, store(d))
+			}
+			if in.HasDstHi && in.DstHi == old {
+				d := cloneSpillVReg(fn, old)
+				in.DstHi = d
+				storesAfter = append(storesAfter, store(d))
 			}
 			newInstrs = append(newInstrs, in)
-			if storeAfter != nil {
-				newInstrs = append(newInstrs, storeAfter)
-			}
+			newInstrs = append(newInstrs, storesAfter...)
 		}
 		b.Instrs = newInstrs
 	}

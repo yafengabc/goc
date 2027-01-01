@@ -367,7 +367,23 @@ func (e *asmEmitter) emitPrologue(fn *machine.Function, paramColors []int) error
 }
 
 func (e *asmEmitter) emitEpilogue(in *machine.Instr) error {
-	if len(in.Args) == 1 {
+	if len(in.Args) == 2 {
+		// Legalized 64-bit pair return in a0/a1; use a parallel copy so swaps
+		// between a0/a1 are handled without clobbering a source.
+		var moves []parallelMove
+		for i, arg := range in.Args {
+			r, err := e.regOf(arg)
+			if err != nil {
+				return err
+			}
+			moves = append(moves, parallelMove{dst: RegA0 + i, src: machine.Phys(r)})
+		}
+		for _, cp := range resolveParallel(moves, scratch0) {
+			if err := e.emitInstr(cp); err != nil {
+				return err
+			}
+		}
+	} else if len(in.Args) == 1 {
 		r, err := e.regOf(in.Args[0])
 		if err != nil {
 			return err
@@ -449,7 +465,24 @@ func (e *asmEmitter) emitCall(in *machine.Instr) error {
 	} else {
 		e.emitf("call %s", in.Callee)
 	}
-	if in.Dst >= 0 {
+	if in.HasDstHi {
+		d0, err := e.dstOf(in)
+		if err != nil {
+			return err
+		}
+		d1, err := e.regOf(machine.Reg(in.DstHi))
+		if err != nil {
+			return err
+		}
+		var moves []parallelMove
+		moves = append(moves, parallelMove{dst: d0, src: machine.Phys(RegA0)})
+		moves = append(moves, parallelMove{dst: d1, src: machine.Phys(RegA0 + 1)})
+		for _, cp := range resolveParallel(moves, scratch0) {
+			if err := e.emitInstr(cp); err != nil {
+				return err
+			}
+		}
+	} else if in.Dst >= 0 {
 		d, err := e.dstOf(in)
 		if err != nil {
 			return err
@@ -508,7 +541,7 @@ func (e *asmEmitter) emitCmp(dst int, in *machine.Instr) error {
 }
 
 var binMnemonic = map[machine.Op]string{
-	machine.OpAdd: "add", machine.OpSub: "sub", machine.OpMul: "mul",
+	machine.OpAdd: "add", machine.OpSub: "sub", machine.OpMul: "mul", machine.OpMulhu: "mulhu",
 	machine.OpDiv: "div", machine.OpRem: "rem",
 	machine.OpAnd: "and", machine.OpOr: "or", machine.OpXor: "xor",
 	machine.OpShl: "sll", machine.OpShr: "srl", machine.OpSar: "sra",
@@ -596,7 +629,7 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		}
 		fmt.Fprintf(&e.b, "%s:\n", lEnd)
 		return nil
-	case machine.OpAdd, machine.OpSub, machine.OpMul, machine.OpDiv, machine.OpRem,
+	case machine.OpAdd, machine.OpSub, machine.OpMul, machine.OpMulhu, machine.OpDiv, machine.OpRem,
 		machine.OpAnd, machine.OpOr, machine.OpXor, machine.OpShl, machine.OpShr, machine.OpSar,
 		machine.OpSlt, machine.OpSltu:
 		d, err := e.dstOf(in)

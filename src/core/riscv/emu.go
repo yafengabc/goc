@@ -502,7 +502,7 @@ func RunAssembly(text, entry string, args []uint32, maxSteps int) (uint32, error
 			case "srai":
 				m.regs[rd] = uint32(int32(a) >> sh)
 			}
-		case "add", "sub", "mul", "div", "divu", "rem", "remu", "and", "or", "xor",
+		case "add", "sub", "mul", "mulhu", "div", "divu", "rem", "remu", "and", "or", "xor",
 			"sll", "srl", "sra", "slt", "sltu":
 			if err := need(3); err != nil {
 				return fail("%v", err)
@@ -528,6 +528,8 @@ func RunAssembly(text, entry string, args []uint32, maxSteps int) (uint32, error
 				m.regs[rd] = a - b
 			case "mul":
 				m.regs[rd] = uint32(int32(a) * int32(b))
+			case "mulhu":
+				m.regs[rd] = uint32((uint64(a) * uint64(b)) >> 32)
 			case "div":
 				sa, sb := int32(a), int32(b)
 				switch {
