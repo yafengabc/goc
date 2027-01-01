@@ -1028,6 +1028,11 @@ func emitModule(m *machine.Module, opts EmitOptions, collect bool) (string, []Fu
 			fs.PostCleanup = fn.Stats()
 			fs.RemainingSpillSlots = fs.PostCleanup.ReferencedSpillSlots
 		}
+		if opts.Verify == machine.VerifyFull {
+			if err := machine.VerifyRA(fn, res, rv32AllocSpec()); err != nil {
+				return "", nil, fmt.Errorf("RV32 post-RA verify @%s: %w", fn.Name, err)
+			}
+		}
 		phiStats, err := eliminatePhisWithStats(fn, res.Color)
 		if err != nil {
 			return "", nil, fmt.Errorf("RV32 phi elimination @%s: %w", fn.Name, err)
@@ -1039,6 +1044,11 @@ func emitModule(m *machine.Module, opts EmitOptions, collect bool) (string, []Fu
 		fr, err := layoutFrame(fn, res.Color)
 		if err != nil {
 			return "", nil, err
+		}
+		if opts.Verify == machine.VerifyFull {
+			if err := VerifyPostRA(fn, res, fr); err != nil {
+				return "", nil, fmt.Errorf("RV32 post-frame verify @%s: %w", fn.Name, err)
+			}
 		}
 		e := &asmEmitter{m: m, fn: fn, color: res.Color, frame: fr}
 		if !fn.Internal {

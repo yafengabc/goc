@@ -424,7 +424,9 @@ func (in *Instr) String() string {
 		if len(in.Args) > 0 {
 			fmt.Fprintf(&b, " %s", in.Args[0])
 		}
-		fmt.Fprintf(&b, " default=b%d", in.Default)
+		if in.Default >= 0 {
+			fmt.Fprintf(&b, " default=b%d", in.Default)
+		}
 		for _, c := range in.Cases {
 			fmt.Fprintf(&b, " case %d:b%d", c.Value, c.Dest)
 		}
@@ -447,7 +449,16 @@ func (in *Instr) String() string {
 	case OpAlloca:
 		fmt.Fprintf(&b, " size=%d align=%d", in.Size, in.Align)
 	case OpCmp:
-		fmt.Fprintf(&b, ".%s %s, %s", in.Cond, in.Args[0], in.Args[1])
+		fmt.Fprintf(&b, ".%s", in.Cond)
+		if len(in.Args) > 0 {
+			b.WriteString(" ")
+			for i, a := range in.Args {
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				b.WriteString(a.String())
+			}
+		}
 	default:
 		if len(in.Args) > 0 {
 			b.WriteString(" ")

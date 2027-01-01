@@ -1,0 +1,2 @@
+go test fuzz v1
+string("machine \"\" target=\"\"\nfunc @0()\nb00:\nb1 :0000:\nswitch 00\n}")

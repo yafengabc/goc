@@ -31,6 +31,7 @@ jobs:
       - name: go vet
         run: |
           (cd src/frontend && go vet ./...)
+          (cd src/core && go vet ./...)
           (cd src/goc && go vet ./...)
           (cd src && go vet ./...)
           (cd src/common && go vet ./...)
@@ -58,6 +59,15 @@ jobs:
           # wants to write a file named elfcheck right beside the directory
           # of the same name, and refuses with 'already exists and is a
           # directory'.
+      - name: core race tests and fuzz smoke
+        run: |
+          (cd src/core && go test -race ./...)
+          (cd src/frontend && go test -race ./...)
+          (cd src/core/machine && go test -run '^$' -fuzz '^FuzzParseModule$' -fuzztime=3s)
+          (cd src/core/amd64 && go test -run '^$' -fuzz '^FuzzLowerModuleFromBytes$' -fuzztime=3s)
+          (cd src/core/riscv && go test -run '^$' -fuzz '^FuzzLowerFromBytes$' -fuzztime=3s)
+          (cd src/core/riscv && go test -run '^$' -fuzz '^FuzzEmitModuleParsed$' -fuzztime=3s)
+          (cd src/frontend && go test -run '^$' -fuzz '^FuzzLexParse$' -fuzztime=3s)
 
   test:
     runs-on: windows-latest
@@ -100,7 +110,7 @@ jobs:
           # A subshell per module keeps the working directory changes local,
           # and `|| fail=1` (rather than `set -e`) lets the whole list run so
           # one broken module does not hide the others.
-          for m in src/frontend src/goc src src/common src/gocl src/gocld src/goa tools; do
+          for m in src/frontend src/core src/goc src src/common src/gocl src/gocld src/goa tools; do
             printf '=== %s ===\n' "$m"
             (cd "$m" && go test ./...) || fail=1
           done

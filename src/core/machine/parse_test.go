@@ -71,6 +71,28 @@ func TestParseModuleRoundTrip(t *testing.T) {
 	}
 }
 
+func TestParseSwitchWithoutDefaultRoundTrip(t *testing.T) {
+	m := NewModule("sw", "test")
+	m.Info = NewTargetInfo("test", 32, 32)
+	fn := &Function{Name: "f", Entry: 0}
+	v := fn.NewVReg(GPR32, 32, true, false, "x")
+	blk := fn.NewBlock("entry")
+	blk.Instrs = []*Instr{{Op: OpSwitch, Dst: -1, Args: []Operand{Reg(v.ID)}, Default: -1,
+		Cases: []SwitchCase{{Value: 1, Dest: 0}}}}
+	m.Functions = append(m.Functions, fn)
+	orig := m.String()
+	if strings.Contains(orig, "default=b-1") {
+		t.Fatalf("printer emitted negative default block: %s", orig)
+	}
+	parsed, err := ParseModule(orig)
+	if err != nil {
+		t.Fatalf("parse: %v\n%s", err, orig)
+	}
+	if got := parsed.String(); got != orig {
+		t.Fatalf("round-trip mismatch:\n--- want ---\n%s\n--- got ---\n%s", orig, got)
+	}
+}
+
 func TestParseModuleRejectsMalformed(t *testing.T) {
 	cases := []string{
 		"",
