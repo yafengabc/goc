@@ -127,6 +127,10 @@ const (
 	OpLi
 	OpLa
 	OpAlloca
+	OpTrunc
+	OpZExt
+	OpSExt
+	OpBitCast
 
 	OpAdd
 	OpSub
@@ -153,15 +157,18 @@ const (
 	OpSltiu
 	OpSeqz
 	OpSnez
+	OpCmp
 
 	OpLb
 	OpLbu
 	OpLh
 	OpLhu
 	OpLw
+	OpLd
 	OpSb
 	OpSh
 	OpSw
+	OpSt
 
 	OpSelect
 	OpPhi
@@ -175,14 +182,15 @@ const (
 
 var opNames = [...]string{
 	OpNop: "nop", OpMv: "mv", OpLi: "li", OpLa: "la", OpAlloca: "alloca",
+	OpTrunc: "trunc", OpZExt: "zext", OpSExt: "sext", OpBitCast: "bitcast",
 	OpAdd: "add", OpSub: "sub", OpMul: "mul", OpDiv: "div", OpRem: "rem",
 	OpAnd: "and", OpOr: "or", OpXor: "xor", OpShl: "shl", OpShr: "shr",
 	OpSar: "sar", OpSlt: "slt", OpSltu: "sltu",
 	OpAddi: "addi", OpAndi: "andi", OpOri: "ori", OpXori: "xori",
 	OpSlli: "slli", OpSrli: "srli", OpSrai: "srai", OpSlti: "slti",
-	OpSltiu: "sltiu", OpSeqz: "seqz", OpSnez: "snez",
-	OpLb: "lb", OpLbu: "lbu", OpLh: "lh", OpLhu: "lhu", OpLw: "lw",
-	OpSb: "sb", OpSh: "sh", OpSw: "sw",
+	OpSltiu: "sltiu", OpSeqz: "seqz", OpSnez: "snez", OpCmp: "cmp",
+	OpLb: "lb", OpLbu: "lbu", OpLh: "lh", OpLhu: "lhu", OpLw: "lw", OpLd: "ld",
+	OpSb: "sb", OpSh: "sh", OpSw: "sw", OpSt: "st",
 	OpSelect: "select", OpPhi: "phi", OpBr: "br", OpCondBr: "condbr",
 	OpCall: "call", OpRet: "ret", OpUnreachable: "unreachable",
 }
@@ -204,8 +212,9 @@ func (o Op) IsTerminator() bool {
 
 func (o Op) IsPure() bool {
 	switch o {
-	case OpMv, OpLi, OpLa, OpAdd, OpSub, OpMul, OpAnd, OpOr, OpXor,
-		OpShl, OpShr, OpSar, OpSlt, OpSltu,
+	case OpMv, OpLi, OpLa, OpTrunc, OpZExt, OpSExt, OpBitCast,
+		OpAdd, OpSub, OpMul, OpAnd, OpOr, OpXor,
+		OpShl, OpShr, OpSar, OpSlt, OpSltu, OpCmp,
 		OpAddi, OpAndi, OpOri, OpXori, OpSlli, OpSrli, OpSrai,
 		OpSlti, OpSltiu, OpSeqz, OpSnez, OpSelect, OpPhi:
 		return true
@@ -330,6 +339,8 @@ func (in *Instr) String() string {
 		}
 	case OpAlloca:
 		fmt.Fprintf(&b, " size=%d align=%d", in.Size, in.Align)
+	case OpCmp:
+		fmt.Fprintf(&b, ".%s %s, %s", in.Cond, in.Args[0], in.Args[1])
 	default:
 		if len(in.Args) > 0 {
 			b.WriteString(" ")

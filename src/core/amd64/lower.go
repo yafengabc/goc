@@ -1,0 +1,969 @@
+// Package amd64 lowers typed core SSA IR to a small x86-64 MachineIR. It is a
+// pre-register-allocation target layer kept alongside the existing x64
+// backend, so shared MachineIR passes can be compared on x64 and RV32.
+package amd64
+
+import (
+	"fmt"
+	"math/bits"
+
+	"goc/core"
+	"goc/core/machine"
+)
+
+const TargetName = "x64"
+
+func newInstr(op machine.Op) *machine.Instr {
+	return &machine.Instr{Op: op, Dst: -1, Target: -1, True: -1, False: -1}
+}
+
+func LowerModule(m *core.Module) (*machine.Module, error) {
+	if m == nil || m.Target == nil {
+		return nil, fmt.Errorf("x64 MIR: nil module or target")
+	}
+	if m.Target.PointerBits != 64 {
+		return nil, fmt.Errorf("x64 MIR requires a 64-bit target (got %s/%d)", m.Target.Name, m.Target.PointerBits)
+	}
+	out := machine.NewModule(m.Name, TargetName)
+	for _, fn := range m.Functions {
+		if fn == nil {
+			continue
+		}
+		if fn.External {
+			out.Functions = append(out.Functions, &machine.Function{
+				Name: fn.Name, External: true, Internal: fn.Internal,
+			})
+			continue
+		}
+		mf, err := lowerFunction(fn, m.Target)
+		if err != nil {
+			return nil, fmt.Errorf("x64 MIR func @%s: %w", fn.Name, err)
+		}
+		out.Functions = append(out.Functions, mf)
+	}
+	if err := out.Verify(); err != nil {
+		return nil, fmt.Errorf("x64 MIR verify: %w", err)
+	}
+	return out, nil
+}
+
+func legalScalarType(t *core.Type) (bits int, signed, ptr bool, err error) {
+	if t == nil {
+		return 0, false, false, fmt.Errorf("nil type")
+	}
+	switch t.Kind {
+	case core.IntKind:
+		if t.Bits <= 0 || t.Bits > 64 {
+			return 0, false, false, fmt.Errorf("x64 MIR cannot represent %s", t)
+		}
+		return t.Bits, t.Signed, false, nil
+	case core.PtrKind:
+		return 64, false, true, nil
+	}
+	return 0, false, false, fmt.Errorf("x64 MIR does not support type %s yet", t)
+}
+
+type lowerer struct {
+	fn       *core.Function
+	ti       *core.TargetInfo
+	mir      *machine.Function
+	vreg     map[*core.Value]int
+	blockIdx map[*core.Block]int
+	cur      *machine.Block
+	fusedCmp map[*core.Instr]bool
+	prelude  []*machine.Instr
+}
+
+func lowerFunction(fn *core.Function, ti *core.TargetInfo) (*machine.Function, error) {
+	if fn.Type == nil || fn.Type.Kind != core.FuncKind {
+		return nil, fmt.Errorf("function has no function type")
+	}
+	if fn.Type.Variadic {
+		return nil, fmt.Errorf("variadic functions are not implemented")
+	}
+	retBits, retPtr := 0, false
+	if fn.Type.Ret != nil && !fn.Type.Ret.IsVoid() {
+		b, _, p, err := legalScalarType(fn.Type.Ret)
+		if err != nil {
+			return nil, fmt.Errorf("return type: %w", err)
+		}
+		retBits, retPtr = b, p
+	}
+	l := &lowerer{
+		fn: fn, ti: ti,
+		mir:      &machine.Function{Name: fn.Name, Entry: 0, Internal: fn.Internal, RetBits: retBits, RetPtr: retPtr},
+		vreg:     map[*core.Value]int{},
+		blockIdx: map[*core.Block]int{},
+		fusedCmp: map[*core.Instr]bool{},
+	}
+	for _, p := range fn.Params {
+		b, signed, ptr, err := legalScalarType(p.Type)
+		if err != nil {
+			return nil, fmt.Errorf("param type: %w", err)
+		}
+		v := l.mir.NewVReg(machine.GPR64, b, signed, ptr, p.Name)
+		l.vreg[p] = v.ID
+		l.mir.Params = append(l.mir.Params, v.ID)
+	}
+	for _, v := range fn.Values {
+		if v == nil || v.Kind != core.VReg {
+			continue
+		}
+		if _, ok := l.vreg[v]; ok {
+			continue
+		}
+		b, signed, ptr, err := legalScalarType(v.Type)
+		if err != nil {
+			return nil, fmt.Errorf("value %s: %w", v, err)
+		}
+		r := l.mir.NewVReg(machine.GPR64, b, signed, ptr, v.Name)
+		l.vreg[v] = r.ID
+	}
+	for _, b := range fn.Blocks {
+		mb := l.mir.NewBlock(b.Name)
+		l.blockIdx[b] = mb.Index
+	}
+	if fn.Entry != nil {
+		if idx, ok := l.blockIdx[fn.Entry]; ok {
+			l.mir.Entry = idx
+		}
+	}
+	for _, v := range fn.Values {
+		if v == nil || (v.Kind != core.VGlobal && v.Kind != core.VFunc) {
+			continue
+		}
+		dst := l.mir.NewVReg(machine.GPR64, 64, false, true, v.Name)
+		l.vreg[v] = dst.ID
+		in := newInstr(machine.OpLa)
+		in.Dst = dst.ID
+		if v.Kind == core.VGlobal && v.Global != nil {
+			in.Args = []machine.Operand{machine.Sym(v.Global.Name, v.Offset)}
+		} else if v.Kind == core.VFunc && v.Func != nil {
+			in.Args = []machine.Operand{machine.Sym(v.Func.Name, 0)}
+		} else {
+			return nil, fmt.Errorf("malformed address constant %s", v)
+		}
+		l.prelude = append(l.prelude, in)
+	}
+	useCount := map[*core.Value]int{}
+	for _, b := range fn.Blocks {
+		for _, in := range b.Instrs {
+			for _, a := range in.Args {
+				if a != nil {
+					useCount[a]++
+				}
+			}
+			if in.Indirect != nil {
+				useCount[in.Indirect]++
+			}
+			for _, inc := range in.Incoming {
+				if inc.Value != nil {
+					useCount[inc.Value]++
+				}
+			}
+		}
+	}
+	for _, b := range fn.Blocks {
+		for _, in := range b.Instrs {
+			if in == nil || in.Op != core.OpCondBr || len(in.Args) != 1 || in.Args[0] == nil {
+				continue
+			}
+			cond := in.Args[0]
+			def := cond.Def
+			if def == nil || def.Op != core.OpICmp || len(def.Args) != 2 || cond.Block != b || useCount[cond] != 1 {
+				continue
+			}
+			l.fusedCmp[def] = true
+		}
+	}
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		l.cur = l.mir.Blocks[l.blockIdx[b]]
+		if b == fn.Entry && len(l.prelude) > 0 {
+			pos := 0
+			for pos < len(l.cur.Instrs) && l.cur.Instrs[pos].Op == machine.OpPhi {
+				pos++
+			}
+			rest := append([]*machine.Instr{}, l.cur.Instrs[pos:]...)
+			l.cur.Instrs = append(l.cur.Instrs[:pos], l.prelude...)
+			l.cur.Instrs = append(l.cur.Instrs, rest...)
+		}
+		if err := l.lowerBlock(b); err != nil {
+			return nil, fmt.Errorf("block %s: %w", b.Name, err)
+		}
+	}
+	return l.mir, nil
+}
+
+func (l *lowerer) operand(v *core.Value) (machine.Operand, error) {
+	if v == nil {
+		return machine.Operand{}, fmt.Errorf("nil operand")
+	}
+	switch v.Kind {
+	case core.VReg, core.VParam, core.VGlobal, core.VFunc:
+		id, ok := l.vreg[v]
+		if !ok {
+			return machine.Operand{}, fmt.Errorf("value %s has no machine register", v)
+		}
+		return machine.Reg(id), nil
+	case core.VConstInt:
+		return machine.Imm(v.Int), nil
+	case core.VConstNull:
+		return machine.Imm(0), nil
+	case core.VConstFloat:
+		return machine.Operand{}, fmt.Errorf("floating constants are not supported in x64 MIR yet")
+	}
+	return machine.Operand{}, fmt.Errorf("unsupported operand kind %d", v.Kind)
+}
+
+func (l *lowerer) bitsOfType(t *core.Type) (int, bool, bool) {
+	if t == nil {
+		return 64, true, false
+	}
+	if t.IsPtr() {
+		return 64, false, true
+	}
+	if t.IsInt() {
+		return t.Bits, t.Signed, false
+	}
+	return 64, true, false
+}
+
+func (l *lowerer) regOperand(v *core.Value) (int, error) {
+	op, err := l.operand(v)
+	if err != nil {
+		return 0, err
+	}
+	switch op.Kind {
+	case machine.OpndReg:
+		if op.Offset != 0 {
+			return 0, fmt.Errorf("unexpected register offset %d", op.Offset)
+		}
+		return op.Reg, nil
+	case machine.OpndImm:
+		b, signed, ptr := l.bitsOfType(v.Type)
+		r := l.mir.NewVReg(machine.GPR64, b, signed, ptr, "")
+		in := newInstr(machine.OpLi)
+		in.Dst = r.ID
+		in.Args = []machine.Operand{machine.Imm(op.Imm)}
+		l.cur.Instrs = append(l.cur.Instrs, in)
+		return r.ID, nil
+	case machine.OpndSym:
+		r := l.mir.NewVReg(machine.GPR64, 64, false, true, "")
+		in := newInstr(machine.OpLa)
+		in.Dst = r.ID
+		in.Args = []machine.Operand{op}
+		l.cur.Instrs = append(l.cur.Instrs, in)
+		return r.ID, nil
+	}
+	return 0, fmt.Errorf("cannot materialize operand %s", op)
+}
+
+func (l *lowerer) temp(bits int, signed, ptr bool) int {
+	r := l.mir.NewVReg(machine.GPR64, bits, signed, ptr, "")
+	return r.ID
+}
+
+func (l *lowerer) emit(in *machine.Instr) {
+	l.cur.Instrs = append(l.cur.Instrs, in)
+}
+
+func (l *lowerer) emitLi(dst int, imm int64) {
+	in := newInstr(machine.OpLi)
+	in.Dst = dst
+	in.Args = []machine.Operand{machine.Imm(imm)}
+	l.emit(in)
+}
+
+func (l *lowerer) emitMv(dst int, src machine.Operand) {
+	if src.Kind == machine.OpndReg && src.Offset == 0 && src.Reg == dst {
+		return
+	}
+	in := newInstr(machine.OpMv)
+	in.Dst = dst
+	in.Args = []machine.Operand{src}
+	l.emit(in)
+}
+
+func (l *lowerer) emitRegBin(op machine.Op, dst, a, b int, unsigned bool) {
+	in := newInstr(op)
+	in.Dst = dst
+	in.Args = []machine.Operand{machine.Reg(a), machine.Reg(b)}
+	in.Unsigned = unsigned
+	l.emit(in)
+}
+
+func (l *lowerer) emitImmBin(op machine.Op, dst, a int, imm int64) {
+	in := newInstr(op)
+	in.Dst = dst
+	in.Args = []machine.Operand{machine.Reg(a), machine.Imm(imm)}
+	l.emit(in)
+}
+
+func fitsImm32(v int64) bool { return v >= -2147483648 && v <= 2147483647 }
+
+func isPow2(v int64) (int, bool) {
+	if v <= 0 || v&(v-1) != 0 {
+		return 0, false
+	}
+	return bits.TrailingZeros64(uint64(v)), true
+}
+
+func (l *lowerer) operandRegFrom(op machine.Operand) (int, error) {
+	if op.Kind == machine.OpndReg && op.Offset == 0 {
+		return op.Reg, nil
+	}
+	r := l.temp(64, true, false)
+	if op.Kind == machine.OpndImm {
+		l.emitLi(r, op.Imm)
+		return r, nil
+	}
+	if op.Kind == machine.OpndSym {
+		in := newInstr(machine.OpLa)
+		in.Dst = r
+		in.Args = []machine.Operand{op}
+		l.emit(in)
+		return r, nil
+	}
+	return 0, fmt.Errorf("cannot use operand %s as a register", op)
+}
+
+func (l *lowerer) lowerBinary(in *core.Instr) error {
+	dst, ok := l.vreg[in.Result]
+	if !ok {
+		return fmt.Errorf("binary result has no vreg")
+	}
+	opA, err := l.operand(in.Args[0])
+	if err != nil {
+		return err
+	}
+	opB, err := l.operand(in.Args[1])
+	if err != nil {
+		return err
+	}
+	op, immOp := machine.OpNop, machine.OpNop
+	unsigned := false
+	switch in.Op {
+	case core.OpAdd:
+		op, immOp = machine.OpAdd, machine.OpAddi
+	case core.OpSub:
+		op = machine.OpSub
+	case core.OpMul:
+		op = machine.OpMul
+	case core.OpUDiv:
+		op, unsigned = machine.OpDiv, true
+	case core.OpSDiv:
+		op = machine.OpDiv
+	case core.OpURem:
+		op, unsigned = machine.OpRem, true
+	case core.OpSRem:
+		op = machine.OpRem
+	case core.OpAnd:
+		op, immOp = machine.OpAnd, machine.OpAndi
+	case core.OpOr:
+		op, immOp = machine.OpOr, machine.OpOri
+	case core.OpXor:
+		op, immOp = machine.OpXor, machine.OpXori
+	case core.OpShl:
+		op, immOp = machine.OpShl, machine.OpSlli
+	case core.OpLShr:
+		op, immOp = machine.OpShr, machine.OpSrli
+	case core.OpAShr:
+		op, immOp = machine.OpSar, machine.OpSrai
+	default:
+		return fmt.Errorf("unsupported binary op %s", in.Op)
+	}
+	commutative := in.Op == core.OpAdd || in.Op == core.OpMul || in.Op == core.OpAnd ||
+		in.Op == core.OpOr || in.Op == core.OpXor
+	if commutative && opA.Kind == machine.OpndImm && opB.Kind == machine.OpndReg {
+		opA, opB = opB, opA
+	}
+	if opB.Kind == machine.OpndImm {
+		imm := opB.Imm
+		if immOp != machine.OpNop {
+			if immOp == machine.OpSlli || immOp == machine.OpSrli || immOp == machine.OpSrai {
+				rg, err := l.operandRegFrom(opA)
+				if err != nil {
+					return err
+				}
+				mask := int64(63)
+				if in.Result.Type != nil && in.Result.Type.IsInt() && in.Result.Type.Bits <= 32 {
+					mask = 31
+				}
+				l.emitImmBin(immOp, dst, rg, imm&mask)
+				return nil
+			}
+			if fitsImm32(imm) {
+				rg, err := l.operandRegFrom(opA)
+				if err != nil {
+					return err
+				}
+				l.emitImmBin(immOp, dst, rg, imm)
+				return nil
+			}
+		}
+		if in.Op == core.OpSub && fitsImm32(-imm) {
+			rg, err := l.operandRegFrom(opA)
+			if err != nil {
+				return err
+			}
+			l.emitImmBin(machine.OpAddi, dst, rg, -imm)
+			return nil
+		}
+	}
+	ra, err := l.operandRegFrom(opA)
+	if err != nil {
+		return err
+	}
+	rb, err := l.operandRegFrom(opB)
+	if err != nil {
+		return err
+	}
+	l.emitRegBin(op, dst, ra, rb, unsigned)
+	return nil
+}
+
+func condForPred(p core.CmpPred) (machine.Cond, bool) {
+	switch p {
+	case core.CmpEq:
+		return machine.CondEq, true
+	case core.CmpNe:
+		return machine.CondNe, true
+	case core.CmpSlt:
+		return machine.CondLt, true
+	case core.CmpSle:
+		return machine.CondLe, true
+	case core.CmpSgt:
+		return machine.CondGt, true
+	case core.CmpSge:
+		return machine.CondGe, true
+	case core.CmpUlt:
+		return machine.CondLtu, true
+	case core.CmpUle:
+		return machine.CondLeu, true
+	case core.CmpUgt:
+		return machine.CondGtu, true
+	case core.CmpUge:
+		return machine.CondGeu, true
+	}
+	return 0, false
+}
+
+func (l *lowerer) lowerICmp(in *core.Instr) error {
+	dst := l.vreg[in.Result]
+	c, ok := condForPred(in.Pred)
+	if !ok {
+		return fmt.Errorf("unsupported icmp predicate %s", in.Pred)
+	}
+	a, err := l.regOperand(in.Args[0])
+	if err != nil {
+		return err
+	}
+	b, err := l.regOperand(in.Args[1])
+	if err != nil {
+		return err
+	}
+	ci := newInstr(machine.OpCmp)
+	ci.Dst = dst
+	ci.Cond = c
+	ci.Args = []machine.Operand{machine.Reg(a), machine.Reg(b)}
+	l.emit(ci)
+	return nil
+}
+
+func (l *lowerer) lowerGEP(in *core.Instr) error {
+	dst := l.vreg[in.Result]
+	baseT := in.Args[0].Type
+	if baseT == nil || !baseT.IsPtr() || baseT.Elem == nil {
+		return fmt.Errorf("gep base is not a pointer")
+	}
+	baseReg, err := l.regOperand(in.Args[0])
+	if err != nil {
+		return err
+	}
+	curType := baseT.Elem
+	resReg := baseReg
+	constOff := int64(0)
+	flushConst := func() error {
+		if constOff == 0 {
+			return nil
+		}
+		t := l.temp(64, true, false)
+		if fitsImm32(constOff) {
+			l.emitImmBin(machine.OpAddi, t, resReg, constOff)
+		} else {
+			c := l.temp(64, true, false)
+			l.emitLi(c, constOff)
+			l.emitRegBin(machine.OpAdd, t, resReg, c, false)
+		}
+		resReg = t
+		constOff = 0
+		return nil
+	}
+	for i, idx := range in.Args[1:] {
+		if idx == nil || idx.Type == nil || !idx.Type.IsInt() {
+			return fmt.Errorf("gep index %d is not an integer", i)
+		}
+		var scale int64
+		if i == 0 {
+			sz, err := l.ti.SizeOf(curType)
+			if err != nil {
+				return err
+			}
+			scale = sz
+		} else {
+			switch curType.Kind {
+			case core.ArrayKind:
+				sz, err := l.ti.SizeOf(curType.Elem)
+				if err != nil {
+					return err
+				}
+				scale = sz
+				curType = curType.Elem
+			case core.StructKind:
+				if idx.Kind != core.VConstInt {
+					return fmt.Errorf("gep struct index %d is not constant", i)
+				}
+				off, ft, err := l.ti.FieldOffset(curType, int(idx.Int))
+				if err != nil {
+					return err
+				}
+				constOff += off
+				curType = ft
+				continue
+			default:
+				return fmt.Errorf("gep cannot index into %s", curType)
+			}
+		}
+		if idx.Kind == core.VConstInt {
+			constOff += idx.Int * scale
+			continue
+		}
+		if err := flushConst(); err != nil {
+			return err
+		}
+		ir, err := l.regOperand(idx)
+		if err != nil {
+			return err
+		}
+		idxBits := 64
+		if idx.Type != nil && idx.Type.IsInt() {
+			idxBits = idx.Type.Bits
+		}
+		if idxBits < 64 {
+			ext := l.temp(64, true, false)
+			e := newInstr(machine.OpZExt)
+			if idx.Type.Signed {
+				e.Op = machine.OpSExt
+			}
+			e.Dst = ext
+			e.Args = []machine.Operand{machine.Reg(ir)}
+			l.emit(e)
+			ir = ext
+		}
+		var scaled int
+		if sh, ok := isPow2(scale); ok && scale > 1 {
+			scaled = l.temp(64, true, false)
+			l.emitImmBin(machine.OpSlli, scaled, ir, int64(sh))
+		} else if scale == 1 {
+			scaled = ir
+		} else {
+			c := l.temp(64, true, false)
+			l.emitLi(c, scale)
+			scaled = l.temp(64, true, false)
+			l.emitRegBin(machine.OpMul, scaled, ir, c, false)
+		}
+		out := l.temp(64, true, false)
+		l.emitRegBin(machine.OpAdd, out, resReg, scaled, false)
+		resReg = out
+	}
+	if constOff != 0 {
+		if fitsImm32(constOff) {
+			l.emitImmBin(machine.OpAddi, dst, resReg, constOff)
+			return nil
+		}
+		c := l.temp(64, true, false)
+		l.emitLi(c, constOff)
+		l.emitRegBin(machine.OpAdd, dst, resReg, c, false)
+		return nil
+	}
+	l.emitMv(dst, machine.Reg(resReg))
+	return nil
+}
+
+func (l *lowerer) lowerLoad(in *core.Instr) error {
+	dst := l.vreg[in.Result]
+	addr, err := l.regOperand(in.Args[0])
+	if err != nil {
+		return err
+	}
+	t := in.Result.Type
+	op := machine.OpLw
+	switch {
+	case t.IsPtr() || (t.IsInt() && t.Bits == 64):
+		op = machine.OpLd
+	case t.IsInt() && t.Bits == 32:
+		op = machine.OpLw
+	case t.IsInt() && t.Bits == 16:
+		if t.Signed {
+			op = machine.OpLh
+		} else {
+			op = machine.OpLhu
+		}
+	case t.IsInt() && (t.Bits == 8 || t.Bits == 1):
+		if t.Bits == 8 && t.Signed {
+			op = machine.OpLb
+		} else {
+			op = machine.OpLbu
+		}
+	default:
+		return fmt.Errorf("load of type %s is not supported in x64 MIR", t)
+	}
+	ld := newInstr(op)
+	if t.IsInt() && t.Bits == 1 {
+		raw := l.temp(32, false, false)
+		ld.Dst = raw
+		ld.Args = []machine.Operand{machine.Reg(addr)}
+		l.emit(ld)
+		l.emitImmBin(machine.OpAndi, dst, raw, 1)
+		return nil
+	}
+	ld.Dst = dst
+	ld.Args = []machine.Operand{machine.Reg(addr)}
+	l.emit(ld)
+	return nil
+}
+
+func (l *lowerer) lowerStore(in *core.Instr) error {
+	addr, err := l.regOperand(in.Args[0])
+	if err != nil {
+		return err
+	}
+	val, err := l.regOperand(in.Args[1])
+	if err != nil {
+		return err
+	}
+	t := in.Args[1].Type
+	op := machine.OpSw
+	switch {
+	case t.IsPtr() || (t.IsInt() && t.Bits == 64):
+		op = machine.OpSt
+	case t.IsInt() && t.Bits == 32:
+		op = machine.OpSw
+	case t.IsInt() && t.Bits == 16:
+		op = machine.OpSh
+	case t.IsInt() && (t.Bits == 8 || t.Bits == 1):
+		op = machine.OpSb
+	default:
+		return fmt.Errorf("store of type %s is not supported in x64 MIR", t)
+	}
+	st := newInstr(op)
+	st.Args = []machine.Operand{machine.Reg(addr), machine.Reg(val)}
+	l.emit(st)
+	return nil
+}
+
+func (l *lowerer) lowerCast(in *core.Instr) error {
+	dst := l.vreg[in.Result]
+	src, err := l.operand(in.Args[0])
+	if err != nil {
+		return err
+	}
+	srcBits, _, _ := l.bitsOfType(in.Args[0].Type)
+	dstBits, _, _ := l.bitsOfType(in.Result.Type)
+	switch in.Op {
+	case core.OpTrunc:
+		if srcBits == dstBits {
+			r, err := l.operandRegFrom(src)
+			if err != nil {
+				return err
+			}
+			l.emitMv(dst, machine.Reg(r))
+			return nil
+		}
+		r, err := l.operandRegFrom(src)
+		if err != nil {
+			return err
+		}
+		ci := newInstr(machine.OpTrunc)
+		ci.Dst = dst
+		ci.Args = []machine.Operand{machine.Reg(r)}
+		l.emit(ci)
+		return nil
+	case core.OpZExt, core.OpSExt:
+		r, err := l.operandRegFrom(src)
+		if err != nil {
+			return err
+		}
+		op := machine.OpZExt
+		if in.Op == core.OpSExt {
+			op = machine.OpSExt
+		}
+		ci := newInstr(op)
+		ci.Dst = dst
+		ci.Args = []machine.Operand{machine.Reg(r)}
+		l.emit(ci)
+		return nil
+	case core.OpBitCast, core.OpPtrToInt, core.OpIntToPtr:
+		r, err := l.operandRegFrom(src)
+		if err != nil {
+			return err
+		}
+		if srcBits == dstBits || in.Op == core.OpPtrToInt || in.Op == core.OpIntToPtr {
+			l.emitMv(dst, machine.Reg(r))
+			return nil
+		}
+		ci := newInstr(machine.OpBitCast)
+		ci.Dst = dst
+		ci.Args = []machine.Operand{machine.Reg(r)}
+		l.emit(ci)
+		return nil
+	}
+	return fmt.Errorf("unsupported cast %s", in.Op)
+}
+
+func (l *lowerer) lowerBlock(b *core.Block) error {
+	for _, in := range b.Instrs {
+		if in == nil {
+			continue
+		}
+		if l.fusedCmp[in] {
+			continue
+		}
+		switch in.Op {
+		case core.OpAdd, core.OpSub, core.OpMul, core.OpUDiv, core.OpSDiv,
+			core.OpURem, core.OpSRem, core.OpAnd, core.OpOr, core.OpXor,
+			core.OpShl, core.OpLShr, core.OpAShr:
+			if err := l.lowerBinary(in); err != nil {
+				return err
+			}
+		case core.OpICmp:
+			if err := l.lowerICmp(in); err != nil {
+				return err
+			}
+		case core.OpAlloca:
+			dst := l.vreg[in.Result]
+			sz, err := l.ti.SizeOf(in.AllocType)
+			if err != nil {
+				return err
+			}
+			al, err := l.ti.AlignOf(in.AllocType)
+			if err != nil {
+				return err
+			}
+			if in.Align > 0 {
+				al = in.Align
+			}
+			if sz < 1 {
+				sz = 1
+			}
+			if al < 1 {
+				al = 1
+			}
+			ai := newInstr(machine.OpAlloca)
+			ai.Dst = dst
+			ai.Size, ai.Align = sz, int64(al)
+			l.emit(ai)
+		case core.OpLoad:
+			if err := l.lowerLoad(in); err != nil {
+				return err
+			}
+		case core.OpStore:
+			if err := l.lowerStore(in); err != nil {
+				return err
+			}
+		case core.OpGEP:
+			if err := l.lowerGEP(in); err != nil {
+				return err
+			}
+		case core.OpTrunc, core.OpZExt, core.OpSExt, core.OpBitCast,
+			core.OpPtrToInt, core.OpIntToPtr:
+			if err := l.lowerCast(in); err != nil {
+				return err
+			}
+		case core.OpSelect:
+			dst := l.vreg[in.Result]
+			cond, err := l.operand(in.Args[0])
+			if err != nil {
+				return err
+			}
+			tv, err := l.operand(in.Args[1])
+			if err != nil {
+				return err
+			}
+			fv, err := l.operand(in.Args[2])
+			if err != nil {
+				return err
+			}
+			sel := newInstr(machine.OpSelect)
+			sel.Dst = dst
+			sel.Args = []machine.Operand{cond, tv, fv}
+			l.emit(sel)
+		case core.OpPhi:
+			dst := l.vreg[in.Result]
+			ph := newInstr(machine.OpPhi)
+			ph.Dst = dst
+			for _, inc := range in.Incoming {
+				if inc.Block == nil {
+					return fmt.Errorf("phi incoming has nil block")
+				}
+				bi, ok := l.blockIdx[inc.Block]
+				if !ok {
+					return fmt.Errorf("phi incoming from unknown block %s", inc.Block.Name)
+				}
+				op, err := l.operand(inc.Value)
+				if err != nil {
+					return err
+				}
+				ph.Phi = append(ph.Phi, machine.PhiIncoming{Block: bi, Value: op})
+			}
+			l.emit(ph)
+		case core.OpCall:
+			ci := newInstr(machine.OpCall)
+			if in.Result != nil {
+				ci.Dst = l.vreg[in.Result]
+			}
+			if in.Callee != nil {
+				if in.Callee.Type != nil && in.Callee.Type.Variadic {
+					return fmt.Errorf("variadic call to %s is not implemented", in.Callee.Name)
+				}
+				ci.Callee = in.Callee.Name
+			} else if in.Indirect != nil {
+				ci.Indirect = true
+				t, err := l.regOperand(in.Indirect)
+				if err != nil {
+					return err
+				}
+				ci.Args = append(ci.Args, machine.Reg(t))
+			} else {
+				return fmt.Errorf("call without callee")
+			}
+			for _, a := range in.Args {
+				if a == nil || a.Type == nil {
+					return fmt.Errorf("call argument has no type")
+				}
+				if _, _, _, err := legalScalarType(a.Type); err != nil {
+					return fmt.Errorf("call argument: %w", err)
+				}
+				r, err := l.regOperand(a)
+				if err != nil {
+					return err
+				}
+				ci.Args = append(ci.Args, machine.Reg(r))
+			}
+			l.emit(ci)
+		case core.OpCondBr:
+			cb := newInstr(machine.OpCondBr)
+			ti, ok1 := l.blockIdx[in.True]
+			fi, ok2 := l.blockIdx[in.False]
+			if !ok1 || !ok2 {
+				return fmt.Errorf("condbr target unknown")
+			}
+			cb.True, cb.False = ti, fi
+			var cond *core.Instr
+			if in.Args[0] != nil && in.Args[0].Def != nil && l.fusedCmp[in.Args[0].Def] {
+				cond = in.Args[0].Def
+			}
+			if cond != nil {
+				c, ok := condForPred(cond.Pred)
+				if !ok {
+					return fmt.Errorf("unsupported branch predicate %s", cond.Pred)
+				}
+				cb.Cond = c
+				a, err := l.regOperand(cond.Args[0])
+				if err != nil {
+					return err
+				}
+				b, err := l.regOperand(cond.Args[1])
+				if err != nil {
+					return err
+				}
+				cb.Args = []machine.Operand{machine.Reg(a), machine.Reg(b)}
+			} else {
+				cb.Cond = machine.CondNe
+				r, err := l.regOperand(in.Args[0])
+				if err != nil {
+					return err
+				}
+				cb.Args = []machine.Operand{machine.Reg(r), machine.Imm(0)}
+			}
+			l.emit(cb)
+		case core.OpBr:
+			ti, ok := l.blockIdx[in.Target]
+			if !ok {
+				return fmt.Errorf("br target unknown")
+			}
+			br := newInstr(machine.OpBr)
+			br.Target = ti
+			l.emit(br)
+		case core.OpRet:
+			ret := newInstr(machine.OpRet)
+			if len(in.Args) == 1 {
+				r, err := l.regOperand(in.Args[0])
+				if err != nil {
+					return err
+				}
+				ret.Args = []machine.Operand{machine.Reg(r)}
+			}
+			l.emit(ret)
+		case core.OpSwitch:
+			if err := l.lowerSwitch(in); err != nil {
+				return err
+			}
+		case core.OpUnreachable:
+			l.emit(newInstr(machine.OpUnreachable))
+		case core.OpFCmp, core.OpFAdd, core.OpFSub, core.OpFMul, core.OpFDiv,
+			core.OpSIToFP, core.OpUIToFP, core.OpFPToSI, core.OpFPToUI,
+			core.OpFPExt, core.OpFPTrunc:
+			return fmt.Errorf("floating-point op %s is not implemented in x64 MIR yet", in.Op)
+		case core.OpVaStart, core.OpInlineAsm:
+			return fmt.Errorf("op %s is not implemented in x64 MIR yet", in.Op)
+		default:
+			return fmt.Errorf("unsupported core op %s", in.Op)
+		}
+	}
+	return nil
+}
+
+func (l *lowerer) lowerSwitch(in *core.Instr) error {
+	val, err := l.regOperand(in.Args[0])
+	if err != nil {
+		return err
+	}
+	defIdx, ok := l.blockIdx[in.Default]
+	if !ok {
+		return fmt.Errorf("switch default target unknown")
+	}
+	if len(in.Cases) == 0 {
+		br := newInstr(machine.OpBr)
+		br.Target = defIdx
+		l.emit(br)
+		return nil
+	}
+	testBlocks := make([]*machine.Block, len(in.Cases))
+	for i := range in.Cases {
+		testBlocks[i] = l.mir.NewBlock(fmt.Sprintf("%s_swtest%d", l.cur.Name, i))
+	}
+	br := newInstr(machine.OpBr)
+	br.Target = testBlocks[0].Index
+	l.emit(br)
+	for i, c := range in.Cases {
+		l.cur = testBlocks[i]
+		dest, ok := l.blockIdx[c.Dest]
+		if !ok {
+			return fmt.Errorf("switch case target unknown")
+		}
+		falseTarget := defIdx
+		if i+1 < len(testBlocks) {
+			falseTarget = testBlocks[i+1].Index
+		}
+		cb := newInstr(machine.OpCondBr)
+		cb.Cond = machine.CondEq
+		cb.Args = []machine.Operand{machine.Reg(val), machine.Imm(c.Value)}
+		cb.True, cb.False = dest, falseTarget
+		l.emit(cb)
+	}
+	return nil
+}

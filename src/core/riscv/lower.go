@@ -65,14 +65,14 @@ func legalScalarType(t *core.Type) (bits int, signed, ptr bool, err error) {
 }
 
 type lowerer struct {
-	fn        *core.Function
-	ti        *core.TargetInfo
-	mir       *machine.Function
-	vreg      map[*core.Value]int
-	blockIdx  map[*core.Block]int
-	cur       *machine.Block
-	fusedCmp  map[*core.Instr]bool
-	prelude   []*machine.Instr
+	fn       *core.Function
+	ti       *core.TargetInfo
+	mir      *machine.Function
+	vreg     map[*core.Value]int
+	blockIdx map[*core.Block]int
+	cur      *machine.Block
+	fusedCmp map[*core.Instr]bool
+	prelude  []*machine.Instr
 }
 
 func lowerFunction(fn *core.Function, ti *core.TargetInfo) (*machine.Function, error) {
@@ -92,10 +92,10 @@ func lowerFunction(fn *core.Function, ti *core.TargetInfo) (*machine.Function, e
 	}
 	l := &lowerer{
 		fn: fn, ti: ti,
-		mir:       &machine.Function{Name: fn.Name, Entry: 0, Internal: fn.Internal, RetBits: retBits, RetPtr: retPtr},
-		vreg:      map[*core.Value]int{},
-		blockIdx:  map[*core.Block]int{},
-		fusedCmp:  map[*core.Instr]bool{},
+		mir:      &machine.Function{Name: fn.Name, Entry: 0, Internal: fn.Internal, RetBits: retBits, RetPtr: retPtr},
+		vreg:     map[*core.Value]int{},
+		blockIdx: map[*core.Block]int{},
+		fusedCmp: map[*core.Instr]bool{},
 	}
 	for _, p := range fn.Params {
 		b, signed, ptr, err := legalScalarType(p.Type)
@@ -326,15 +326,17 @@ func (l *lowerer) emitNarrowExtend(dst int, srcOp machine.Operand, bits int, sig
 		return nil
 	}
 	shift := int64(32 - bits)
+	// SSA single definition: the shifted intermediate gets its own vreg.
+	sh := l.temp()
 	in := newInstr(machine.OpSlli)
-	in.Dst = dst
+	in.Dst = sh
 	in.Args = []machine.Operand{machine.Reg(src), machine.Imm(shift)}
 	l.emit(in)
 	rop := machine.OpSrli
 	if signed {
 		rop = machine.OpSrai
 	}
-	l.emitImmBin(rop, dst, dst, shift)
+	l.emitImmBin(rop, dst, sh, shift)
 	return nil
 }
 
@@ -669,12 +671,17 @@ func (l *lowerer) lowerLoad(in *core.Instr) error {
 		return fmt.Errorf("load of type %s is not supported in RV32 MIR", t)
 	}
 	ld := newInstr(op)
+	if t.IsInt() && t.Bits == 1 {
+		raw := l.temp()
+		ld.Dst = raw
+		ld.Args = []machine.Operand{machine.Reg(addr)}
+		l.emit(ld)
+		l.emitImmBin(machine.OpAndi, dst, raw, 1)
+		return nil
+	}
 	ld.Dst = dst
 	ld.Args = []machine.Operand{machine.Reg(addr)}
 	l.emit(ld)
-	if t.IsInt() && t.Bits == 1 {
-		l.emitImmBin(machine.OpAndi, dst, dst, 1)
-	}
 	return nil
 }
 
