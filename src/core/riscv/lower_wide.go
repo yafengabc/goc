@@ -64,7 +64,7 @@ func (l *lowerer) lowerWideBinary(in *core.Instr) error {
 	case core.OpShl, core.OpLShr, core.OpAShr:
 		return l.lowerWideShift(in, in.Op, dstLo, dstHi, aLo, aHi)
 	case core.OpUDiv, core.OpSDiv, core.OpURem, core.OpSRem:
-		return fmt.Errorf("RV32 MIR: 64-bit division/remainder is not implemented yet")
+		return l.lowerWideDivRem(in, dstLo, dstHi, aLo, aHi)
 	}
 	bLo, bHi, err := l.pairRegs(in.Args[1])
 	if err != nil {
@@ -231,6 +231,108 @@ func (l *lowerer) lowerWideShift(in *core.Instr, op core.Opcode, dstLo, dstHi, a
 		l.finishPair(dstLo, dstHi, lo, hi)
 	default:
 		return fmt.Errorf("unsupported wide shift %s", op)
+	}
+	return nil
+}
+
+func (l *lowerer) callPairHelper(name string, dstLo, dstHi int, args ...int) {
+	ci := newInstr(machine.OpCall)
+	ci.Callee = name
+	ci.Dst = dstLo
+	ci.DstHi = dstHi
+	ci.HasDstHi = true
+	for _, a := range args {
+		ci.Args = append(ci.Args, machine.Reg(a))
+	}
+	l.emit(ci)
+}
+
+// absPair computes the two's-complement absolute value of (lo,hi) under mask
+// (mask is 0 for non-negative, -1 for negative): (x ^ mask) - mask (64-bit).
+func (l *lowerer) absPair(lo, hi, mask int) (int, int) {
+	xlo := l.tempBin(machine.OpXor, lo, mask, false)
+	xhi := l.tempBin(machine.OpXor, hi, mask, false)
+	alo := l.tempBin(machine.OpSub, xlo, mask, false)
+	borrow := l.tempBin(machine.OpSltu, xlo, mask, false)
+	ahiBase := l.tempBin(machine.OpSub, xhi, mask, false)
+	ahi := l.tempBin(machine.OpSub, ahiBase, borrow, false)
+	return alo, ahi
+}
+
+func (l *lowerer) lowerWideDivRem(in *core.Instr, dstLo, dstHi, aLo, aHi int) error {
+	bLo, bHi, err := l.pairRegs(in.Args[1])
+	if err != nil {
+		return err
+	}
+	signed := in.Op == core.OpSDiv || in.Op == core.OpSRem
+	rem := in.Op == core.OpURem || in.Op == core.OpSRem
+	helper := "__goc_udivdi3"
+	if rem {
+		helper = "__goc_uremdi3"
+	}
+	if !signed {
+		l.callPairHelper(helper, dstLo, dstHi, aLo, aHi, bLo, bHi)
+		return nil
+	}
+	maskA := l.tempImm(machine.OpSrai, aHi, 31)
+	maskB := l.tempImm(machine.OpSrai, bHi, 31)
+	uaLo, uaHi := l.absPair(aLo, aHi, maskA)
+	ubLo, ubHi := l.absPair(bLo, bHi, maskB)
+	resLo := l.temp()
+	resHi := l.temp()
+	l.callPairHelper(helper, resLo, resHi, uaLo, uaHi, ubLo, ubHi)
+	resMask := maskA
+	if !rem {
+		resMask = l.tempBin(machine.OpXor, maskA, maskB, false)
+	}
+	outLo, outHi := l.absPair(resLo, resHi, resMask)
+	l.finishPair(dstLo, dstHi, outLo, outHi)
+	return nil
+}
+
+func (l *lowerer) lowerWideSwitch(in *core.Instr) error {
+	valLo, valHi, err := l.pairRegs(in.Args[0])
+	if err != nil {
+		return err
+	}
+	defIdx, ok := l.blockIdx[in.Default]
+	if !ok {
+		return fmt.Errorf("switch default target unknown")
+	}
+	if len(in.Cases) == 0 {
+		br := newInstr(machine.OpBr)
+		br.Target = defIdx
+		l.emit(br)
+		return nil
+	}
+	for i, c := range in.Cases {
+		dest, ok := l.blockIdx[c.Dest]
+		if !ok {
+			return fmt.Errorf("switch case target unknown")
+		}
+		var nextBlock *machine.Block
+		falseIdx := defIdx
+		if i+1 < len(in.Cases) {
+			nextBlock = l.mir.NewBlock(fmt.Sprintf("%s_swtest%d", l.cur.Name, i))
+			falseIdx = nextBlock.Index
+		}
+		u := uint64(c.Value)
+		clo := l.tempLi(int64(int32(uint32(u))))
+		chi := l.tempLi(int64(int32(uint32(u >> 32))))
+		eqLo := l.tempCmp(machine.CondEq, valLo, clo)
+		eqHi := l.tempCmp(machine.CondEq, valHi, chi)
+		cond := l.tempBin(machine.OpAnd, eqLo, eqHi, false)
+		cb := newInstr(machine.OpCondBr)
+		cb.Cond = machine.CondNe
+		cb.Width = 32
+		cb.Args = []machine.Operand{machine.Reg(cond)}
+		cb.True = dest
+		cb.False = falseIdx
+		l.emit(cb)
+		if nextBlock == nil {
+			return nil
+		}
+		l.cur = nextBlock
 	}
 	return nil
 }

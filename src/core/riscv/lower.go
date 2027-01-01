@@ -58,6 +58,7 @@ func LowerModuleWithOptions(m *core.Module, opts LowerOptions) (*machine.Module,
 		}
 		out.Functions = append(out.Functions, mf)
 	}
+	addRuntimeHelpers(out)
 	globals, err := lowerGlobals(m, m.Target)
 	if err != nil {
 		return nil, fmt.Errorf("riscv MIR globals: %w", err)
@@ -1209,7 +1210,7 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 
 func (l *lowerer) lowerSwitch(in *core.Instr) error {
 	if len(in.Args) == 1 && in.Args[0] != nil && isWide(in.Args[0].Type) {
-		return fmt.Errorf("RV32 MIR: 64-bit switch values are not implemented yet")
+		return l.lowerWideSwitch(in)
 	}
 	val, err := l.regOperand(in.Args[0])
 	if err != nil {

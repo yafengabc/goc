@@ -966,6 +966,7 @@ func EmitModuleWithOptions(m *machine.Module, opts EmitOptions) (string, error) 
 			return "", fmt.Errorf("RV32 emission post-epilogue verify: %w", err)
 		}
 	}
+	neededHelpers := neededRuntimeHelpers(m)
 	var out strings.Builder
 	wroteData := false
 	for _, g := range m.Globals {
@@ -1031,6 +1032,11 @@ func EmitModuleWithOptions(m *machine.Module, opts EmitOptions) (string, error) 
 		}
 		fmt.Fprintf(&e.b, "  .size %s, .-%s\n", fn.Name, fn.Name)
 		out.WriteString(e.b.String())
+	}
+	for _, name := range rv32RuntimeHelpers {
+		if neededHelpers[name] && rv32RuntimeHelperAsm[name] != "" {
+			out.WriteString(rv32RuntimeHelperAsm[name])
+		}
 	}
 	return out.String(), nil
 }

@@ -166,6 +166,60 @@ int main(void){ return many(7); }`
 	}
 }
 
+func TestCoreRiscvAsmRunI64DivRemAndSwitch(t *testing.T) {
+	divSrc := `
+unsigned long long ua[5] = {0ULL, 1ULL, 0xffffffffffffffffULL, 0x8000000000000000ULL, 12345678901234567ULL};
+unsigned long long ub[4] = {1ULL, 3ULL, 0x100000000ULL, 0x7fffffffffffffffULL};
+long long sa[5] = {0LL, 1LL, -1LL, -9223372036854775807LL - 1LL, -12345678901234567LL};
+long long sb[4] = {1LL, -3LL, -4294967296LL, 9223372036854775807LL};
+int main(void) {
+    unsigned long long uaacc;
+    unsigned long long acc;
+    int i;
+    int j;
+    uaacc = 0ULL;
+    for (i = 0; i < 5; i++) {
+        for (j = 0; j < 4; j++) {
+            unsigned long long q;
+            unsigned long long r;
+            q = ua[i] / ub[j];
+            r = ua[i] % ub[j];
+            uaacc = uaacc * 131ULL + q * 17ULL + r;
+        }
+    }
+    acc = 0ULL;
+    for (i = 0; i < 5; i++) {
+        for (j = 0; j < 4; j++) {
+            long long q;
+            long long r;
+            q = sa[i] / sb[j];
+            r = sa[i] % sb[j];
+            acc = acc * 131ULL + (unsigned long long)q * 17ULL + (unsigned long long)r;
+        }
+    }
+    return (int)((uaacc ^ (uaacc >> 32) ^ acc ^ (acc >> 32)) & 65535);
+}`
+	if got := runRiscvCoreSrc(t, divSrc); got != 53438 {
+		t.Fatalf("rv32 i64 div/rem program returned %d, want 53438", got)
+	}
+	switchSrc := `
+int sw(long long x) {
+    switch (x) {
+    case 0: return 10;
+    case 1099511627776LL: return 20;
+    case -3: return 30;
+    case 4886718345LL: return 40;
+    default: return 50;
+    }
+}
+int main(void) {
+    return sw(0) + sw(1099511627776LL) * 2 + sw(-3) * 3 + sw(4886718345LL) * 4 + sw(1) * 5 + sw(4886718344LL);
+}`
+	if got := runRiscvCoreSrc(t, switchSrc); got != 600 {
+		t.Fatalf("rv32 i64 switch program returned %d, want 600", got)
+	}
+}
+
 func TestCoreRiscvAsmRunI64ComparesAndVariableShifts(t *testing.T) {
 	src := `
 long long va;
