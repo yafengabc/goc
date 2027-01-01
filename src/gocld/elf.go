@@ -86,6 +86,9 @@ func (img *Image) BuildELF(outPath string) error {
 	if err := img.gcText(); err != nil {
 		return err
 	}
+	if err := img.gcData(); err != nil {
+		return err
+	}
 	if img.Class == elfClass32 {
 		return img.buildELF32(outPath)
 	}

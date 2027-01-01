@@ -236,6 +236,14 @@ type Image struct {
 	// synthetic fixed regions and are always kept.
 	textChunks []textChunk
 
+	// dataChunks records the half-open ranges of .rdata/.data that came from
+	// COFF object top-level data symbols (the object symbol table is the only
+	// ownership boundary available without changing the object format). The
+	// final link drops chunks no live code or live data references, which
+	// removes duplicate inlined goclib data and unreferenced globals/strings
+	// (see gcdata.go).
+	dataChunks []dataChunk
+
 	// pending is the undefined-name set deferred mode has accumulated.
 	pending map[string]bool
 

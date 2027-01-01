@@ -427,9 +427,13 @@ func (img *Image) ingestParsedCOFF(o *coffObj, src []byte) error {
 		// library copies before layout; goa emits one symbol per top-level
 		// function and qualifies block labels with ".L", so adjacent function
 		// starts delimit each function exactly.
-		if name == ".text" && len(cs.data) > 0 {
+		if name == ".text" && len(cs.data) > 0 && !mapped.bss {
 			starts := coffTextFuncStarts(o, i+1, len(cs.data))
 			appendTextChunks(img, baseOf[i+1], len(cs.data), starts)
+		}
+		if (name == ".rdata" || name == ".data") && len(cs.data) > 0 && !mapped.bss {
+			starts := coffDataChunkStarts(o, i+1, len(cs.data))
+			appendDataChunks(img, sectOf[i+1], baseOf[i+1], len(cs.data), starts)
 		}
 	}
 

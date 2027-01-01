@@ -243,6 +243,9 @@ func (img *Image) BuildPE(outPath string) error {
 	if err := img.gcText(); err != nil {
 		return err
 	}
+	if err := img.gcData(); err != nil {
+		return err
+	}
 	text := sectionByName(img, ".text")
 	if text == nil || len(text.Data) == 0 {
 		return fmt.Errorf("no code in .text section")
@@ -273,10 +276,11 @@ func (img *Image) BuildPE(outPath string) error {
 	textBase := sectAlign
 	dataBase := textBase + align(len(text.Data), sectAlign)
 
-	// Offsets of each blob inside the merged data section (8-byte aligned so
-	// that dq constants stay naturally aligned).
+	// Offsets of each blob inside the merged data section (16-byte aligned so
+	// that dq/dqword and xmm constants stay naturally aligned even after .rdata
+	// compaction changes its length).
 	rdOff := 0
-	dOff := align(rdataLen, 8)
+	dOff := align(rdataLen, 16)
 	idOff := align(dOff+dataLen, 8)
 	idataBase := dataBase + idOff
 
