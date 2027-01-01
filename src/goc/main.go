@@ -457,7 +457,7 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 	// An object file is one translation unit of several, so it is checked as
 	// one: main may live in a sibling, and the link is what settles the entry.
 	check := frontend.Check
-	if cfg.mode == "object" || cfg.coreIR || cfg.emitRiscvMIR || cfg.emitX64MIR {
+	if cfg.mode == "object" || cfg.coreIR || cfg.emitRiscvMIR || cfg.emitRiscvAsm || cfg.emitX64MIR {
 		check = frontend.CheckUnit
 	}
 	if errs := check(prog); len(errs) > 0 {
@@ -475,6 +475,37 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 			return "", fmt.Errorf("core IR: %w", err)
 		}
 		text := mod.String()
+		if cfg.outFile != "" && !isDir(cfg.outFile) {
+			if err := os.WriteFile(cfg.outFile, []byte(text), 0644); err != nil {
+				return "", err
+			}
+		} else {
+			os.Stdout.WriteString(text)
+		}
+		return "", nil
+	}
+	if cfg.emitRiscvAsm {
+		mod, err := GenCoreModuleTarget(prog, core.RV32(), coreUnit)
+		if err != nil {
+			return "", fmt.Errorf("core IR: %w", err)
+		}
+		if err := optimizeCoreForMIR(mod); err != nil {
+			return "", err
+		}
+		mir, err := riscv.LowerModule(mod)
+		if err != nil {
+			return "", fmt.Errorf("riscv MIR: %w", err)
+		}
+		for _, fn := range mir.Functions {
+			if fn == nil || fn.External {
+				continue
+			}
+			machine.Optimize(fn)
+		}
+		text, err := riscv.EmitModule(mir)
+		if err != nil {
+			return "", fmt.Errorf("riscv asm: %w", err)
+		}
 		if cfg.outFile != "" && !isDir(cfg.outFile) {
 			if err := os.WriteFile(cfg.outFile, []byte(text), 0644); err != nil {
 				return "", err
@@ -866,6 +897,7 @@ type buildCfg struct {
 	dumpIR         bool // -dump-ir: keep the LLVM IR (and object) beside the output
 	coreIR         bool // -emit-core-ir: dump the new typed SSA core IR instead of codegen
 	emitRiscvMIR   bool // -emit-riscv-mir: lower for rv32 and dump MachineIR
+	emitRiscvAsm   bool // -emit-riscv-asm: lower, allocate and emit RV32 assembly text
 	riscvMIROpt    bool // -riscv-mir-opt: run MachineIR passes with stats
 	emitX64MIR     bool // -emit-x64-mir: lower for x64 and dump MachineIR
 	x64MIROpt      bool // -x64-mir-opt: run MachineIR passes with stats
@@ -1009,6 +1041,10 @@ func parseArgs(args []string) (buildCfg, bool) {
 		if arg == "-riscv-mir-opt" || arg == "--riscv-mir-opt" {
 			cfg.emitRiscvMIR = true
 			cfg.riscvMIROpt = true
+			continue
+		}
+		if arg == "-emit-riscv-asm" || arg == "--emit-riscv-asm" {
+			cfg.emitRiscvAsm = true
 			continue
 		}
 		if arg == "-emit-x64-mir" || arg == "--emit-x64-mir" {

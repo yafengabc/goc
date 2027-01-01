@@ -258,23 +258,26 @@ type SwitchCase struct {
 }
 
 type Instr struct {
-	Op       Op
-	Dst      int // virtual register id, or -1
-	Args     []Operand
-	Cond     Cond
-	Width    int // comparison/branch operand width in bits (0 = unspecified)
-	Target   int // OpBr
-	True     int // OpCondBr
-	False    int // OpCondBr
-	Default  int // OpSwitch
-	Cases    []SwitchCase
-	Phi      []PhiIncoming
-	Callee   string // OpCall direct callee
-	Indirect bool   // OpCall: Args[0] is the target
-	Size     int64  // OpAlloca
-	Align    int64  // OpAlloca
-	Unsigned bool   // OpDiv/OpRem signedness selector
-	Text     string // optional annotation
+	Op         Op
+	Dst        int // virtual register id, or -1
+	HasPhysDst bool
+	DstPhys    int // physical destination when HasPhysDst
+	Slot       int // OpAlloca symbolic stack slot (-1 = unassigned)
+	Args       []Operand
+	Cond       Cond
+	Width      int // comparison/branch operand width in bits (0 = unspecified)
+	Target     int // OpBr
+	True       int // OpCondBr
+	False      int // OpCondBr
+	Default    int // OpSwitch
+	Cases      []SwitchCase
+	Phi        []PhiIncoming
+	Callee     string // OpCall direct callee
+	Indirect   bool   // OpCall: Args[0] is the target
+	Size       int64  // OpAlloca
+	Align      int64  // OpAlloca
+	Unsigned   bool   // OpDiv/OpRem signedness selector
+	Text       string // optional annotation
 }
 
 type Block struct {
@@ -384,7 +387,9 @@ func (in *Instr) String() string {
 		return "<nil>"
 	}
 	var b strings.Builder
-	if in.Dst >= 0 {
+	if in.HasPhysDst {
+		fmt.Fprintf(&b, "r%d = ", in.DstPhys)
+	} else if in.Dst >= 0 {
 		if in.Op != OpPhi {
 			fmt.Fprintf(&b, "v%d = ", in.Dst)
 		}

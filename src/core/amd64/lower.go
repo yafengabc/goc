@@ -14,7 +14,7 @@ import (
 const TargetName = "x64"
 
 func newInstr(op machine.Op) *machine.Instr {
-	return &machine.Instr{Op: op, Dst: -1, Target: -1, True: -1, False: -1, Default: -1}
+	return &machine.Instr{Op: op, Dst: -1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1}
 }
 
 func LowerModule(m *core.Module) (*machine.Module, error) {
@@ -745,6 +745,8 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 			ai := newInstr(machine.OpAlloca)
 			ai.Dst = dst
 			ai.Size, ai.Align = sz, int64(al)
+			slot := l.mir.NewStackSlot(sz, int64(al))
+			ai.Slot = slot.ID
 			l.emit(ai)
 		case core.OpLoad:
 			if err := l.lowerLoad(in); err != nil {

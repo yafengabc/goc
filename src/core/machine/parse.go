@@ -388,7 +388,7 @@ var opByName = func() map[string]Op {
 }()
 
 func parseInstr(fn *Function, line string, wordBits int) (*Instr, error) {
-	in := &Instr{Op: OpNop, Dst: -1, Target: -1, True: -1, False: -1, Default: -1}
+	in := &Instr{Op: OpNop, Dst: -1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1}
 	rest := line
 	if strings.HasPrefix(rest, "v") {
 		if eq := strings.Index(rest, " = "); eq > 0 {
