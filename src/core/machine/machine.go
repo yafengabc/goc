@@ -1,0 +1,545 @@
+// Package machine defines a small, target-aware MachineIR used between the
+// typed core SSA IR and target register allocation/emission. It keeps virtual
+// registers and SSA phis in explicit form so that shared selection and
+// optimization passes can be tested on multiple targets (x64, rv32) before
+// any textual assembly peephole runs.
+package machine
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+)
+
+type RegClass uint8
+
+const (
+	GPR32 RegClass = iota
+	GPR64
+	FPR32
+	FPR64
+)
+
+func (c RegClass) String() string {
+	switch c {
+	case GPR32:
+		return "gpr32"
+	case GPR64:
+		return "gpr64"
+	case FPR32:
+		return "fpr32"
+	case FPR64:
+		return "fpr64"
+	}
+	return fmt.Sprintf("rc%d", c)
+}
+
+type OpndKind uint8
+
+const (
+	OpndReg OpndKind = iota
+	OpndImm
+	OpndSym
+)
+
+// Operand is a virtual register, immediate, or symbol reference. Offset is
+// meaningful for register operands used as memory addresses (base+offset) and
+// for symbol operands (symbol+offset).
+type Operand struct {
+	Kind   OpndKind
+	Reg    int
+	Imm    int64
+	Sym    string
+	Offset int64
+}
+
+func Reg(r int) Operand               { return Operand{Kind: OpndReg, Reg: r} }
+func RegOff(r int, off int64) Operand { return Operand{Kind: OpndReg, Reg: r, Offset: off} }
+func Imm(v int64) Operand             { return Operand{Kind: OpndImm, Imm: v} }
+func Sym(name string, off int64) Operand {
+	return Operand{Kind: OpndSym, Sym: name, Offset: off}
+}
+
+func (o Operand) String() string {
+	switch o.Kind {
+	case OpndReg:
+		if o.Offset != 0 {
+			return fmt.Sprintf("v%d%+d", o.Reg, o.Offset)
+		}
+		return fmt.Sprintf("v%d", o.Reg)
+	case OpndImm:
+		return fmt.Sprintf("%d", o.Imm)
+	case OpndSym:
+		if o.Offset != 0 {
+			return fmt.Sprintf("%s%+d", o.Sym, o.Offset)
+		}
+		return o.Sym
+	}
+	return "?"
+}
+
+type Cond uint8
+
+const (
+	CondEq Cond = iota
+	CondNe
+	CondLt
+	CondLe
+	CondGt
+	CondGe
+	CondLtu
+	CondLeu
+	CondGtu
+	CondGeu
+)
+
+func (c Cond) String() string {
+	switch c {
+	case CondEq:
+		return "eq"
+	case CondNe:
+		return "ne"
+	case CondLt:
+		return "lt"
+	case CondLe:
+		return "le"
+	case CondGt:
+		return "gt"
+	case CondGe:
+		return "ge"
+	case CondLtu:
+		return "ltu"
+	case CondLeu:
+		return "leu"
+	case CondGtu:
+		return "gtu"
+	case CondGeu:
+		return "geu"
+	}
+	return fmt.Sprintf("cond%d", c)
+}
+
+type Op uint16
+
+const (
+	OpNop Op = iota
+	OpMv
+	OpLi
+	OpLa
+	OpAlloca
+
+	OpAdd
+	OpSub
+	OpMul
+	OpDiv
+	OpRem
+	OpAnd
+	OpOr
+	OpXor
+	OpShl
+	OpShr
+	OpSar
+	OpSlt
+	OpSltu
+
+	OpAddi
+	OpAndi
+	OpOri
+	OpXori
+	OpSlli
+	OpSrli
+	OpSrai
+	OpSlti
+	OpSltiu
+	OpSeqz
+	OpSnez
+
+	OpLb
+	OpLbu
+	OpLh
+	OpLhu
+	OpLw
+	OpSb
+	OpSh
+	OpSw
+
+	OpSelect
+	OpPhi
+
+	OpBr
+	OpCondBr
+	OpCall
+	OpRet
+	OpUnreachable
+)
+
+var opNames = [...]string{
+	OpNop: "nop", OpMv: "mv", OpLi: "li", OpLa: "la", OpAlloca: "alloca",
+	OpAdd: "add", OpSub: "sub", OpMul: "mul", OpDiv: "div", OpRem: "rem",
+	OpAnd: "and", OpOr: "or", OpXor: "xor", OpShl: "shl", OpShr: "shr",
+	OpSar: "sar", OpSlt: "slt", OpSltu: "sltu",
+	OpAddi: "addi", OpAndi: "andi", OpOri: "ori", OpXori: "xori",
+	OpSlli: "slli", OpSrli: "srli", OpSrai: "srai", OpSlti: "slti",
+	OpSltiu: "sltiu", OpSeqz: "seqz", OpSnez: "snez",
+	OpLb: "lb", OpLbu: "lbu", OpLh: "lh", OpLhu: "lhu", OpLw: "lw",
+	OpSb: "sb", OpSh: "sh", OpSw: "sw",
+	OpSelect: "select", OpPhi: "phi", OpBr: "br", OpCondBr: "condbr",
+	OpCall: "call", OpRet: "ret", OpUnreachable: "unreachable",
+}
+
+func (o Op) String() string {
+	if int(o) < len(opNames) && opNames[o] != "" {
+		return opNames[o]
+	}
+	return fmt.Sprintf("op%d", o)
+}
+
+func (o Op) IsTerminator() bool {
+	switch o {
+	case OpBr, OpCondBr, OpRet, OpUnreachable:
+		return true
+	}
+	return false
+}
+
+func (o Op) IsPure() bool {
+	switch o {
+	case OpMv, OpLi, OpLa, OpAdd, OpSub, OpMul, OpAnd, OpOr, OpXor,
+		OpShl, OpShr, OpSar, OpSlt, OpSltu,
+		OpAddi, OpAndi, OpOri, OpXori, OpSlli, OpSrli, OpSrai,
+		OpSlti, OpSltiu, OpSeqz, OpSnez, OpSelect, OpPhi:
+		return true
+	}
+	return false
+}
+
+type VReg struct {
+	ID     int
+	Name   string
+	Class  RegClass
+	Bits   int
+	Signed bool
+	Ptr    bool
+}
+
+type PhiIncoming struct {
+	Block int
+	Value Operand
+}
+
+type Instr struct {
+	Op       Op
+	Dst      int // virtual register id, or -1
+	Args     []Operand
+	Cond     Cond
+	Target   int // OpBr
+	True     int // OpCondBr
+	False    int // OpCondBr
+	Phi      []PhiIncoming
+	Callee   string // OpCall direct callee
+	Indirect bool   // OpCall: Args[0] is the target
+	Size     int64  // OpAlloca
+	Align    int64  // OpAlloca
+	Unsigned bool   // OpDiv/OpRem signedness selector
+	Text     string // optional annotation
+}
+
+type Block struct {
+	Name   string
+	Index  int
+	Instrs []*Instr
+}
+
+type Function struct {
+	Name     string
+	Params   []int
+	VRegs    []*VReg
+	Blocks   []*Block
+	Entry    int
+	External bool
+	Internal bool
+	Variadic bool
+	RetBits  int
+	RetPtr   bool
+}
+
+type Module struct {
+	Name      string
+	Target    string
+	Functions []*Function
+}
+
+func NewModule(name, target string) *Module {
+	return &Module{Name: name, Target: target}
+}
+
+func (f *Function) NewVReg(class RegClass, bits int, signed, ptr bool, name string) *VReg {
+	v := &VReg{ID: len(f.VRegs), Name: name, Class: class, Bits: bits, Signed: signed, Ptr: ptr}
+	f.VRegs = append(f.VRegs, v)
+	return v
+}
+
+func (f *Function) NewBlock(name string) *Block {
+	b := &Block{Name: name, Index: len(f.Blocks)}
+	f.Blocks = append(f.Blocks, b)
+	return b
+}
+
+func (in *Instr) IsTerminator() bool {
+	return in != nil && in.Op.IsTerminator()
+}
+
+func (in *Instr) String() string {
+	if in == nil {
+		return "<nil>"
+	}
+	var b strings.Builder
+	if in.Dst >= 0 {
+		if in.Op != OpPhi {
+			fmt.Fprintf(&b, "v%d = ", in.Dst)
+		}
+	}
+	b.WriteString(in.Op.String())
+	switch in.Op {
+	case OpPhi:
+		for i, inc := range in.Phi {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			fmt.Fprintf(&b, " b%d:%s", inc.Block, inc.Value.String())
+		}
+	case OpCondBr:
+		fmt.Fprintf(&b, ".%s %s, %s, b%d, b%d", in.Cond, in.Args[0], in.Args[1], in.True, in.False)
+	case OpBr:
+		fmt.Fprintf(&b, " b%d", in.Target)
+	case OpCall:
+		if in.Indirect {
+			b.WriteString(" *")
+		} else {
+			b.WriteString(" " + in.Callee)
+		}
+		if len(in.Args) > 0 {
+			b.WriteString("(")
+			for i, a := range in.Args {
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				b.WriteString(a.String())
+			}
+			b.WriteString(")")
+		}
+	case OpAlloca:
+		fmt.Fprintf(&b, " size=%d align=%d", in.Size, in.Align)
+	default:
+		if len(in.Args) > 0 {
+			b.WriteString(" ")
+			for i, a := range in.Args {
+				if i > 0 {
+					b.WriteString(", ")
+				}
+				b.WriteString(a.String())
+			}
+		}
+	}
+	if in.Unsigned && (in.Op == OpDiv || in.Op == OpRem) {
+		b.WriteString(" [unsigned]")
+	}
+	return b.String()
+}
+
+func (f *Function) String() string {
+	if f == nil {
+		return "<nil>"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "func @%s(", f.Name)
+	for i, p := range f.Params {
+		if i > 0 {
+			b.WriteString(", ")
+		}
+		r := f.VRegs[p]
+		fmt.Fprintf(&b, "v%d:%s/%d", p, r.Class, r.Bits)
+		if r.Ptr {
+			b.WriteString("ptr")
+		}
+	}
+	b.WriteString(")")
+	if f.External {
+		b.WriteString(" external\n")
+		return b.String()
+	}
+	b.WriteString(" {\n")
+	for _, blk := range f.Blocks {
+		fmt.Fprintf(&b, "b%d %s:\n", blk.Index, blk.Name)
+		for _, in := range blk.Instrs {
+			if in == nil {
+				continue
+			}
+			if in.Op == OpPhi {
+				fmt.Fprintf(&b, "  v%d = phi", in.Dst)
+				for i, inc := range in.Phi {
+					if i > 0 {
+						b.WriteString(",")
+					}
+					fmt.Fprintf(&b, " b%d:%s", inc.Block, inc.Value.String())
+				}
+				b.WriteString("\n")
+			} else {
+				fmt.Fprintf(&b, "  %s\n", in.String())
+			}
+		}
+	}
+	b.WriteString("}\n")
+	return b.String()
+}
+
+func (m *Module) String() string {
+	if m == nil {
+		return "<nil>\n"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "machine %q target=%q\n", m.Name, m.Target)
+	for _, f := range m.Functions {
+		if f == nil {
+			continue
+		}
+		b.WriteString(f.String())
+	}
+	return b.String()
+}
+
+// Stats summarizes the machine function size for A/B comparisons of passes.
+type Stats struct {
+	Instrs int
+	Phis   int
+	Blocks int
+	VRegs  int
+	Moves  int
+}
+
+func (f *Function) Stats() Stats {
+	s := Stats{Blocks: len(f.Blocks), VRegs: len(f.VRegs)}
+	for _, b := range f.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in == nil {
+				continue
+			}
+			s.Instrs++
+			if in.Op == OpPhi {
+				s.Phis++
+			}
+			if in.Op == OpMv {
+				s.Moves++
+			}
+		}
+	}
+	return s
+}
+
+// Verify performs basic structural checks on a machine function.
+func (m *Module) Verify() error {
+	if m == nil {
+		return fmt.Errorf("nil machine module")
+	}
+	seen := map[string]bool{}
+	for _, f := range m.Functions {
+		if f == nil {
+			continue
+		}
+		if seen[f.Name] {
+			return fmt.Errorf("duplicate function %q", f.Name)
+		}
+		seen[f.Name] = true
+		if f.External {
+			continue
+		}
+		if len(f.Blocks) == 0 {
+			return fmt.Errorf("func @%s: no blocks", f.Name)
+		}
+		if f.Entry < 0 || f.Entry >= len(f.Blocks) {
+			return fmt.Errorf("func @%s: bad entry block %d", f.Name, f.Entry)
+		}
+		checkReg := func(op Operand) error {
+			if op.Kind == OpndReg && (op.Reg < 0 || op.Reg >= len(f.VRegs)) {
+				return fmt.Errorf("bad vreg v%d", op.Reg)
+			}
+			return nil
+		}
+		for bi, b := range f.Blocks {
+			if b == nil || len(b.Instrs) == 0 {
+				return fmt.Errorf("func @%s: empty block b%d", f.Name, bi)
+			}
+			if !b.Instrs[len(b.Instrs)-1].IsTerminator() {
+				return fmt.Errorf("func @%s: block b%d lacks terminator", f.Name, bi)
+			}
+			seenNonPhi := false
+			for _, in := range b.Instrs {
+				if in == nil {
+					return fmt.Errorf("func @%s: nil instruction in b%d", f.Name, bi)
+				}
+				if in.Op == OpPhi {
+					if seenNonPhi {
+						return fmt.Errorf("func @%s: phi after non-phi in b%d", f.Name, bi)
+					}
+					for _, inc := range in.Phi {
+						if inc.Block < 0 || inc.Block >= len(f.Blocks) {
+							return fmt.Errorf("func @%s: phi bad block %d", f.Name, inc.Block)
+						}
+						if err := checkReg(inc.Value); err != nil {
+							return fmt.Errorf("func @%s: %w", f.Name, err)
+						}
+					}
+				} else {
+					seenNonPhi = true
+				}
+				if in.Dst >= 0 && in.Dst >= len(f.VRegs) {
+					return fmt.Errorf("func @%s: bad dst v%d", f.Name, in.Dst)
+				}
+				for _, a := range in.Args {
+					if err := checkReg(a); err != nil {
+						return fmt.Errorf("func @%s: %w", f.Name, err)
+					}
+				}
+				switch in.Op {
+				case OpBr:
+					if in.Target < 0 || in.Target >= len(f.Blocks) {
+						return fmt.Errorf("func @%s: bad br target %d", f.Name, in.Target)
+					}
+				case OpCondBr:
+					if in.True < 0 || in.True >= len(f.Blocks) || in.False < 0 || in.False >= len(f.Blocks) {
+						return fmt.Errorf("func @%s: bad condbr target", f.Name)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// SortedOps is a deterministic helper for debug/stat printing.
+func SortedOps(f *Function) []string {
+	counts := map[Op]int{}
+	if f != nil {
+		for _, b := range f.Blocks {
+			for _, in := range b.Instrs {
+				if in != nil {
+					counts[in.Op]++
+				}
+			}
+		}
+	}
+	keys := make([]int, 0, len(counts))
+	for op := range counts {
+		keys = append(keys, int(op))
+	}
+	sort.Ints(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		op := Op(k)
+		out = append(out, fmt.Sprintf("%s=%d", op, counts[op]))
+	}
+	return out
+}

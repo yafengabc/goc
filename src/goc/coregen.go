@@ -86,6 +86,23 @@ func GenCoreModuleUnitWithLibrary(prog *frontend.Program, linux bool, unit strin
 }
 
 func genCoreModuleUnit(prog *frontend.Program, linux bool, unit string, withLibrary bool) (*core.Module, error) {
+	ti := core.X86_64Windows()
+	if linux {
+		ti = core.X86_64Linux()
+	}
+	return genCoreModuleUnitTarget(prog, linux, unit, withLibrary, ti)
+}
+
+// GenCoreModuleTarget lowers a program for an explicit target triple (used by
+// MachineIR targets such as rv32 that are not the x64 default).
+func GenCoreModuleTarget(prog *frontend.Program, ti *core.TargetInfo, unit string) (*core.Module, error) {
+	if ti == nil {
+		return nil, fmt.Errorf("nil target")
+	}
+	return genCoreModuleUnitTarget(prog, false, unit, false, ti)
+}
+
+func genCoreModuleUnitTarget(prog *frontend.Program, linux bool, unit string, withLibrary bool, ti *core.TargetInfo) (*core.Module, error) {
 	if prog == nil {
 		return nil, fmt.Errorf("nil program")
 	}
@@ -103,9 +120,11 @@ func genCoreModuleUnit(prog *frontend.Program, linux bool, unit string, withLibr
 		}
 		prog = merged
 	}
-	ti := core.X86_64Windows()
-	if linux {
-		ti = core.X86_64Linux()
+	if ti == nil {
+		ti = core.X86_64Windows()
+		if linux {
+			ti = core.X86_64Linux()
+		}
 	}
 	unitPrefix := ""
 	if unit != "" {

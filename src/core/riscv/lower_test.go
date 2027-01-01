@@ -1,0 +1,139 @@
+package riscv
+
+import (
+	"strings"
+	"testing"
+
+	"goc/core"
+	"goc/core/machine"
+)
+
+func TestLowerRV32LoopToMIR(t *testing.T) {
+	m := core.NewModule("loop", core.RV32())
+	fn, err := m.NewFunction("sum", core.FuncOf(core.I32, []*core.Type{core.I32}, false), []string{"n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	n := fn.Params[0]
+	header := fn.NewBlock("header")
+	body := fn.NewBlock("body")
+	exit := fn.NewBlock("exit")
+	b.Br(header)
+	b.SetBlock(header)
+	iv := b.Phi(core.I32)
+	acc := b.Phi(core.I32)
+	b.AddIncoming(iv, fn.Entry, b.ConstInt(0, core.I32))
+	b.AddIncoming(acc, fn.Entry, b.ConstInt(0, core.I32))
+	cond := b.ICmp(core.CmpSlt, iv.Result, n)
+	b.CondBr(cond, body, exit)
+	b.SetBlock(body)
+	nxt := b.Add(iv.Result, b.ConstInt(1, core.I32))
+	sum := b.Add(acc.Result, iv.Result)
+	b.AddIncoming(iv, body, nxt)
+	b.AddIncoming(acc, body, sum)
+	b.Br(header)
+	b.SetBlock(exit)
+	b.Ret(acc.Result)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("core verify: %v", err)
+	}
+	mir, err := LowerModule(m)
+	if err != nil {
+		t.Fatalf("lower: %v", err)
+	}
+	if err := mir.Verify(); err != nil {
+		t.Fatalf("mir verify: %v", err)
+	}
+	mf := mir.Functions[0]
+	dump := mf.String()
+	if !strings.Contains(dump, "condbr.lt") {
+		t.Fatalf("loop branch did not fuse compare:\n%s", dump)
+	}
+	st := mf.Stats()
+	if st.Phis != 2 || st.Blocks != 4 {
+		t.Fatalf("unexpected stats %+v\n%s", st, dump)
+	}
+}
+
+func TestLowerRV32CopyPropagation(t *testing.T) {
+	m := core.NewModule("copy", core.RV32())
+	fn, err := m.NewFunction("f", core.FuncOf(core.U32, []*core.Type{core.I32}, false), []string{"x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	x := fn.Params[0]
+	cast := b.BitCast(x, core.U32)
+	res := b.Add(cast, b.ConstInt(1, core.U32))
+	b.Ret(res)
+	// BitCast same-width pointer/int lowering can also produce a move.
+	// Lower to MIR and remove the generated mv with the shared pass.
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	mir, err := LowerModule(m)
+	if err != nil {
+		t.Fatalf("lower: %v", err)
+	}
+	mf := mir.Functions[0]
+	before := mf.Stats()
+	removed := machine.CopyPropagate(mf)
+	after := mf.Stats()
+	if removed == 0 || after.Moves != 0 || after.Instrs >= before.Instrs {
+		t.Fatalf("copy propagation removed=%d before=%+v after=%+v\n%s", removed, before, after, mf)
+	}
+	if err := mir.Verify(); err != nil {
+		t.Fatalf("mir verify after copy: %v", err)
+	}
+}
+
+func TestLowerRV32MemoryAndGlobals(t *testing.T) {
+	m := core.NewModule("mem", core.RV32())
+	g := m.NewGlobal("g", core.I32, 0)
+	_ = g
+	fn, err := m.NewFunction("f", core.FuncOf(core.I32, []*core.Type{core.PtrTo(core.I32)}, false), []string{"p"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	p := fn.Params[0]
+	gep := b.GEP(p, b.ConstInt(1, core.I32))
+	v := b.Load(gep, 0, false)
+	b.Store(gep, v, 0, false)
+	b.Ret(v)
+	mir, err := LowerModule(m)
+	if err != nil {
+		t.Fatalf("lower: %v", err)
+	}
+	if err := mir.Verify(); err != nil {
+		t.Fatalf("mir verify: %v", err)
+	}
+	dump := mir.Functions[0].String()
+	if !strings.Contains(dump, "lw") || !strings.Contains(dump, "sw") {
+		t.Fatalf("expected lw/sw in:\n%s", dump)
+	}
+}
+
+func TestLowerRV32RejectsFloatAndI64(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ret  *core.Type
+	}{
+		{"float", core.F32},
+		{"i64", core.I64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := core.NewModule(tc.name, core.RV32())
+			fn, err := m.NewFunction("f", core.FuncOf(tc.ret, nil, false), nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := core.NewBuilder(fn)
+			b.Ret(b.ConstInt(0, core.I32))
+			if _, err := LowerModule(m); err == nil {
+				t.Fatalf("expected error for %s", tc.name)
+			}
+		})
+	}
+}
