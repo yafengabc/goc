@@ -501,11 +501,11 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 					continue
 				}
 				before := fn.Stats()
-				removedMv := machine.CopyPropagate(fn)
-				removedDCE := machine.DeadCodeElim(fn)
+				removed := machine.Optimize(fn)
 				after := fn.Stats()
-				fmt.Fprintf(os.Stderr, "riscv-mir-opt @%s: instr %d->%d moves %d->%d removed(mv=%d dce=%d)\n",
-					fn.Name, before.Instrs, after.Instrs, before.Moves, after.Moves, removedMv, removedDCE)
+				fmt.Fprintf(os.Stderr, "riscv-mir-opt @%s: instr %d->%d moves %d->%d phis %d->%d changes=%d\n",
+					fn.Name, before.Instrs, after.Instrs, before.Moves, after.Moves,
+					before.Phis, after.Phis, removed)
 			}
 			if err := mir.Verify(); err != nil {
 				return "", fmt.Errorf("riscv MIR verify after passes: %w", err)

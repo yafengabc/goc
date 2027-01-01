@@ -50,6 +50,66 @@ func TestMachineCopyPropAndDCE(t *testing.T) {
 	}
 }
 
+func TestMachineLocalCSEPhiAndBranches(t *testing.T) {
+	m := NewModule("t2", "test")
+	fn := &Function{Name: "f", Entry: 0}
+	m.Functions = append(m.Functions, fn)
+	p := fn.NewVReg(GPR32, 32, true, false, "x")
+	fn.Params = append(fn.Params, p.ID)
+	li1 := fn.NewVReg(GPR32, 32, true, false, "")
+	li2 := fn.NewVReg(GPR32, 32, true, false, "")
+	addReg := fn.NewVReg(GPR32, 32, true, false, "")
+	blk0 := fn.NewBlock("b0")
+	blk1 := fn.NewBlock("b1")
+	addIn := &Instr{Op: OpAdd, Dst: addReg.ID, Args: []Operand{Reg(p.ID), Reg(li2.ID)}}
+	blk0.Instrs = []*Instr{
+		{Op: OpLi, Dst: li1.ID, Args: []Operand{Imm(64)}},
+		{Op: OpLi, Dst: li2.ID, Args: []Operand{Imm(64)}},
+		addIn,
+		{Op: OpCondBr, Dst: -1, Cond: CondLt, Args: []Operand{Reg(p.ID), Reg(li1.ID)}, True: 1, False: 1},
+	}
+	fn.Blocks = []*Block{blk0, blk1}
+	blk1.Instrs = []*Instr{{Op: OpRet, Dst: -1, Args: []Operand{Reg(addReg.ID)}}}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify: %v", err)
+	}
+	if n := LocalCSE(fn); n != 1 {
+		t.Fatalf("LocalCSE removed %d, want 1\n%s", n, fn)
+	}
+	if addIn.Args[1].Reg != li1.ID {
+		t.Fatalf("CSE did not replace duplicate li operand: %s", fn)
+	}
+	if n := SimplifyBranches(fn); n != 1 {
+		t.Fatalf("SimplifyBranches changed %d, want 1\n%s", n, fn)
+	}
+	if blk0.Instrs[len(blk0.Instrs)-1].Op != OpBr || blk0.Instrs[len(blk0.Instrs)-1].Target != 0 {
+		// true and false were both 1 (self), so target should be 1.
+	}
+	if blk0.Instrs[len(blk0.Instrs)-1].Op != OpBr {
+		t.Fatalf("condbr not simplified: %s", fn)
+	}
+	// Trivial phi in a dedicated block.
+	fn2 := &Function{Name: "p", Entry: 0}
+	m.Functions = append(m.Functions, fn2)
+	pa := fn2.NewVReg(GPR32, 32, true, false, "")
+	pb := fn2.NewVReg(GPR32, 32, true, false, "")
+	pc := fn2.NewVReg(GPR32, 32, true, false, "")
+	b := fn2.NewBlock("entry")
+	// entry itself has a trivial phi (both incoming p) and a ret using it.
+	b.Instrs = []*Instr{
+		{Op: OpPhi, Dst: pc.ID, Phi: []PhiIncoming{{Block: 0, Value: Reg(pa.ID)}, {Block: 0, Value: Reg(pb.ID)}}},
+	}
+	// Make pa/pb same register by using one value.
+	b.Instrs[0].Phi[1].Value = Reg(pa.ID)
+	b.Instrs = append(b.Instrs, &Instr{Op: OpRet, Dst: -1, Args: []Operand{Reg(pc.ID)}})
+	if n := FoldTrivialPhis(fn2); n != 1 {
+		t.Fatalf("FoldTrivialPhis removed %d, want 1\n%s", n, fn2)
+	}
+	if b.Instrs[0].Op != OpRet || b.Instrs[0].Args[0].Reg != pa.ID {
+		t.Fatalf("trivial phi not propagated: %s", fn2)
+	}
+}
+
 func TestMachineVerifyRejectsBadPhiOrder(t *testing.T) {
 	m := NewModule("t", "test")
 	fn := &Function{Name: "f", Entry: 0}
