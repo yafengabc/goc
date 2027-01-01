@@ -82,6 +82,46 @@ func findDefOp(fn *machine.Function, vreg int) machine.Op {
 	return machine.OpNop
 }
 
+func TestLowerRV32RepeatedTruncStaysSSA(t *testing.T) {
+	m := core.NewModule("trunc", core.RV32())
+	fn, err := m.NewFunction("f", core.FuncOf(core.I32, []*core.Type{core.I32, core.I32}, false), []string{"a", "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	x := b.Trunc(fn.Params[0], core.I8)
+	y := b.Trunc(fn.Params[1], core.I8)
+	ex := b.ZExt(x, core.I32)
+	ey := b.ZExt(y, core.I32)
+	b.Ret(b.Add(ex, ey))
+	if err := m.Verify(); err != nil {
+		t.Fatalf("core verify: %v", err)
+	}
+	mir, err := LowerModule(m)
+	if err != nil {
+		t.Fatalf("lower: %v", err)
+	}
+	if err := mir.Verify(); err != nil {
+		t.Fatalf("mir verify before CSE: %v", err)
+	}
+	machine.Optimize(mir.Functions[0])
+	if err := mir.Verify(); err != nil {
+		t.Fatalf("mir verify after CSE/Optimize (SSA broken?): %v\n%s", err, mir)
+	}
+	asm, err := EmitModule(mir)
+	if err != nil {
+		t.Fatalf("emit: %v", err)
+	}
+	got, err := RunAssembly(asm, "f", []uint32{300, 511}, 0)
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, asm)
+	}
+	// (300 & 0xff) + (511 & 0xff) = 44 + 255 = 299.
+	if got != 299 {
+		t.Fatalf("f(300,511) = %d, want 299\n%s", got, asm)
+	}
+}
+
 func TestLowerRV32CopyPropagation(t *testing.T) {
 	m := core.NewModule("copy", core.RV32())
 	fn, err := m.NewFunction("f", core.FuncOf(core.U32, []*core.Type{core.I32}, false), []string{"x"})

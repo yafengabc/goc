@@ -18,7 +18,20 @@ func newInstr(op machine.Op) *machine.Instr {
 	return &machine.Instr{Op: op, Dst: -1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1}
 }
 
+// LowerOptions controls MIR lowering behavior.
+type LowerOptions struct {
+	// Verify selects the verification performed on the lowered module.
+	// The package-level LowerModule wrapper defaults to machine.VerifyFull.
+	Verify machine.VerifyLevel
+}
+
+// LowerModule lowers with full verification (test/debug default).
 func LowerModule(m *core.Module) (*machine.Module, error) {
+	return LowerModuleWithOptions(m, LowerOptions{Verify: machine.VerifyFull})
+}
+
+// LowerModuleWithOptions lowers with explicit verification level.
+func LowerModuleWithOptions(m *core.Module, opts LowerOptions) (*machine.Module, error) {
 	if m == nil || m.Target == nil {
 		return nil, fmt.Errorf("riscv MIR: nil module or target")
 	}
@@ -50,7 +63,7 @@ func LowerModule(m *core.Module) (*machine.Module, error) {
 		return nil, fmt.Errorf("riscv MIR globals: %w", err)
 	}
 	out.Globals = globals
-	if err := out.Verify(); err != nil {
+	if err := out.VerifyLevel(opts.Verify); err != nil {
 		return nil, fmt.Errorf("riscv MIR verify: %w", err)
 	}
 	return out, nil

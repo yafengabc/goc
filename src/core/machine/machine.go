@@ -598,8 +598,49 @@ func (f *Function) Stats() Stats {
 	return s
 }
 
-// Verify performs basic structural checks on a machine function.
+// VerifyLevel selects how much verification a caller wants.
+//
+// VerifyOff skips verification entirely (production compilers can use this
+// once output is known-good or to avoid any verifier cost).
+// VerifyLight keeps cheap structural checks (block/terminator shape, vreg
+// indices, branch target bounds) and is the default for production CLI MIR
+// paths.
+// VerifyFull adds SSA single-definition, dominance, phi edge consistency,
+// OpInfo operand/result checks and symbol/call signature validation. It is
+// used by unit tests, negative tests, mirtool -verify and an explicit debug/CI
+// switch.
+type VerifyLevel uint8
+
+const (
+	VerifyOff VerifyLevel = iota
+	VerifyLight
+	VerifyFull
+)
+
+// Verify performs full verification (light + strong SSA/symbol checks).
 func (m *Module) Verify() error {
+	return m.VerifyLevel(VerifyFull)
+}
+
+// VerifyLevel performs verification at the requested level.
+func (m *Module) VerifyLevel(level VerifyLevel) error {
+	switch level {
+	case VerifyOff:
+		return nil
+	case VerifyLight:
+		return m.verifyLight()
+	case VerifyFull:
+		if err := m.verifyLight(); err != nil {
+			return err
+		}
+		return m.verifyStrong()
+	default:
+		return fmt.Errorf("unknown machine verify level %d", level)
+	}
+}
+
+// verifyLight performs basic structural checks on a machine module.
+func (m *Module) verifyLight() error {
 	if m == nil {
 		return fmt.Errorf("nil machine module")
 	}
@@ -671,11 +712,20 @@ func (m *Module) Verify() error {
 					if in.True < 0 || in.True >= len(f.Blocks) || in.False < 0 || in.False >= len(f.Blocks) {
 						return fmt.Errorf("func @%s: bad condbr target", f.Name)
 					}
+				case OpSwitch:
+					if in.Default < 0 || in.Default >= len(f.Blocks) {
+						return fmt.Errorf("func @%s: bad switch default target %d", f.Name, in.Default)
+					}
+					for _, c := range in.Cases {
+						if c.Dest < 0 || c.Dest >= len(f.Blocks) {
+							return fmt.Errorf("func @%s: bad switch case target %d", f.Name, c.Dest)
+						}
+					}
 				}
 			}
 		}
 	}
-	return m.verifyStrong()
+	return nil
 }
 
 // SortedOps is a deterministic helper for debug/stat printing.

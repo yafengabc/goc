@@ -896,15 +896,42 @@ func emitByteRange(b *strings.Builder, data []byte) {
 // runs register allocation, phi elimination and frame layout, and returns
 // GNU-style RV32IM assembly text for the non-external functions and globals.
 // The module is mutated by allocation (spill code, removed phis).
+// EmitOptions controls RV32 emission behavior.
+type EmitOptions struct {
+	// Verify selects pre-emission verification. EmitModule defaults to full.
+	Verify machine.VerifyLevel
+}
+
+// EmitModule emits RV32 assembly with full verification (test/debug default).
 func EmitModule(m *machine.Module) (string, error) {
+	return EmitModuleWithOptions(m, EmitOptions{Verify: machine.VerifyFull})
+}
+
+// EmitModuleWithOptions emits RV32 assembly with an explicit verify level.
+// Production callers can use machine.VerifyLight (default CLI) or VerifyOff;
+// tests and CI use VerifyFull.
+func EmitModuleWithOptions(m *machine.Module, opts EmitOptions) (string, error) {
 	if m == nil {
 		return "", fmt.Errorf("nil machine module")
 	}
 	if m.Info != nil && m.Info.WordBits != 0 && m.Info.WordBits != 32 {
 		return "", fmt.Errorf("RV32 emission requires a 32-bit target (got %s)", m.Info.Name)
 	}
-	if err := m.Verify(); err != nil {
+	if err := m.VerifyLevel(opts.Verify); err != nil {
 		return "", fmt.Errorf("RV32 emission pre-verify: %w", err)
+	}
+	// RV32 epilogues (save/restore/frame restore/ret) are longer than a branch,
+	// so share identical return blocks before allocation. Run this as a
+	// separate phase so full verification can check the transformed CFG.
+	for _, fn := range m.Functions {
+		if fn != nil && !fn.External {
+			machine.FoldSharedEpilogues(fn)
+		}
+	}
+	if opts.Verify == machine.VerifyFull {
+		if err := m.Verify(); err != nil {
+			return "", fmt.Errorf("RV32 emission post-epilogue verify: %w", err)
+		}
 	}
 	var out strings.Builder
 	wroteData := false
@@ -925,9 +952,6 @@ func EmitModule(m *machine.Module) (string, error) {
 		if fn == nil || fn.External {
 			continue
 		}
-		// RV32 epilogues (save/restore/frame restore/ret) are longer than a
-		// branch, so share identical return blocks before allocation.
-		machine.FoldSharedEpilogues(fn)
 		res, err := machine.AllocateRegisters(fn, rv32AllocSpec())
 		if err != nil {
 			return "", fmt.Errorf("RV32 regalloc @%s: %w", fn.Name, err)

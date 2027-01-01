@@ -492,7 +492,7 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 		if err := optimizeCoreForMIR(mod); err != nil {
 			return "", err
 		}
-		mir, err := riscv.LowerModule(mod)
+		mir, err := riscv.LowerModuleWithOptions(mod, riscv.LowerOptions{Verify: cfg.mirVerify})
 		if err != nil {
 			return "", fmt.Errorf("riscv MIR: %w", err)
 		}
@@ -502,7 +502,7 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 			}
 			machine.Optimize(fn)
 		}
-		text, err := riscv.EmitModule(mir)
+		text, err := riscv.EmitModuleWithOptions(mir, riscv.EmitOptions{Verify: cfg.mirVerify})
 		if err != nil {
 			return "", fmt.Errorf("riscv asm: %w", err)
 		}
@@ -523,7 +523,7 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 		if err := optimizeCoreForMIR(mod); err != nil {
 			return "", err
 		}
-		mir, err := riscv.LowerModule(mod)
+		mir, err := riscv.LowerModuleWithOptions(mod, riscv.LowerOptions{Verify: cfg.mirVerify})
 		if err != nil {
 			return "", fmt.Errorf("riscv MIR: %w", err)
 		}
@@ -539,7 +539,7 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 					fn.Name, before.Instrs, after.Instrs, before.Moves, after.Moves,
 					before.Phis, after.Phis, removed)
 			}
-			if err := mir.Verify(); err != nil {
+			if err := mir.VerifyLevel(cfg.mirVerify); err != nil {
 				return "", fmt.Errorf("riscv MIR verify after passes: %w", err)
 			}
 		}
@@ -565,7 +565,7 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 		if err := optimizeCoreForMIR(mod); err != nil {
 			return "", err
 		}
-		mir, err := amd64.LowerModule(mod)
+		mir, err := amd64.LowerModuleWithOptions(mod, amd64.LowerOptions{Verify: cfg.mirVerify})
 		if err != nil {
 			return "", fmt.Errorf("x64 MIR: %w", err)
 		}
@@ -581,7 +581,7 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 					fn.Name, before.Instrs, after.Instrs, before.Moves, after.Moves,
 					before.Phis, after.Phis, removed)
 			}
-			if err := mir.Verify(); err != nil {
+			if err := mir.VerifyLevel(cfg.mirVerify); err != nil {
 				return "", fmt.Errorf("x64 MIR verify after passes: %w", err)
 			}
 		}
@@ -894,16 +894,17 @@ type buildCfg struct {
 	// silently falling back, so a missing library is never mistaken for a
 	// successful build.
 	llvm           bool
-	dumpIR         bool // -dump-ir: keep the LLVM IR (and object) beside the output
-	coreIR         bool // -emit-core-ir: dump the new typed SSA core IR instead of codegen
-	emitRiscvMIR   bool // -emit-riscv-mir: lower for rv32 and dump MachineIR
-	emitRiscvAsm   bool // -emit-riscv-asm: lower, allocate and emit RV32 assembly text
-	riscvMIROpt    bool // -riscv-mir-opt: run MachineIR passes with stats
-	emitX64MIR     bool // -emit-x64-mir: lower for x64 and dump MachineIR
-	x64MIROpt      bool // -x64-mir-opt: run MachineIR passes with stats
-	coreX64        bool // -core-x64: use the new core IR + x64 backend (M2 initial)
-	coreNoPeephole bool // -core-no-peephole: disable final asm peephole (diagnostics)
-	rtdiag         bool // -rtdiag: compile-time diagnostic runtime (memory tracker)
+	dumpIR         bool                // -dump-ir: keep the LLVM IR (and object) beside the output
+	coreIR         bool                // -emit-core-ir: dump the new typed SSA core IR instead of codegen
+	emitRiscvMIR   bool                // -emit-riscv-mir: lower for rv32 and dump MachineIR
+	emitRiscvAsm   bool                // -emit-riscv-asm: lower, allocate and emit RV32 assembly text
+	riscvMIROpt    bool                // -riscv-mir-opt: run MachineIR passes with stats
+	emitX64MIR     bool                // -emit-x64-mir: lower for x64 and dump MachineIR
+	x64MIROpt      bool                // -x64-mir-opt: run MachineIR passes with stats
+	mirVerify      machine.VerifyLevel // -mir-verify=off|light|full (production CLI default: light)
+	coreX64        bool                // -core-x64: use the new core IR + x64 backend (M2 initial)
+	coreNoPeephole bool                // -core-no-peephole: disable final asm peephole (diagnostics)
+	rtdiag         bool                // -rtdiag: compile-time diagnostic runtime (memory tracker)
 	outFile        string
 	defines        []string
 	incDirs        []string
@@ -953,7 +954,7 @@ func parseArgs(args []string) (buildCfg, bool) {
 	// so the two paths were the same path. Now -c stops after the object and
 	// this goes on to link it, and one name for both silently turns every
 	// plain `goc hello.c` into an object-file build.
-	cfg := buildCfg{mode: "link"}
+	cfg := buildCfg{mode: "link", mirVerify: machine.VerifyLight}
 	self := filepath.Base(os.Args[0])
 	isCC := self == "cc" || self == "cc.exe" || strings.HasPrefix(self, "cc.")
 
@@ -1045,6 +1046,26 @@ func parseArgs(args []string) (buildCfg, bool) {
 		}
 		if arg == "-emit-riscv-asm" || arg == "--emit-riscv-asm" {
 			cfg.emitRiscvAsm = true
+			continue
+		}
+		if arg == "-mir-verify" || strings.HasPrefix(arg, "-mir-verify=") {
+			val := ""
+			if eq := strings.IndexByte(arg, '='); eq >= 0 {
+				val = arg[eq+1:]
+			} else {
+				val = takeVal("")
+			}
+			switch val {
+			case "off", "none", "0":
+				cfg.mirVerify = machine.VerifyOff
+			case "light", "basic", "1":
+				cfg.mirVerify = machine.VerifyLight
+			case "full", "strong", "2":
+				cfg.mirVerify = machine.VerifyFull
+			default:
+				fmt.Fprintf(os.Stderr, "goc: bad -mir-verify level %q (want off|light|full)\n", val)
+				os.Exit(1)
+			}
 			continue
 		}
 		if arg == "-emit-x64-mir" || arg == "--emit-x64-mir" {
