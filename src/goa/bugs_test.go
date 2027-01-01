@@ -85,6 +85,28 @@ func TestArithMemRegAndImulMem(t *testing.T) {
 	}
 }
 
+// TestPackedMoveStoreOpcodes pins the store direction of the aligned/unaligned
+// 128-bit moves: mem,xmm must use the store opcode (7F for movdqa/movdqu, 29
+// for movaps/movapd), not the load opcode 6F/28.
+func TestPackedMoveStoreOpcodes(t *testing.T) {
+	cases := []struct {
+		line string
+		want []byte
+	}{
+		{"movdqa [rbp-16], xmm6", []byte{0x66, 0x0F, 0x7F, 0x75, 0xF0}},
+		{"movdqa xmm6, [rbp-16]", []byte{0x66, 0x0F, 0x6F, 0x75, 0xF0}},
+		{"movdqu [rcx], xmm1", []byte{0xF3, 0x0F, 0x7F, 0x09}},
+		{"movdqu xmm1, [rcx]", []byte{0xF3, 0x0F, 0x6F, 0x09}},
+		{"movaps [rax], xmm0", []byte{0x0F, 0x29, 0x00}},
+		{"movapd [rax], xmm0", []byte{0x66, 0x0F, 0x29, 0x00}},
+	}
+	for _, c := range cases {
+		if got := encAsm(t, c.line); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s = %v, want %v", c.line, got, c.want)
+		}
+	}
+}
+
 // TestBTRipImmFixupHasRipAdj pins the emitOpRM RIP fixup: for a RIP-relative
 // rm with an instruction trailer ("bt [rip+sym], imm8"), the trailer lands
 // AFTER the disp32, so the fixup must record ripAdj=1 -- otherwise the rel32

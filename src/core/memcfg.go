@@ -199,6 +199,12 @@ func runCFGMemoryOpt(fn *Function, repl map[*Value]*Value, resolve func(*Value) 
 	if len(keys) == 0 {
 		return false
 	}
+	// The cross-block dataflow allocates per-block state maps and can become
+	// quadratic on the large functions pulled in from goclib; forwarding is a
+	// pure optimisation, so skip it for functions beyond this size.
+	if len(fn.Blocks) > 48 || len(keys) > 24 {
+		return false
+	}
 	cfg := BuildCFG(fn)
 	n := len(fn.Blocks)
 	bidx := map[*Block]int{}

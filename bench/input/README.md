@@ -26,7 +26,7 @@ whole benchmark:
 | case | .text clang | .text core | speed clang | speed core | core/clang speed |
 |---|---:|---:|---:|---:|---:|
 | array_sum | 160 | 450 | 186 ms | 88 ms | 0.47x |
-| sort_input | 608 | 270 | 162 ms | 186 ms | 1.15x |
+| sort_input | 608 | 274 | 162 ms | 186 ms | 1.15x |
 | calls_input | 128 | 125 | 240 ms | 370 ms | 1.54x |
 
 `array_sum` still vectorizes both runtime-bound loops with SSE2 (4-wide i32

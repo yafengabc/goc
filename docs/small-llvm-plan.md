@@ -1057,6 +1057,40 @@ __goc_iat_thunk_GetCurrentProcessId:
     sort_input 的 64 次求和循环是关键常量 <128，按启发式保持标量，体积/速度
     与标量基线一致。后续可继续扩展多指针点积/双 load 循环并评估代码体积。
 
+## core-x64 goclib / 黄金用例补全
+
+- 新增 `src/goc/corelib.go`：`-core-x64` 通过 `GenCoreModuleUnitWithLibrary`
+  把 goclib 中从用户程序可达的函数（包括传递调用的库函数）、全局对象和原型
+  并入 core 模块；原型合并保留 Win32 导入的 DLL 名，避免用户头文件里缺少
+  inline DLL 信息时无法解析导入。沿用旧的 `SpecializePrintfCall` 常量格式特化
+  （纯文本走 `fwrite`，简单 `%d/%s/%f` 走 `printf_lite`/`printf_lite_f`），
+  避免一个 `printf` 把整套浮点格式机拖入模块。需要退出语义（`atexit`/
+  `stdout`/`stderr`）时拉入 goclib `exit`，core x64 `_start` 改为调用
+  `exit(main())`；`PruneUnreachableFunctions` 将 `exit` 作为根保活。
+- core 前端补齐：`_Bool` 赋值/常量/自增自减归一化；枚举常量在表达式与静态
+  初始化中的解析；移位表达式结果类型按左操作数提升（修复 `__ckd_oflow_signed`
+  的算术/逻辑右移错误）；非变参函数通过 `va_list` 参数使用 `va_arg`；全局
+  数组 brace 初始化支持结构体数组并按需回退 `constAggregateInit`；`(void)`
+  强转、块作用域变量遮蔽、非 void 函数 fallthrough 的零返回兜底；可变参数
+  调用与字符串/64 位字面量宽度修正。
+- core 优化/后端修复（由黄金用例暴露）：GVN 不再沿支配树转发跨块 load（仅做
+  基本块内 load CSE，跨块 must-available 由 `runCFGMemoryOpt` 负责），避免
+  循环/分支存储后的陈旧值；`runCFGMemoryOpt` 对超大函数跳过；Dominators 改为
+  按块序 bitset 迭代（`scope` 的 Simplify 29s→0.4s）；对 >400 值或 >64 块
+  的大型 goclib 函数退化为全栈槽分配、peephole 跳过 >500 行函数，避免图着色/
+  正则扫描拖慢编译。
+- `goa` 修复 packed move 存储方向编码：`movdqa/movdqu [mem],xmm` 使用 7F，
+  `movaps/movapd [mem],xmm` 使用 29（此前误编码成 load，导致 XMM callee-saved
+  保存失效）；core x64 标量 alloca 槽按 8 字节布局（匹配旧 goc 的内联汇编/
+  int 存指针前提）；i32→ptr 转换对直接来自 `PtrToInt` 的 SSA 值保留完整指针
+  位（兼容 `goclib2` 的 `int s = "..."` 旧式写法）。
+- 验证：全部 Go 模块测试通过；旧原生路径黄金用例 82 例 × `-O0/-O1/-Os`
+  共 246/246 通过；`-core-x64` 黄金用例 80/82 通过（`bitint` 的 `_BitInt`
+  大整数 lowering 与 `vla_loop` 的 VLA 仍是明确的未实现错误，编译阶段拒绝，
+  其余 80 例输出逐字节一致、退出码正确，编译/运行无超时）。当前 benchmark
+  `.text`：toscc 总 1620 B（比 clang 2720 B 小约 40.4%），input
+  array_sum/sort_input/calls_input 450/274/125 B。
+
 ## 9. 风险与控制
 
 - 最大风险是范围膨胀：每加一种 C 扩展/目标前先评估是否必须进入核心，优先做 goc/TinyOS

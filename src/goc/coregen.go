@@ -42,6 +42,8 @@ type coreGen struct {
 	linux         bool
 	dllWrappers   map[*core.Function]*core.Function
 	dllWrapperSeq int
+	userFuncs     map[string]bool
+	userVarNames  map[string]bool
 }
 
 type funcGen struct {
@@ -66,8 +68,32 @@ func GenCoreModule(prog *frontend.Program, linux bool) (*core.Module, error) {
 // give file-local/static symbols link-unique names when objects from several
 // units are linked together. An empty unit keeps source-level names.
 func GenCoreModuleUnit(prog *frontend.Program, linux bool, unit string) (*core.Module, error) {
+	return genCoreModuleUnit(prog, linux, unit, false)
+}
+
+// GenCoreModuleUnitWithLibrary is GenCoreModuleUnit plus the reachable subset
+// of the goclib C library (used by the -core-x64 driver).
+func GenCoreModuleUnitWithLibrary(prog *frontend.Program, linux bool, unit string) (*core.Module, error) {
+	return genCoreModuleUnit(prog, linux, unit, true)
+}
+
+func genCoreModuleUnit(prog *frontend.Program, linux bool, unit string, withLibrary bool) (*core.Module, error) {
 	if prog == nil {
 		return nil, fmt.Errorf("nil program")
+	}
+	userFuncs := map[string]bool{}
+	for _, f := range prog.Funcs {
+		if f != nil {
+			userFuncs[f.Name] = true
+		}
+	}
+	userVarNames := collectCoreVarNames(prog)
+	if withLibrary {
+		merged, err := attachCoreLibrary(prog, linux)
+		if err != nil {
+			return nil, err
+		}
+		prog = merged
 	}
 	ti := core.X86_64Windows()
 	if linux {
@@ -78,17 +104,19 @@ func GenCoreModuleUnit(prog *frontend.Program, linux bool, unit string) (*core.M
 		unitPrefix = asmIdent(unit)
 	}
 	cg := &coreGen{
-		prog:        prog,
-		mod:         core.NewModule("goc", ti),
-		ti:          ti,
-		funcs:       map[string]*core.Function{},
-		protos:      map[string]*frontend.FuncDecl{},
-		globals:     map[string]*core.Global{},
-		globalTyp:   map[string]*frontend.Type{},
-		stringLits:  map[string]*core.Global{},
-		unitPrefix:  unitPrefix,
-		linux:       linux,
-		dllWrappers: map[*core.Function]*core.Function{},
+		prog:         prog,
+		mod:          core.NewModule("goc", ti),
+		ti:           ti,
+		funcs:        map[string]*core.Function{},
+		protos:       map[string]*frontend.FuncDecl{},
+		globals:      map[string]*core.Global{},
+		globalTyp:    map[string]*frontend.Type{},
+		stringLits:   map[string]*core.Global{},
+		unitPrefix:   unitPrefix,
+		linux:        linux,
+		dllWrappers:  map[*core.Function]*core.Function{},
+		userFuncs:    userFuncs,
+		userVarNames: userVarNames,
 	}
 	for _, p := range prog.Prototypes {
 		if p != nil && p.Name != "" {
@@ -668,11 +696,19 @@ func (cg *coreGen) addGlobal(g *frontend.DeclStmt) error {
 					return fmt.Errorf("global @%s: array initializer must use braces or a string literal in core IR M1", g.Name)
 				}
 				vals, err := cg.constArrayBraceInit(g.Typ, bi)
-				if err != nil {
-					return fmt.Errorf("global @%s initializer: %w", g.Name, err)
-				}
-				if arrayInitHasValue(vals) {
-					cg.globals[g.Name].InitElems = vals
+				if err == nil {
+					if arrayInitHasValue(vals) {
+						cg.globals[g.Name].InitElems = vals
+					}
+				} else {
+					// Arrays of aggregate elements (and nested rows that embed
+					// string literals) are laid out directly as raw bytes.
+					raw, relocs, aerr := cg.constAggregateInit(g.Typ, bi)
+					if aerr != nil {
+						return fmt.Errorf("global @%s initializer: %w", g.Name, aerr)
+					}
+					cg.globals[g.Name].InitBytes = raw
+					cg.globals[g.Name].InitPtrs = relocs
 				}
 			}
 		} else if g.Typ.Kind == frontend.KStruct || g.Typ.Kind == frontend.KUnion {
@@ -1299,6 +1335,14 @@ func (cg *coreGen) constInit(e frontend.Expr, ct *core.Type) (*core.Value, error
 	if e == nil {
 		return nil, nil
 	}
+	if ct.IsInt() {
+		if n, ok := constIntExpr(e); ok {
+			if ct.Bits == 1 && n != 0 {
+				n = 1
+			}
+			return &core.Value{Kind: core.VConstInt, Type: ct, Int: n}, nil
+		}
+	}
 	// Object-pointer constants (array decay, &global[i]..., pointer arithmetic)
 	// are handled before scalars; function pointers keep their dedicated paths
 	// below so their VFunc representation is preserved.
@@ -1478,7 +1522,27 @@ func (fg *funcGen) finishFunction() error {
 		fg.b.Ret(nil)
 		return nil
 	}
-	return fmt.Errorf("control reaches end of non-void function")
+	// Reaching the end of a non-void function is undefined behaviour in C.
+	// Emit a defined zero return for scalar results (goc's historical
+	// fallback) so unreachable fallthroughs after a constant-true loop do not
+	// prevent otherwise valid programs from lowering; aggregate returns still
+	// need an explicit return because there is no scalar zero carrier.
+	ct, err := fg.cg.convertType(fg.fd.Ret)
+	if err != nil {
+		return err
+	}
+	fg.b.SetBlock(fg.cur)
+	switch {
+	case ct.IsInt():
+		fg.b.Ret(fg.b.ConstInt(0, ct))
+	case ct.IsFloat():
+		fg.b.Ret(fg.b.ConstFloat(0, ct))
+	case ct.IsPtr():
+		fg.b.Ret(fg.b.ConstNull(ct))
+	default:
+		return fmt.Errorf("control reaches end of non-void function")
+	}
+	return nil
 }
 
 // startDeadBlock materializes an unreachable block for code that follows a

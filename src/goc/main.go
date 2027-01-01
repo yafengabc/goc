@@ -459,7 +459,7 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 		return "", nil
 	}
 	if cfg.coreX64 {
-		mod, err := GenCoreModuleUnit(prog, cfg.linux, coreUnit)
+		mod, err := GenCoreModuleUnitWithLibrary(prog, cfg.linux, coreUnit)
 		if err != nil {
 			return "", fmt.Errorf("core IR: %w", err)
 		}

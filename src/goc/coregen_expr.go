@@ -3,6 +3,7 @@ package compiler
 import (
 	"fmt"
 
+	"goc/common"
 	"goc/core"
 	"goc/frontend"
 )
@@ -96,6 +97,9 @@ func (fg *funcGen) typeOf(e frontend.Expr) (*frontend.Type, error) {
 		if fd := fg.cg.funcDeclFor(x.Name); fd != nil {
 			return frontend.PtrType(funcDeclFrontendType(fd)), nil
 		}
+		if _, ok := frontend.EnumConsts[x.Name]; ok {
+			return frontend.IntType(), nil
+		}
 		return nil, fmt.Errorf("unknown identifier %q", x.Name)
 	case *frontend.Unary:
 		t, err := fg.typeOf(x.E)
@@ -143,7 +147,12 @@ func (fg *funcGen) typeOf(e frontend.Expr) (*frontend.Type, error) {
 			return commonFrontendArith(ld, rd)
 		case "*", "/":
 			return commonFrontendArith(lt, rt)
-		case "%", "&", "|", "^", "<<", ">>":
+		case "<<", ">>":
+			// The shift result type comes from the promoted left operand
+			// only; the right operand does not take part in the usual
+			// arithmetic conversions.
+			return integerPromote(decayType(lt)), nil
+		case "%", "&", "|", "^":
 			return commonFrontendInt(decayType(lt), decayType(rt))
 		}
 		return nil, fmt.Errorf("unsupported binary operator %q", x.Op)
@@ -259,7 +268,7 @@ func numLitType(x *frontend.NumLit) *frontend.Type {
 		return &frontend.Type{Kind: frontend.KBitInt, Bits: x.BigBits, Signed: x.BigSigned}
 	}
 	w := 4
-	if x.Long || x.LongLong {
+	if x.Long || x.LongLong || x.Val > 0x7fffffff || x.Val < -0x80000000 {
 		w = 8
 	}
 	return &frontend.Type{Kind: frontend.KInt, Width: w, Signed: !x.Unsig}
@@ -326,6 +335,9 @@ func (fg *funcGen) convertValue(v *core.Value, dst *core.Type) (*core.Value, err
 	}
 	if v.Type == nil {
 		return nil, fmt.Errorf("value %s has no type", v)
+	}
+	if dst.IsInt() && dst.Bits == 1 && (v.Type.IsInt() || v.Type.IsPtr() || v.Type.IsFloat()) {
+		return fg.toBool(v)
 	}
 	if v.Type.IsInt() && dst.IsInt() {
 		if dst.Bits < v.Type.Bits {
@@ -709,6 +721,9 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 			}
 			return v, frontend.PtrType(funcDeclFrontendType(fd)), nil
 		}
+		if v, ok := frontend.EnumConsts[x.Name]; ok {
+			return fg.b.ConstInt(v, core.I32), frontend.IntType(), nil
+		}
 		return nil, nil, fmt.Errorf("unknown identifier %q", x.Name)
 	case *frontend.Unary:
 		switch x.Op {
@@ -821,6 +836,9 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 		if err != nil {
 			return nil, nil, err
 		}
+		if x.Typ != nil && x.Typ.IsVoid() {
+			return nil, frontend.VoidType(), nil
+		}
 		ct, err := fg.cg.convertType(x.Typ)
 		if err != nil {
 			return nil, nil, err
@@ -913,6 +931,30 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 				nv = fg.b.GEP(old, idx)
 			} else {
 				nv = fg.b.GEP(old, fg.b.Sub(fg.b.ConstInt(0, core.I64), idx))
+			}
+			fg.b.Store(addr, nv, 0, false)
+			if x.Prefix {
+				return nv, typ, nil
+			}
+			return old, typ, nil
+		}
+		if ct.IsInt() && ct.Bits == 1 {
+			// _Bool increments/decrements promote to int first, then
+			// normalize back to 0/1 (1++ stays 1, not wrapping to 0).
+			old32, err := fg.convertValue(old, core.I32)
+			if err != nil {
+				return nil, nil, err
+			}
+			one32 := fg.b.ConstInt(1, core.I32)
+			var nv32 *core.Value
+			if x.Op == "++" {
+				nv32 = fg.b.Add(old32, one32)
+			} else {
+				nv32 = fg.b.Sub(old32, one32)
+			}
+			nv, err := fg.convertValue(nv32, ct)
+			if err != nil {
+				return nil, nil, err
 			}
 			fg.b.Store(addr, nv, 0, false)
 			if x.Prefix {
@@ -1212,9 +1254,20 @@ func (fg *funcGen) evalBinaryValues(op string, lv *core.Value, lt *frontend.Type
 	default:
 		return nil, nil, fmt.Errorf("unsupported binary operator %q", op)
 	}
-	common, err := commonFrontendInt(ldt, rdt)
-	if err != nil {
-		return nil, nil, err
+	var common *frontend.Type
+	var err error
+	if op == "<<" || op == ">>" {
+		// C 6.5.7: the result type is the promoted left operand; the right
+		// operand only supplies the shift count.
+		common = integerPromote(ldt)
+		if common == nil || common.Kind != frontend.KInt {
+			return nil, nil, fmt.Errorf("shift needs an integer left operand")
+		}
+	} else {
+		common, err = commonFrontendInt(ldt, rdt)
+		if err != nil {
+			return nil, nil, err
+		}
 	}
 	ct, err := fg.cg.convertType(common)
 	if err != nil {
@@ -1438,6 +1491,7 @@ func (fg *funcGen) evalLogical(x *frontend.Binary) (*core.Value, *frontend.Type,
 	if err != nil {
 		return nil, nil, err
 	}
+	rhsEnd := fg.cur
 	fg.b.Br(merge)
 	// Left-edge result is the short-circuit constant.
 	leftVal := fg.b.ConstInt(0, core.I1)
@@ -1447,7 +1501,7 @@ func (fg *funcGen) evalLogical(x *frontend.Binary) (*core.Value, *frontend.Type,
 	fg.useBlock(merge)
 	phi := fg.b.Phi(core.I1)
 	fg.b.AddIncoming(phi, leftBlock, leftVal)
-	fg.b.AddIncoming(phi, rhsBlock, rb)
+	fg.b.AddIncoming(phi, rhsEnd, rb)
 	res := fg.b.ZExt(phi.Result, core.I32)
 	return res, frontend.IntType(), nil
 }
@@ -1473,7 +1527,7 @@ func (fg *funcGen) evalCondExpr(x *frontend.CondExpr) (*core.Value, *frontend.Ty
 	if decayType(tt).Kind == frontend.KPtr || decayType(et).Kind == frontend.KPtr {
 		ft = decayType(tt)
 	} else {
-		ft, err = commonFrontendInt(tt, et)
+		ft, err = commonFrontendArith(tt, et)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -1585,6 +1639,15 @@ func (fg *funcGen) evalCall(x *frontend.Call) (*core.Value, *frontend.Type, erro
 		return fg.evalVaEnd(x)
 	case "va_copy":
 		return fg.evalVaCopy(x)
+	}
+	if (x.Name == "printf" || x.Name == "fprintf") && !fg.cg.userFuncs[x.Name] {
+		repl := common.SpecializePrintfCall(x, common.PrintfQueries{
+			UserDefines:   func(name string) bool { return fg.cg.userFuncs[name] },
+			ShadowedByVar: func(name string) bool { return fg.cg.userVarNames[name] },
+		})
+		if repl != nil {
+			return fg.evalCall(repl)
+		}
 	}
 	fn, err := fg.lookupFunction(x.Name)
 	if err != nil {
@@ -2037,9 +2100,6 @@ func (fg *funcGen) evalVaCopy(x *frontend.Call) (*core.Value, *frontend.Type, er
 func (fg *funcGen) evalVaArg(x *frontend.VaArgExpr) (*core.Value, *frontend.Type, error) {
 	if x == nil || x.Typ == nil {
 		return nil, nil, fmt.Errorf("va_arg has no target type")
-	}
-	if !fg.fd.Variadic {
-		return nil, nil, fmt.Errorf("va_arg used in a non-variadic function")
 	}
 	if x.Typ.Kind == frontend.KArr || x.Typ.Kind == frontend.KFunc || x.Typ.Kind == frontend.KVoid {
 		return nil, nil, fmt.Errorf("va_arg of type %s is not implemented", typeName(x.Typ))

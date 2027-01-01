@@ -240,7 +240,7 @@ func (fg *funcGen) bindSkippedLocalDecl(d *frontend.DeclStmt) error {
 	if d == nil || d.Storage == "extern" || (d.Name == "__func__" && d.Storage == "static") {
 		return nil
 	}
-	if old := fg.lookupVar(d.Name); old != nil {
+	if old := fg.scopes[len(fg.scopes)-1][d.Name]; old != nil {
 		return fmt.Errorf("duplicate local declaration %q", d.Name)
 	}
 	ct, err := fg.cg.convertType(d.Typ)
@@ -273,7 +273,7 @@ func (fg *funcGen) emitLocalDecl(d *frontend.DeclStmt) error {
 	if d.Name == "__func__" && d.Storage == "static" {
 		return nil
 	}
-	if old := fg.lookupVar(d.Name); old != nil {
+	if old := fg.scopes[len(fg.scopes)-1][d.Name]; old != nil {
 		return fmt.Errorf("duplicate local declaration %q", d.Name)
 	}
 	ct, err := fg.cg.convertType(d.Typ)

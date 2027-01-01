@@ -62,6 +62,15 @@ func peepholeCoreX64(asm string, m *core.Module) string {
 			for j < len(lines) && !isTopLevelBoundary(lines[j]) {
 				j++
 			}
+			// The peephole pass is linear-ish per function but scans every
+			// instruction with regexp matchers; skip very large functions
+			// (goclib's format engine) where startup cost dominates and code
+			// size is not the metric.
+			if j-i > 500 {
+				out = append(out, lines[i:j]...)
+				i = j
+				continue
+			}
 			region := append([]string(nil), lines[i:j]...)
 			region = peepholeFunc(region)
 			out = append(out, region...)

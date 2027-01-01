@@ -9,11 +9,13 @@ func PruneUnreachableFunctions(m *Module) int {
 	if m == nil {
 		return 0
 	}
-	var mainFn *Function
+	var mainFn, exitFn *Function
 	for _, fn := range m.Functions {
 		if fn != nil && fn.Name == "main" && !fn.External {
 			mainFn = fn
-			break
+		}
+		if fn != nil && fn.Name == "exit" && !fn.External {
+			exitFn = fn
 		}
 	}
 	if mainFn == nil {
@@ -50,6 +52,11 @@ func PruneUnreachableFunctions(m *Module) int {
 		}
 	}
 	mark(mainFn)
+	// The x64 entry stub may terminate through exit(); keep it (and its
+	// atexit/flush dependencies) when the module defines one.
+	if exitFn != nil {
+		mark(exitFn)
+	}
 	// Any function address stored in global data must stay alive.
 	for _, g := range m.Globals {
 		if g == nil {

@@ -102,6 +102,14 @@ func allocateCoreRegisters(fn *core.Function) *coreRegAllocResult {
 	if n == 0 {
 		return res
 	}
+	// Graph coloring over thousands of SSA values (e.g. the large goclib
+	// printf formatter) is quadratic and dominates compile time. Such
+	// functions are not size/speed critical, so leave their values in stack
+	// slots like the inline-asm path above; the backend handles slot-only
+	// allocation everywhere.
+	if n > 400 || len(fn.Blocks) > 64 {
+		return res
+	}
 
 	bidx := map[*core.Block]int{}
 	for i, b := range fn.Blocks {

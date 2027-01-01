@@ -50,6 +50,7 @@ type x64Gen struct {
 	hasMain      bool
 	needArgs     bool
 	entryActive  bool
+	hasExit      bool
 	// flagsLive is true while materialising select arms between the flag
 	// producer (cmp/test) and the cmov that consumes the flags. Operand loads
 	// in that window must not clobber flags (so zero constants use mov r32, 0
@@ -151,6 +152,9 @@ func EmitCoreX64WithOptions(m *core.Module, opts CoreX64Options) (string, error)
 			if len(fn.Params) > 0 {
 				g.needArgs = true
 			}
+		}
+		if fn != nil && !fn.External && fn.Name == "exit" {
+			g.hasExit = true
 		}
 	}
 	// A relocatable unit that defines main carries its own _start stub so the
@@ -320,7 +324,11 @@ func (g *x64Gen) emitEntry() {
 	}
 	g.out.WriteString("\tcall main\n")
 	g.out.WriteString("\tmov ecx, eax\n")
-	g.out.WriteString("\tcall ExitProcess\n\n")
+	if g.hasExit {
+		g.out.WriteString("\tcall exit\n\n")
+	} else {
+		g.out.WriteString("\tcall ExitProcess\n\n")
+	}
 }
 
 // emitEntryArgsHelper emits the Windows argc/argv builder called by _start
@@ -533,6 +541,12 @@ func (g *x64Gen) prepareFrame(fn *core.Function) error {
 			}
 			if size < 1 {
 				size = 1
+			}
+			// Scalar locals live in full 8-byte stack slots, matching the
+			// historical goc frame layout that inline assembly and pointer
+			// swaps rely on (an int slot must not overlap its neighbour).
+			if size < 8 && in.AllocType != nil && !in.AllocType.IsArray() && !in.AllocType.IsAggregate() {
+				size = 8
 			}
 			used = roundUpInt(used, align)
 			used += int(size)
@@ -2049,10 +2063,21 @@ func (g *x64Gen) applyIntCast(in *core.Instr, reg string) error {
 		return nil
 	case core.OpIntToPtr:
 		if srcT != nil && srcT.IsInt() && srcT.Bits == 32 {
-			if srcT.Signed {
-				fmt.Fprintf(&g.out, "\tmovsxd %s, %s\n", reg, gpr32Name(reg))
-			} else {
-				fmt.Fprintf(&g.out, "\tmov %s, %s\n", gpr32Name(reg), gpr32Name(reg))
+			// Legacy goc programs store pointers in `int` variables
+			// (int p = malloc(...); int s = "literal";). When the i32 value
+			// is directly a pointer-to-int conversion, preserve the full
+			// pointer bits instead of truncating them to 32 bits.
+			fromPtr := false
+			if in.Args != nil && len(in.Args) > 0 && in.Args[0] != nil && in.Args[0].Def != nil &&
+				in.Args[0].Def.Op == core.OpPtrToInt {
+				fromPtr = true
+			}
+			if !fromPtr {
+				if srcT.Signed {
+					fmt.Fprintf(&g.out, "\tmovsxd %s, %s\n", reg, gpr32Name(reg))
+				} else {
+					fmt.Fprintf(&g.out, "\tmov %s, %s\n", gpr32Name(reg), gpr32Name(reg))
+				}
 			}
 		}
 		return nil

@@ -112,18 +112,30 @@ func foldIntBinary(op Opcode, t *Type, a, b int64) (int64, bool) {
 	case OpXor:
 		raw = uint64(a) ^ uint64(b)
 	case OpShl:
-		if b < 0 || b >= int64(bits) {
+		if b < 0 {
 			return 0, false
+		}
+		if b >= int64(bits) {
+			return 0, true // matches goc's historical constant-shift result
 		}
 		raw = uint64(a) << uint(b)
 	case OpLShr:
-		if b < 0 || b >= int64(bits) {
+		if b < 0 {
 			return 0, false
+		}
+		if b >= int64(bits) {
+			return 0, true
 		}
 		raw = (uint64(a) & mask) >> uint(b)
 	case OpAShr:
-		if b < 0 || b >= int64(bits) {
+		if b < 0 {
 			return 0, false
+		}
+		if b >= int64(bits) {
+			if t.Signed && a < 0 {
+				return -1, true
+			}
+			return 0, true
 		}
 		raw = uint64(a >> uint(b))
 	case OpUDiv:
@@ -540,16 +552,18 @@ func runGVN(fn *Function, repl map[*Value]*Value, resolve func(*Value) *Value) b
 		}
 		children[idom] = append(children[idom], b)
 	}
-	var visit func(b *Block, parentExpr, parentLoads map[string]*Value)
-	visit = func(b *Block, parentExpr, parentLoads map[string]*Value) {
+	var visit func(b *Block, parentExpr map[string]*Value)
+	visit = func(b *Block, parentExpr map[string]*Value) {
 		avail := make(map[string]*Value, len(parentExpr))
 		for k, v := range parentExpr {
 			avail[k] = v
 		}
-		loads := make(map[string]*Value, len(parentLoads))
-		for k, v := range parentLoads {
-			loads[k] = v
-		}
+		// Loads are only value-numbered within one basic block. Carrying an
+		// available load down the dominator tree is unsound: a store in a
+		// dominated sibling (or a loop backedge) can reach the use without
+		// passing through that load. Cross-block must-available forwarding is
+		// handled by runCFGMemoryOpt with a real dataflow analysis.
+		loads := map[string]*Value{}
 		for _, in := range b.Instrs {
 			if in == nil {
 				continue
@@ -590,10 +604,10 @@ func runGVN(fn *Function, repl map[*Value]*Value, resolve func(*Value) *Value) b
 			avail[key] = in.Result
 		}
 		for _, child := range children[b] {
-			visit(child, avail, loads)
+			visit(child, avail)
 		}
 	}
-	visit(fn.Entry, map[string]*Value{}, map[string]*Value{})
+	visit(fn.Entry, map[string]*Value{})
 	return changed
 }
 

@@ -1925,6 +1925,39 @@ int main(void) {
 }`, int(want&255))
 }
 
+func TestCoreX64LibraryIntegration(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Win64 PE execution is Windows-only in this slice")
+	}
+	prog, err := parseCoreModule(t, `
+#include <string.h>
+int main(void) { return (int)strlen("hello"); }`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mod, err := GenCoreModuleUnitWithLibrary(prog, false, "libtest")
+	if err != nil {
+		t.Fatal(err)
+	}
+	asm, err := EmitCoreX64(mod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := assembleAndExitCode(t, asm); got != 5 {
+		t.Fatalf("strlen via goclib = %d, want 5", got)
+	}
+}
+
+func TestCoreX64BoolIncrementAndConstantShift(t *testing.T) {
+	coreRunExit(t, `
+int main(void) {
+    _Bool b = 1;
+    b++;
+    int s = 1 << 32;
+    return (b == 1 && s == 0) ? 42 : 1;
+}`, 42)
+}
+
 func TestCoreX64VectorizationOptGating(t *testing.T) {
 	src := `
 volatile int vn = 8;

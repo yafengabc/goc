@@ -1,15 +1,13 @@
 package core
 
+import "math/bits"
+
 // CFG holds unique predecessor/successor block lists for one function.
 type CFG struct {
 	Preds map[*Block][]*Block
 	Succs map[*Block][]*Block
 }
 
-// BuildCFG constructs the control-flow graph from block terminators. Duplicate
-// edges (for example a conditional branch whose two targets are the same) are
-// collapsed for dominance purposes; PHI verification still requires one
-// incoming value per unique predecessor.
 func BuildCFG(f *Function) *CFG {
 	cfg := &CFG{
 		Preds: make(map[*Block][]*Block),
@@ -37,7 +35,6 @@ func BuildCFG(f *Function) *CFG {
 	return cfg
 }
 
-// Reachable returns the blocks reachable from f.Entry in deterministic order.
 func (cfg *CFG) Reachable(entry *Block) map[*Block]bool {
 	seen := map[*Block]bool{}
 	if entry == nil {
@@ -58,20 +55,46 @@ func (cfg *CFG) Reachable(entry *Block) map[*Block]bool {
 	return seen
 }
 
-// DominatorTree holds the block dominator relation.
+// DominatorTree holds the block dominator relation. Dominator sets are kept as
+// bitsets indexed by f.Blocks order: constructing the tree is the hottest
+// operation in the fixed-point optimiser, and the old map[*Block]bool-per-block
+// representation spent most of its time in map allocation/rehashing.
 type DominatorTree struct {
-	Entry *Block
-	IDom  map[*Block]*Block
-	Dom   map[*Block]map[*Block]bool
-	CFG   *CFG
+	Entry  *Block
+	IDom   map[*Block]*Block
+	CFG    *CFG
+	blocks []*Block
+	index  map[*Block]int
+	reach  []bool
+	dom    [][]uint64
+}
+
+func (dt *DominatorTree) reachable(b *Block) bool {
+	if dt == nil || b == nil {
+		return false
+	}
+	i, ok := dt.index[b]
+	return ok && dt.reach[i]
+}
+
+func (dt *DominatorTree) hasDom(a, b *Block) bool {
+	if dt == nil || a == nil || b == nil {
+		return false
+	}
+	ai, ok := dt.index[a]
+	if !ok || !dt.reach[ai] {
+		return false
+	}
+	bi, ok := dt.index[b]
+	if !ok || !dt.reach[bi] {
+		return false
+	}
+	return dt.dom[bi][ai>>6]&(uint64(1)<<uint(ai&63)) != 0
 }
 
 // Dominates reports whether a dominates b (a block dominates itself).
 func (dt *DominatorTree) Dominates(a, b *Block) bool {
-	if dt == nil || a == nil || b == nil {
-		return false
-	}
-	return dt.Dom[b][a]
+	return dt.hasDom(a, b)
 }
 
 // DominanceFrontiers computes the dominance frontier of every reachable block.
@@ -93,12 +116,8 @@ func DominanceFrontiers(fn *Function, cfg *CFG, dt *DominatorTree) map[*Block][]
 		}
 		idom := dt.IDom[b]
 		for _, p := range cfg.Preds[b] {
-			if !dt.Dom[p][fn.Entry] && p != fn.Entry {
-				// unreachable predecessors are excluded by verifier; keep guard
-				// for passes running on temporarily unreachable IR.
-				if _, ok := dt.Dom[p]; !ok {
-					continue
-				}
+			if !dt.reachable(p) {
+				continue
 			}
 			runner := p
 			for runner != nil && runner != idom {
@@ -110,91 +129,119 @@ func DominanceFrontiers(fn *Function, cfg *CFG, dt *DominatorTree) map[*Block][]
 	return df
 }
 
-// Dominators computes block dominators for all reachable blocks using the
-// classic iterative dataflow algorithm. Unreachable blocks are not inserted
-// (the verifier rejects them first).
+// Dominators computes block dominators for all reachable blocks using a
+// bitset iterative dataflow algorithm.
 func Dominators(f *Function, cfg *CFG) *DominatorTree {
-	dt := &DominatorTree{Entry: f.Entry, IDom: map[*Block]*Block{}, Dom: map[*Block]map[*Block]bool{}, CFG: cfg}
+	n := len(f.Blocks)
+	dt := &DominatorTree{
+		Entry:  f.Entry,
+		IDom:   map[*Block]*Block{},
+		CFG:    cfg,
+		blocks: f.Blocks,
+		index:  make(map[*Block]int, n),
+		reach:  make([]bool, n),
+		dom:    make([][]uint64, n),
+	}
+	for i, b := range f.Blocks {
+		dt.index[b] = i
+	}
 	reach := cfg.Reachable(f.Entry)
-	all := reach
-	for _, b := range f.Blocks {
-		if !reach[b] {
+	for i, b := range f.Blocks {
+		dt.reach[i] = reach[b]
+	}
+	words := (n + 63) / 64
+	if words == 0 {
+		return dt
+	}
+	all := make([]uint64, words)
+	for w := range all {
+		all[w] = ^uint64(0)
+	}
+	if n%64 != 0 {
+		all[words-1] = (uint64(1) << uint(n%64)) - 1
+	}
+	entryIdx := -1
+	if f.Entry != nil {
+		entryIdx = dt.index[f.Entry]
+	}
+	for i, b := range f.Blocks {
+		if !dt.reach[i] {
 			continue
 		}
 		if b == f.Entry {
-			dt.Dom[b] = map[*Block]bool{b: true}
+			m := make([]uint64, words)
+			m[i>>6] |= uint64(1) << uint(i&63)
+			dt.dom[i] = m
 		} else {
-			m := make(map[*Block]bool, len(all))
-			for x := range all {
-				m[x] = true
-			}
-			dt.Dom[b] = m
+			dt.dom[i] = append([]uint64(nil), all...)
 		}
 	}
 	changed := true
 	for changed {
 		changed = false
-		for _, b := range f.Blocks {
-			if b == f.Entry || !reach[b] {
+		for i, b := range f.Blocks {
+			if i == entryIdx || !dt.reach[i] {
 				continue
 			}
 			preds := cfg.Preds[b]
-			if len(preds) == 0 {
-				continue
-			}
-			// New = {b} U intersection(Dom[p]) over reachable predecessors.
-			newSet := map[*Block]bool{b: true}
+			var newSet []uint64
 			first := true
 			for _, p := range preds {
-				if !reach[p] {
+				pi, ok := dt.index[p]
+				if !ok || !dt.reach[pi] {
 					continue
 				}
 				if first {
-					for x := range dt.Dom[p] {
-						newSet[x] = true
-					}
+					newSet = append([]uint64(nil), dt.dom[pi]...)
 					first = false
 					continue
 				}
-				for x := range newSet {
-					if x != b && !dt.Dom[p][x] {
-						delete(newSet, x)
-					}
+				for w := range newSet {
+					newSet[w] &= dt.dom[pi][w]
 				}
 			}
-			old := dt.Dom[b]
+			if newSet == nil {
+				continue
+			}
+			newSet[i>>6] |= uint64(1) << uint(i&63)
+			old := dt.dom[i]
 			if len(old) != len(newSet) {
 				changed = true
 			} else {
-				for x := range newSet {
-					if !old[x] {
+				for w := range newSet {
+					if old[w] != newSet[w] {
 						changed = true
 						break
 					}
 				}
 			}
 			if changed {
-				dt.Dom[b] = newSet
+				dt.dom[i] = newSet
 			}
 		}
 	}
-	// Immediate dominator: strict dominator closest to b (dominated by all
-	// other strict dominators).
-	for _, b := range f.Blocks {
-		if b == f.Entry || !reach[b] {
+	// Immediate dominator: the strict dominator with the largest dominator
+	// set (the deepest strict dominator on the chain).
+	for i, b := range f.Blocks {
+		if i == entryIdx || !dt.reach[i] {
 			continue
 		}
 		var best *Block
-		for d := range dt.Dom[b] {
-			if d == b {
+		bestCount := -1
+		m := dt.dom[i]
+		for j, d := range f.Blocks {
+			if j == i || !dt.reach[j] {
 				continue
 			}
-			if best == nil {
-				best = d
+			if m[j>>6]&(uint64(1)<<uint(j&63)) == 0 {
 				continue
 			}
-			// If best dominates d, d is closer to b than best.
-			if dt.Dom[d][best] {
+			cnt := 0
+			for _, w := range dt.dom[j] {
+				cnt += bits.OnesCount64(w)
+			}
+			if cnt > bestCount {
+				bestCount = cnt
 				best = d
 			}
 		}

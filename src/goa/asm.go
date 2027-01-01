@@ -3616,11 +3616,20 @@ func (a *Assembler) encodeSSE(mnem string, ops []Operand, ln string) error {
 		xmmOp, other = ops[1], ops[0]
 	}
 	op := spec.op
-	if spec.sdx && xmmOp != ops[0] {
-		if mnem == "movdqu" {
-			op = 0x7F // F3 0F 7F /r store
-		} else {
-			op |= 1 // movsd/movss store form: xmm is the source, mem is the dest
+	if xmmOp != ops[0] {
+		// Store form: the XMM register is the source and memory is the
+		// destination. Legacy movsd/movss select it with opcode+1; the
+		// packed moves use a distinct 7F/29 store opcode instead of the
+		// 6F/28 load opcode.
+		switch mnem {
+		case "movdqu", "movdqa":
+			op = 0x7F
+		case "movaps", "movapd":
+			op = 0x29
+		default:
+			if spec.sdx {
+				op |= 1
+			}
 		}
 	}
 
