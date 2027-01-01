@@ -213,6 +213,8 @@ Core SSA IR → RIR8/V2 lowering/合法化 → RIR8/V2 bytecode IR（CFG/虚拟�
 
 目的：现有验证强在结构 verifier、单测和 golden，弱在语义差分、错误注入/模糊测试、ABI/对象互操作和工具可观测性。借鉴 LLVM 的 verifier/fuzz/ABI 测试思路，但不复制完整 lit/DWARF/sanitizer 生态。
 
+> **实现状态（首轮已落地）**：`src/core/interp` 已提供独立于目标 lowering 的 Core IR 参考解释器（整数/指针/f32/f64、聚合体 load/store/GEP、全局 `Init/InitElems/InitBytes/InitPtrs`、函数地址/间接调用/递归、phi/switch/select、8 字节槽 varargs、host 外部函数、步数/调用深度/栈上限）；`src/goc/interp_diff_test.go` 已用 RV32 解释器与 Windows x64 原生执行对拍整数/循环/全局初始化/函数指针/递归/switch/varargs/浮点/聚合/位域语料；`src/core/interp/passdiff_test.go` 已实现固定 seed 逐 pass 差分（`Simplify → PromoteAllocas → ScalarReplaceAllocas → InlineSimpleCalls → Simplify → LayoutBlocks → PruneUnreachableFunctions`），失配时保存 seed/反例 JSON 到 `testdata/diff_failures` 并由回灌测试重放。尚未覆盖：标准输出/外部数据符号/内存哨兵的跨目标自动比较（内存哨兵当前由解释器单测覆盖）、f128/inline asm 明确诊断不支持、随机语料目前限于 i32 纯函数/CFG/循环、`coregolden` 特性矩阵标注待补。详见 §8 第 12 条。
+
 1. **语义 oracle 与差分验证**
    - 增加 Core IR 参考解释器（独立于目标 lowering）；同一 Core IR 可由解释器、RV32 仓内解释器、x64 原生执行，对退出码/标准输出/全局初始化/内存哨兵做比较。
    - pass 级差分：固定 seed 的小语料/IR 生成和 pass 序列组合，逐 pass 对比优化前后解释执行结果；失败用例保存 seed/反例并回灌回归测试；`coregolden` 增加特性矩阵标注（整数/浮点/聚合/varargs/指针/循环/switch 等）。
@@ -420,3 +422,4 @@ Core SSA IR → RIR8/V2 lowering/合法化 → RIR8/V2 bytecode IR（CFG/虚拟�
    - 剩余：`amd64` MIR 目前只有 lowering，post-RA/frame/emitter 指标随 P2 x64 MIR RA/emitter 落地补；RIR8/V2 的 bytecode 指标随 P3 补；精确 `.text` 仍在对象/链接产物上统计，现有 `AsmTextBytes` 只是诊断口径。
 10. **P1.5/P1.6 验收通过后**：启动 P2 x64 MIR 的 flag 融合、XMM/浮点/varargs/聚合/重定位 parity 工作，并明确“发射汇编给现有 `goa`”的边界；peephole 按 §5.1 先迁共享 MIR 的 CFG/copy/栈槽清理，再迁 x64 目标 MIR 地址/访存模式，最后用 `-core-no-peephole` 归因并收缩文本 peephole。
 11. **P2 稳定后进入 P3（第三后端 RIR8/V2）**：新建 `src/core/rir8`，在 Core SSA IR 之后接独立 lowering → bytecode IR → verifier/局部优化 → bytecode image 链路；先跑通整数/指针和 >8 位类型合法化语料并用 RIR8/V2 VM 对拍 x64，再评估常量池/槽压缩/superinstruction 与后续 RIR64 方言；不经过原生 MachineIR 的物理 RA/帧布局/汇编对象层。
+12. **P1.6 语义 oracle 首轮（已落地）**：新增 `src/core/interp` Core IR 参考解释器，以及 `src/goc/interp_diff_test.go` 的 RV32/x64 跨目标对拍、`src/core/interp/passdiff_test.go` 的固定 seed 逐 pass 差分与 `testdata/diff_failures` 反例回灌。下一轮 P1.6 第 1 项收口：补 stdout/外部数据符号/内存哨兵跨目标比较、扩展随机 IR 生成器到聚合/浮点/varargs、`coregolden` 特性矩阵标注；随后继续 post-RA MachineVerifier/fuzz/ABI 互操作/统一 CLI/testmatrix。
