@@ -24,11 +24,13 @@ func (h *coreIntHeap) Pop() any {
 	return x
 }
 
-// x64 allocator register palettes. rax/rcx/rdx and xmm0-xmm5 are fixed scratch
-// / call-argument registers in corex64.go and are not allocated. r8-r11 are
+// x64 allocator register palettes. rax/rcx/rdx and xmm0-xmm3/xmm5 are fixed
+// scratch / call-argument registers in corex64.go and are not allocated. r8-r11
+// (and xmm4, which corex64 only uses while setting up call stack arguments) are
 // caller-saved: they are available to values that do not live across a call;
-// values live across or used by a call are restricted to the nonvolatile
-// registers. rbx/rsi/rdi/r12-r15 and xmm6-xmm15 are nonvolatile under Win64 and
+// values live across a call are restricted to the nonvolatile registers, and
+// call-argument-only values use the narrower palettes below (call setup may
+// clobber r8/r9 and r10/xmm1-xmm3 as it loads later arguments). rbx/rsi/rdi/r12-r15 and xmm6-xmm15 are nonvolatile under Win64 and
 // are saved/restored by the prologue/epilogue only when used.
 var coreCallerGPR = []string{"r8", "r9", "r10", "r11"}
 var coreCalleeGPR = []string{"rbx", "rsi", "rdi", "r12", "r13", "r14", "r15"}
@@ -38,7 +40,29 @@ var coreGPRRegs = append(append([]string{}, coreCallerGPR...), coreCalleeGPR...)
 // register (r8/r9) before a later parameter has read that incoming register.
 // r10/r11 are not argument registers, so they remain usable for parameters.
 var coreParamGPRRegs = append([]string{"r10", "r11"}, coreCalleeGPR...)
-var coreXMMRegs = []string{"xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"}
+
+// Call argument values only need a register that call setup itself will not
+// clobber. r8/r9 receive later arguments and r10 holds an indirect target;
+// r11 is never touched while setting up arguments, so it joins the
+// callee-saved registers for call arguments (values live past the call are
+// handled separately by crossesCall).
+var coreArgGPRRegs = append([]string{"r11"}, coreCalleeGPR...)
+var coreDirectArgGPRRegs = append([]string{"r10", "r11"}, coreCalleeGPR...)
+
+var coreCallerXMM = []string{"xmm4"}
+var coreTempXMM = []string{"xmm1", "xmm2", "xmm3", "xmm4"}
+var coreCalleeXMM = []string{"xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15"}
+var coreXMMRegs = append(append([]string{}, coreTempXMM...), coreCalleeXMM...)
+var coreArgXMM = append(append([]string{}, coreCallerXMM...), coreCalleeXMM...)
+
+func coreIsCalleeXMM(r string) bool {
+	for _, c := range coreCalleeXMM {
+		if c == r {
+			return true
+		}
+	}
+	return false
+}
 
 type coreRegAllocResult struct {
 	color   map[*core.Value]string
@@ -75,11 +99,14 @@ const (
 // The implementation uses per-block bitsets and a bitset interference matrix,
 // so it scales to large functions (vfmt/tf128_fmt/double_to_hex) without
 // falling back to a hot-subset allocation.
-func allocateCoreRegisters(fn *core.Function) *coreRegAllocResult {
+func allocateCoreRegisters(fn *core.Function, skip map[*core.Value]coreRematAddr, extraXMM bool) *coreRegAllocResult {
 	res := &coreRegAllocResult{color: map[*core.Value]string{}}
 	if fn == nil {
 		return res
 	}
+	calleeGPR := coreCalleeGPR
+	allGPR := coreGPRRegs
+	paramGPR := coreParamGPRRegs
 	for _, b := range fn.Blocks {
 		if b == nil {
 			continue
@@ -97,6 +124,9 @@ func allocateCoreRegisters(fn *core.Function) *coreRegAllocResult {
 			continue
 		}
 		if v.Type == nil || v.Type.IsVoid() {
+			continue
+		}
+		if _, ok := skip[v]; ok {
 			continue
 		}
 		vals = append(vals, v)
@@ -337,6 +367,9 @@ func allocateCoreRegisters(fn *core.Function) *coreRegAllocResult {
 	// Those cannot use caller-saved colors; a call result itself is defined by
 	// the call and is not marked.
 	crossesCall := make([]bool, n)
+	callArgXMM := make([]bool, n)
+	callArgGPR := make([]bool, n)
+	callArgIndirect := make([]bool, n)
 	for bi, b := range fn.Blocks {
 		if b == nil {
 			continue
@@ -367,7 +400,18 @@ func allocateCoreRegisters(fn *core.Function) *coreRegAllocResult {
 					}
 				}
 				for _, id := range ops {
-					crossesCall[id] = true
+					// XMM argument values are not live across the call; they
+					// only need a register that call argument setup will not
+					// clobber (xmm4 or a callee-saved XMM, not xmm2/xmm3 which
+					// may hold later arguments' values).
+					if isXMM[id] {
+						callArgXMM[id] = true
+					} else {
+						callArgGPR[id] = true
+						if in.Indirect != nil {
+							callArgIndirect[id] = true
+						}
+					}
 				}
 			}
 			if in.Result != nil {
@@ -556,19 +600,31 @@ func allocateCoreRegisters(fn *core.Function) *coreRegAllocResult {
 
 	paletteFor := func(id int) []string {
 		if isXMM[id] {
+			if crossesCall[id] {
+				return coreCalleeXMM
+			}
+			if callArgXMM[id] || !extraXMM {
+				return coreArgXMM
+			}
 			return coreXMMRegs
 		}
 		if crossesCall[id] {
-			return coreCalleeGPR
+			return calleeGPR
+		}
+		if callArgGPR[id] {
+			if callArgIndirect[id] {
+				return coreArgGPRRegs
+			}
+			return coreDirectArgGPRRegs
 		}
 		if !fnVariadic && paramIDs[id] {
-			return coreParamGPRRegs
+			return paramGPR
 		}
-		return coreGPRRegs
+		return allGPR
 	}
 	colorBit := map[string]uint32{}
 	bitSeq := uint32(0)
-	for _, r := range coreGPRRegs {
+	for _, r := range allGPR {
 		colorBit[r] = uint32(1) << bitSeq
 		bitSeq++
 	}
@@ -717,7 +773,7 @@ func allocateCoreRegisters(fn *core.Function) *coreRegAllocResult {
 			usedG[c] = true
 		}
 	}
-	for _, r := range coreGPRRegs {
+	for _, r := range allGPR {
 		if usedG[r] {
 			res.usedGPR = append(res.usedGPR, r)
 		}

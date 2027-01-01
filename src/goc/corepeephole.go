@@ -609,12 +609,22 @@ func foldSharedEpilogues(lines []string) []string {
 		if strings.TrimSpace(lines[i]) != "ret" {
 			continue
 		}
-		if strings.TrimSpace(lines[i-1]) != "pop rbp" || strings.TrimSpace(lines[i-2]) != "mov rsp, rbp" {
-			continue
-		}
-		s := i - 2
-		for s > 1 && isTail(lines[s-1]) {
-			s--
+		var s int
+		if strings.TrimSpace(lines[i-1]) == "pop rbp" && strings.TrimSpace(lines[i-2]) == "mov rsp, rbp" {
+			s = i - 2
+			for s > 1 && isTail(lines[s-1]) {
+				s--
+			}
+		} else {
+			s = i
+			for s > 1 && isTail(lines[s-1]) {
+				s--
+			}
+			// Fold non-rbp epilogues (rsp-frame or frameless) only when the
+			// tail has at least two instructions before ret.
+			if i-s < 2 {
+				continue
+			}
 		}
 		key := strings.Join(lines[s:i+1], "\n")
 		groups[key] = append(groups[key], epiOcc{s, i + 1})
@@ -1410,6 +1420,12 @@ func matchPeephole(lines []string, i int, liveOut []uint32) (int, []string, bool
 	if remove, repl, ok := matchDeadMov(lines, i, liveOut); ok {
 		return remove, repl, ok
 	}
+	if remove, repl, ok := matchStackNoopStore(lines, i, liveOut); ok {
+		return remove, repl, ok
+	}
+	if remove, repl, ok := matchLoadRMWStore(lines, i, liveOut); ok {
+		return remove, repl, ok
+	}
 	if remove, repl, ok := matchStoreRunFold(lines, i, liveOut); ok {
 		return remove, repl, ok
 	}
@@ -2118,6 +2134,172 @@ func matchIncChain(lines []string, i int) (int, []string, bool) {
 }
 
 // mov A,B; op A,x; mov C,A  ->  op C,x (+ mov A,C when A remains live)
+// matchStackNoopStore removes a store that writes back the exact value just
+// loaded from the same spill slot:
+//
+//	mov R, [rbp-N]; <independent ops>; mov [rbp-N], R
+//
+// When the gap does not touch R or memory, the slot still holds the loaded
+// value, so the store is redundant. If R is also unused by the gap and dead
+// afterwards, the load goes away too.
+func matchStackNoopStore(lines []string, i int, liveOut []uint32) (int, []string, bool) {
+	if i+2 >= len(lines) {
+		return 0, nil, false
+	}
+	mn0, ops0, ok := splitInstr(lines[i])
+	if !ok || mn0 != "mov" || len(ops0) != 2 {
+		return 0, nil, false
+	}
+	r, ok := pureReg(ops0[0])
+	if !ok || r.bits != 64 || r.fam == "rsp" || r.fam == "rbp" {
+		return 0, nil, false
+	}
+	mem := strings.TrimSpace(ops0[1])
+	if !stackSlotRe.MatchString(mem) {
+		return 0, nil, false
+	}
+	used := false
+	limit := i + 5
+	if limit >= len(lines) {
+		limit = len(lines) - 1
+	}
+	for j := i + 1; j <= limit; j++ {
+		mn, ops, ok := splitInstr(lines[j])
+		if !ok {
+			return 0, nil, false
+		}
+		if strings.HasPrefix(mn, "j") || mn == "call" || mn == "ret" || mn == "push" || mn == "pop" {
+			return 0, nil, false
+		}
+		if mn == "mov" && len(ops) == 2 && strings.TrimSpace(ops[0]) == mem {
+			s, okS := pureReg(ops[1])
+			if !okS || s.fam != r.fam || s.bits != 64 {
+				return 0, nil, false
+			}
+			dead := deadAfter(liveOut, j, r.fam)
+			repl := make([]string, 0, j-i)
+			if !(dead && !used) {
+				repl = append(repl, lines[i])
+			}
+			repl = append(repl, lines[i+1:j]...)
+			return j - i + 1, repl, true
+		}
+		if strings.Contains(lines[j], "[") {
+			return 0, nil, false
+		}
+		mask := regMaskIn(lines[j])
+		if mask&regBit(r.fam) != 0 {
+			use, def := classifyInstr(mn, ops, lines[j])
+			if def&regBit(r.fam) != 0 {
+				return 0, nil, false
+			}
+			if use&regBit(r.fam) != 0 {
+				used = true
+			}
+		}
+	}
+	return 0, nil, false
+}
+
+// matchLoadRMWStore turns a spilled read-modify-write on a stack slot into a
+// single memory-destination instruction:
+//
+//	mov R, [rbp-N]; inc R; <independent ops>; mov [rbp-N], R
+//	-> inc qword [rbp-N]; <independent ops>
+//
+// The register R must be dead after the store, and the intervening
+// instructions must neither touch R nor access memory (so they cannot alias
+// the slot). This is common for loop-carried counters that live across calls
+// and only have a spill slot available.
+func matchLoadRMWStore(lines []string, i int, liveOut []uint32) (int, []string, bool) {
+	if i+2 >= len(lines) {
+		return 0, nil, false
+	}
+	mn0, ops0, ok := splitInstr(lines[i])
+	if !ok || mn0 != "mov" || len(ops0) != 2 {
+		return 0, nil, false
+	}
+	d, ok := pureReg(ops0[0])
+	if !ok || d.bits != 64 || d.fam == "rsp" || d.fam == "rbp" {
+		return 0, nil, false
+	}
+	mem := strings.TrimSpace(ops0[1])
+	if !stackSlotRe.MatchString(mem) {
+		return 0, nil, false
+	}
+	opIdx := -1
+	var opLine string
+	limit := i + 5
+	if limit >= len(lines) {
+		limit = len(lines) - 1
+	}
+	for j := i + 1; j <= limit; j++ {
+		mn, ops, ok := splitInstr(lines[j])
+		if !ok {
+			return 0, nil, false
+		}
+		if strings.HasPrefix(mn, "j") || mn == "call" || mn == "ret" || mn == "push" || mn == "pop" {
+			return 0, nil, false
+		}
+		if mn == "mov" && len(ops) == 2 && strings.TrimSpace(ops[0]) == mem {
+			s, okS := pureReg(ops[1])
+			if !okS || s.fam != d.fam || s.bits != 64 || opIdx < 0 {
+				return 0, nil, false
+			}
+			if !deadAfter(liveOut, j, d.fam) {
+				return 0, nil, false
+			}
+			repl := make([]string, 0, j-i-1)
+			for k := i + 1; k < j; k++ {
+				if k == opIdx {
+					repl = append(repl, opLine)
+				} else {
+					repl = append(repl, lines[k])
+				}
+			}
+			return j - i + 1, repl, true
+		}
+		if strings.Contains(lines[j], "[") {
+			return 0, nil, false
+		}
+		mask := regMaskIn(lines[j])
+		if mask&regBit(d.fam) != 0 {
+			if opIdx >= 0 {
+				return 0, nil, false
+			}
+			switch mn {
+			case "inc", "dec":
+				if len(ops) != 1 {
+					return 0, nil, false
+				}
+				t, okT := pureReg(ops[0])
+				if !okT || t.fam != d.fam || t.bits != 64 {
+					return 0, nil, false
+				}
+				opIdx = j
+				opLine = fmt.Sprintf("\t%s qword %s", mn, mem)
+			case "add", "sub":
+				if len(ops) != 2 {
+					return 0, nil, false
+				}
+				t, okT := pureReg(ops[0])
+				if !okT || t.fam != d.fam || t.bits != 64 {
+					return 0, nil, false
+				}
+				imm := strings.TrimSpace(ops[1])
+				if _, okImm := parseIntLiteral(imm); !okImm {
+					return 0, nil, false
+				}
+				opIdx = j
+				opLine = fmt.Sprintf("\t%s qword %s, %s", mn, mem, imm)
+			default:
+				return 0, nil, false
+			}
+		}
+	}
+	return 0, nil, false
+}
+
 func matchCopyOpCopy(lines []string, i int, liveOut []uint32) (int, []string, bool) {
 	if i+2 >= len(lines) {
 		return 0, nil, false

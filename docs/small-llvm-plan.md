@@ -1216,9 +1216,17 @@ __goc_iat_thunk_GetCurrentProcessId:
 - `src/goa/asm.go` / `api.go`：`AssembleSource`/`AssembleObject`/`AssembleWithObject` 启用 `autoRelax`，对同函数内以 `.` 开头的局部标签迭代尝试 rel8（`jmp` 5→2、`jcc` 6→2，最多 32 轮；只松弛同 section 局部标签，跨函数/全局符号保持 rel32）；低层 `NewAssembler().Assemble` 保持默认不启用，保留 `TestRel32Unaffected` 的显式 rel32 契约；新增 `src/goa/relax_test.go` 覆盖近跳转松弛、远跳转及全局目标保持 rel32。
 - 验证与结果：`src/goc` 全包测试通过（`go test -count=1 -timeout 20m .`，339.760s）、`src/goa`（含新增自动松弛单测）、`src/core`、`src/gocld` 全测通过；`tools/coregolden` 82/82 通过；临时构建的 `-core-x64` 编译器编译 `printf("%.2f\n", 3.25)` 输出 `3.25`，PE **19,968 B**、`.text` **18,850 B**（上一轮 opt26 为 PE 22,528 B/`.text` 21,320 B；clang `-Oz` 基线 PE 23,040 B/`.text` 11,168 B，当前 PE 小 3,072 B，`.text` 约为 clang 的 1.69×）。多文件 `a.c b.c` 直接编译与分别 `-c` 后链接均运行输出 `42 3.25`。
 
-## 9. 当前评估与下一步优先级（截至 95b1ef5）
+**实现记录（XMM/调用参数着色扩展、浮点比较分支融合与栈槽 RMW peephole）**：
 
-- **P0 大函数体积与代码密度（本轮已完成一轮）**：全函数 bitset 图着色（取消 600 热点上限）、全量 liveness peephole（共享 epilogue/分支体/分支集合、setcc/movsxd/自拷贝折叠等）、CFG 逃逸状态与跨块 load CSE、XMM 直接着色/位转换/浮点常量池/帧槽密度排序、goa 自动 rel8 短跳均已落地。`printf("%.2f")` 当前 PE 19,968 B / `.text` 18,850 B（clang `-Oz` 23,040 / 11,168）；下一批优先候选是 CFG 块布局 chain-cover、常量池/大整数与分支表优化，继续压缩 `vfmt`/`tf128_fmt`/`double_to_hex`，验收保持黄金 82/82、benchmark 不回退并观察大函数编译耗时。
+- `src/goc/coreregalloc.go`：把调用操作数从笼统的 `crossesCall` 拆出 `callArgXMM` / `callArgGPR` / `callArgIndirect`——真正活过调用的值仍只能用 callee-saved；仅作为调用实参的值使用更窄调色板：GPR 直调用 `r10+r11+callee`、间接调用 `r11+callee`（间接调用目标先装载到 r10，r8/r9 会被后续参数覆盖），XMM 为 `xmm4+callee`（xmm1-xmm3 会被后续浮点实参写入）。新增 `extraXMM` 参数：`-Oz`（`!g.vectorize`）下非跨调用值可用 xmm1-xmm4，默认/向量化开启时退回旧调色板以避免与 `vecx64.go` 的 xmm1-xmm4 向量 scratch 冲突。保留 remat 跳过（`skip` map）避免重复分配常量地址/浮点常量。
+- `src/goc/corex64.go`：`emitFCmp`/`emitFusedFCmpCondBr`/`emitFloatBinary` 的第二 scratch 从 xmm1 改为 xmm0/xmm5 组合，与 `moveToLoc` 的 xmm5 scratch 不重叠；新增 `fusedFCmpForTerm` 与 `emitFusedFCmpCondBr`，将相邻 FCmp+CondBr（单 use、谓词 Oeq/Eq/One/Ne/Olt/Ole/Ogt/Oge）直接降为 `ucomisd/ucomiss + jcc`，Oeq/One/Olt/Ole 显式 `jp false` 处理 NaN unordered，带 phi 时用局部 trampoline 完成 edge copies，不再物化 `setcc/setp/or/movzx/test`。保留 `-Oz` 对大函数帧槽密度排序与栈探测逻辑（r11 仅在 prologue 栈探测中使用，早于参数值装载）。
+- `src/goc/corepeephole.go`：`foldSharedEpilogues` 通用化，除 `mov rsp,rbp; pop rbp; ret` 外也折叠以 `pop`/`add rsp`/`movdqa [rbp...]` 结尾的多返回 epilogue（要求 ret 前至少两条 tail 指令），重复 epilogue 改为 `jmp .Lepi_<fn>`；新增 `matchLoadRMWStore` 将 `mov R,[rbp-N]; inc/dec/add/sub R,imm; <独立指令>; mov [rbp-N],R`（R 在 store 后死亡、间隙不碰 R/内存）折叠为内存目的操作，`matchStackNoopStore` 删除把刚读出的同一栈槽值原样写回的冗余 store（R 在间隙未改且死亡时连 load 一并删除）。
+- `src/goa/asm.go`：`fixupMem` 携带 `Fixup.addend` 保存 `memSymOff`，修复 `[rip+sym+off]` 表达式中 addend 丢失。
+- 验证与结果：`src/goa` 全测通过；`src/goc` 全包测试通过（`go test -count=1 -timeout 15m .`，383.132s；共享 epilogue 合并重复 `add rsp` 后把 `TestCoreX64FixedCallArea` 的旧断言 `adds>=3` 调整为 `subs==3 && adds>=2`，仍能捕获逐调用栈调整）；`printf("%.2f\n", 3.25)` 输出 `3.25`，对象 `.text` 0x48ff = **18,687 B**、PE **18,944 B**、指令 **5,019**（上一轮 95b1ef5 为 `.text` 18,850 B / PE 19,968 B / 指令约 5,100；clang `-Oz` 基线 `.text` 11,168 B，当前约 1.674×，PE 仍小于 clang 的 23,040 B）。rsp 帧释放 rbp 在叠加 FCmp 融合等改动后仍比 rbp 帧多约 56 B（`[rsp+disp8]` 的 SIB 编码抵消收益），已完整回退；只保留通用 epilogue 折叠。
+
+## 9. 当前评估与下一步优先级（95b1ef5 评估；最新快照见上条记录）
+
+- **P0 大函数体积与代码密度（本轮已完成一轮）**：全函数 bitset 图着色（取消 600 热点上限）、全量 liveness peephole（共享 epilogue/分支体/分支集合、setcc/movsxd/自拷贝折叠等）、CFG 逃逸状态与跨块 load CSE、XMM 直接着色/位转换/浮点常量池/帧槽密度排序、goa 自动 rel8 短跳均已落地。`printf("%.2f")` 当前最新为 PE 18,944 B / `.text` 18,687 B（95b1ef5 为 19,968 / 18,850；clang `-Oz` 23,040 / 11,168）；下一批优先候选是 CFG 块布局 chain-cover、常量池/大整数与分支表优化，继续压缩 `vfmt`/`tf128_fmt`/`double_to_hex`，验收保持黄金 82/82、benchmark 不回退并观察大函数编译耗时。
 - **P0 正确性测试补强**：增加差分/随机小 C 语料，覆盖指针 `++/--`、复合赋值、数组/结构体、函数指针、volatile/别名；在切换默认后端前作为门槛。
 - **P2 对象格式 COMDAT / 按需抽取**：链接期函数级 `.text` GC 与 `.rdata/.data` 顶层数据块回收已由 `gocld` 落地（见上文实现记录）；剩余 `goa` 分节/COMDAT 与库归档抽取工作量较大，仅在明确需要时再做。
 - **P1 `fib` / `calls_input` 性能（1.54x）**：这里不是尾递归/累加器模式，而是二叉自递归；优先降低每次调用开销（排查无用 callee-saved 保存/对齐、栈帧与调用区），再评估纯函数递推的定向迭代化。

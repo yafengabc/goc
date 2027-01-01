@@ -33,6 +33,7 @@ type x64Gen struct {
 	objOff       map[*core.Instr]int
 	useCount     map[*core.Value]int
 	regAlloc     *coreRegAllocResult
+	remat        map[*core.Value]coreRematAddr
 	saveSlots    map[string]int
 	savedGPRs    []string
 	pushRBPAlign bool
@@ -459,11 +460,149 @@ func roundUpInt(n, align int) int {
 	return (n + align - 1) / align * align
 }
 
+// coreRematKind identifies a cheap address value that the emitter can rebuild
+// on demand instead of keeping in a register or a spill slot.
+type coreRematKind uint8
+
+const (
+	coreRematFrame coreRematKind = iota + 1
+	coreRematGlobal
+)
+
+type coreRematAddr struct {
+	kind   coreRematKind
+	alloca *core.Instr // coreRematFrame: base alloca object
+	global *core.Global
+	offset int64 // byte offset from the alloca object / global base
+}
+
+// buildRematMap finds pointer values that are pure constant-offset addresses
+// of a stack alloca or a global. They never need a register or a frame slot:
+// memory operands fold them directly and other uses re-emit one lea. Functions
+// with inline assembly keep the historical materialised pointer slots.
+func (g *x64Gen) buildRematMap(fn *core.Function) map[*core.Value]coreRematAddr {
+	out := map[*core.Value]coreRematAddr{}
+	if fn == nil {
+		return out
+	}
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in != nil && in.Op == core.OpInlineAsm {
+				return out
+			}
+		}
+	}
+	resolved := map[*core.Value]coreRematAddr{}
+	failed := map[*core.Value]bool{}
+	visiting := map[*core.Value]bool{}
+	var resolve func(v *core.Value) (coreRematAddr, bool)
+	resolve = func(v *core.Value) (coreRematAddr, bool) {
+		if v == nil {
+			return coreRematAddr{}, false
+		}
+		if a, ok := resolved[v]; ok {
+			return a, true
+		}
+		if failed[v] || visiting[v] {
+			return coreRematAddr{}, false
+		}
+		visiting[v] = true
+		defer delete(visiting, v)
+		var addr coreRematAddr
+		ok := false
+		if v.Def != nil && v.Def.Result == v {
+			switch v.Def.Op {
+			case core.OpAlloca:
+				addr = coreRematAddr{kind: coreRematFrame, alloca: v.Def}
+				ok = true
+			case core.OpGEP:
+				args := v.Def.Args
+				if len(args) >= 1 && args[0] != nil && args[0].Type != nil {
+					var base coreRematAddr
+					baseOK := false
+					if args[0].Kind == core.VGlobal && args[0].Global != nil {
+						base = coreRematAddr{kind: coreRematGlobal, global: args[0].Global, offset: args[0].Offset}
+						baseOK = true
+					} else if args[0].Kind == core.VReg || args[0].Kind == core.VParam {
+						base, baseOK = resolve(args[0])
+					}
+					if baseOK {
+						if off, err := core.GEPByteOffset(g.ti, args[0].Type, args[1:]); err == nil {
+							base.offset += off
+							addr = base
+							ok = true
+						}
+					}
+				}
+			}
+		}
+		if !ok {
+			failed[v] = true
+			return coreRematAddr{}, false
+		}
+		resolved[v] = addr
+		return addr, true
+	}
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in == nil || in.Result == nil || in.Result.Type == nil ||
+				!in.Result.Type.IsPtr() || in.Op == core.OpPhi {
+				continue
+			}
+			if a, ok := resolve(in.Result); ok {
+				out[in.Result] = a
+			}
+		}
+	}
+	return out
+}
+
+// rematMem renders the memory operand for a rematerialisable address.
+func (g *x64Gen) rematMem(a coreRematAddr) (string, error) {
+	switch a.kind {
+	case coreRematFrame:
+		off, ok := g.objOff[a.alloca]
+		if !ok {
+			return "", fmt.Errorf("rematerialised alloca has no frame object")
+		}
+		return g.frameOperand(int64(off) + a.offset), nil
+	case coreRematGlobal:
+		if a.global == nil {
+			return "", fmt.Errorf("rematerialised global value without global")
+		}
+		label := g.glbLabel(a.global.Name)
+		if a.offset > 0 {
+			return fmt.Sprintf("[rip+%s+%d]", label, a.offset), nil
+		}
+		if a.offset < 0 {
+			return fmt.Sprintf("[rip+%s%d]", label, a.offset), nil
+		}
+		return "[rip+" + label + "]", nil
+	}
+	return "", fmt.Errorf("unknown rematerialised address kind")
+}
+
+func (g *x64Gen) loadRematAddr(a coreRematAddr, reg string) error {
+	mem, err := g.rematMem(a)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(&g.out, "\tlea %s, %s\n", reg, mem)
+	return nil
+}
+
 func (g *x64Gen) prepareFrame(fn *core.Function) error {
 	g.slots = map[*core.Value]int{}
 	g.objOff = map[*core.Instr]int{}
 	g.saveSlots = map[string]int{}
 	g.useCount = map[*core.Value]int{}
+	g.remat = g.buildRematMap(fn)
 	defCount := map[*core.Value]int{}
 	for _, b := range fn.Blocks {
 		for _, in := range b.Instrs {
@@ -513,7 +652,7 @@ func (g *x64Gen) prepareFrame(fn *core.Function) error {
 			}
 		}
 	}
-	g.regAlloc = allocateCoreRegisters(fn)
+	g.regAlloc = allocateCoreRegisters(fn, g.remat, !g.vectorize)
 	used := 0
 	g.tempSlot = 0
 	// Only values that were not assigned a physical register need frame slots.
@@ -530,6 +669,9 @@ func (g *x64Gen) prepareFrame(fn *core.Function) error {
 	for _, v := range fn.Values {
 		if v.Kind == core.VReg || v.Kind == core.VParam {
 			if g.regAlloc.colorOf(v) != "" {
+				continue
+			}
+			if _, ok := g.remat[v]; ok {
 				continue
 			}
 			frameItems = append(frameItems, frameItem{v: v, size: 8, align: 8, uses: g.useCount[v] + defCount[v]})
@@ -593,6 +735,9 @@ func (g *x64Gen) prepareFrame(fn *core.Function) error {
 	// XMM registers are saved in frame slots; callee-saved GPRs are saved
 	// with push/pop in the prologue/epilogue (see savedCalleeGPRs).
 	for _, x := range g.regAlloc.usedXMM {
+		if !coreIsCalleeXMM(x) {
+			continue // caller-saved XMM needs no prologue/epilogue spill
+		}
 		used = roundUpInt(used, 16)
 		used += 16
 		g.saveSlots[x] = -used
@@ -610,6 +755,21 @@ func isCalleeSavedGPR(r string) bool {
 		return true
 	}
 	return false
+}
+
+// frameOperand renders a frame-local byte offset as an rbp-relative operand.
+func (g *x64Gen) frameOperand(off int64) string {
+	return fmt.Sprintf("[rbp%d]", off)
+}
+
+// incomingOperand renders the ABI home/stack-argument area.
+func (g *x64Gen) incomingOperand(k int) string {
+	return fmt.Sprintf("[rbp+%d]", k)
+}
+
+// callSlotOperand renders an outgoing-call area slot relative to rsp.
+func (g *x64Gen) callSlotOperand(slot int) string {
+	return fmt.Sprintf("[rsp+%d]", slot)
 }
 
 // savedCalleeGPRs returns the callee-saved GPRs used by the allocator in a
@@ -714,11 +874,14 @@ func (g *x64Gen) loadVal(v *core.Value, reg string) error {
 			}
 			return nil
 		}
+		if a, ok := g.remat[v]; ok {
+			return g.loadRematAddr(a, reg)
+		}
 		off, err := g.slotOf(v)
 		if err != nil {
 			return err
 		}
-		fmt.Fprintf(&g.out, "\tmov %s, [rbp%d]\n", reg, off)
+		fmt.Fprintf(&g.out, "\tmov %s, %s\n", reg, g.frameOperand(int64(off)))
 	case core.VConstInt:
 		g.emitLoadImm(reg, coreIntConstBits(v))
 	case core.VConstFloat:
@@ -824,6 +987,9 @@ func (g *x64Gen) storeResult(in *core.Instr, reg string) error {
 	if in.Result == nil {
 		return nil
 	}
+	if _, ok := g.remat[in.Result]; ok {
+		return nil
+	}
 	if c := g.regAlloc.colorOf(in.Result); c != "" {
 		if in.Result.Type != nil && in.Result.Type.IsFloat() {
 			// Raw bits from GPR (bitcast int->float path) into allocated XMM.
@@ -839,7 +1005,7 @@ func (g *x64Gen) storeResult(in *core.Instr, reg string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(&g.out, "\tmov [rbp%d], %s\n", off, reg)
+	fmt.Fprintf(&g.out, "\tmov %s, %s\n", g.frameOperand(int64(off)), reg)
 	return nil
 }
 
@@ -864,9 +1030,9 @@ func (g *x64Gen) loadFloat(v *core.Value, xmm string) error {
 			return err
 		}
 		if v.Type.Bits == 32 {
-			fmt.Fprintf(&g.out, "\tmovss %s, [rbp%d]\n", xmm, off)
+			fmt.Fprintf(&g.out, "\tmovss %s, %s\n", xmm, g.frameOperand(int64(off)))
 		} else {
-			fmt.Fprintf(&g.out, "\tmovsd %s, [rbp%d]\n", xmm, off)
+			fmt.Fprintf(&g.out, "\tmovsd %s, %s\n", xmm, g.frameOperand(int64(off)))
 		}
 	case core.VConstFloat:
 		if v.Type.Bits == 32 {
@@ -911,9 +1077,9 @@ func (g *x64Gen) storeResultFloat(in *core.Instr, xmm string) error {
 		return err
 	}
 	if in.Result.Type.Bits == 32 {
-		fmt.Fprintf(&g.out, "\tmovss [rbp%d], %s\n", off, xmm)
+		fmt.Fprintf(&g.out, "\tmovss %s, %s\n", g.frameOperand(int64(off)), xmm)
 	} else {
-		fmt.Fprintf(&g.out, "\tmovsd [rbp%d], %s\n", off, xmm)
+		fmt.Fprintf(&g.out, "\tmovsd %s, %s\n", g.frameOperand(int64(off)), xmm)
 	}
 	return nil
 }
@@ -960,6 +1126,9 @@ func (g *x64Gen) memAddress(v *core.Value, scratch string) (string, error) {
 			}
 		}
 		return "[rip+" + label + "]", nil
+	}
+	if a, ok := g.remat[v]; ok {
+		return g.rematMem(a)
 	}
 	if loc, ok, err := g.valueLoc(v); err != nil {
 		return "", err
@@ -1111,7 +1280,10 @@ func (g *x64Gen) emitFunction(fn *core.Function) error {
 	}
 	// Save nonvolatile XMM registers in frame slots before loading parameters.
 	for _, x := range g.regAlloc.usedXMM {
-		fmt.Fprintf(&g.out, "\tmovdqa [rbp%d], %s\n", g.saveSlots[x], x)
+		if !coreIsCalleeXMM(x) {
+			continue
+		}
+		fmt.Fprintf(&g.out, "\tmovdqa %s, %s\n", g.frameOperand(int64(g.saveSlots[x])), x)
 	}
 	argRegs := []string{"rcx", "rdx", "r8", "r9"}
 	xmmArgRegs := []string{"xmm0", "xmm1", "xmm2", "xmm3"}
@@ -1156,31 +1328,31 @@ func (g *x64Gen) emitFunction(fn *core.Function) error {
 					} else {
 						off := g.slots[p]
 						if p.Type.Bits == 32 {
-							fmt.Fprintf(&g.out, "\tmovss [rbp%d], %s\n", off, xmmArgRegs[i])
+							fmt.Fprintf(&g.out, "\tmovss %s, %s\n", g.frameOperand(int64(off)), xmmArgRegs[i])
 						} else {
-							fmt.Fprintf(&g.out, "\tmovsd [rbp%d], %s\n", off, xmmArgRegs[i])
+							fmt.Fprintf(&g.out, "\tmovsd %s, %s\n", g.frameOperand(int64(off)), xmmArgRegs[i])
 						}
 					}
 				} else if c != "" {
 					fmt.Fprintf(&g.out, "\tmov %s, %s\n", c, argRegs[i])
 				} else {
 					off := g.slots[p]
-					fmt.Fprintf(&g.out, "\tmov [rbp%d], %s\n", off, argRegs[i])
+					fmt.Fprintf(&g.out, "\tmov %s, %s\n", g.frameOperand(int64(off)), argRegs[i])
 				}
 				continue
 			}
 			src := 48 + 8*(i-4)
 			if isFloat && c != "" {
 				if p.Type.Bits == 32 {
-					fmt.Fprintf(&g.out, "\tmovss %s, [rbp+%d]\n", c, src)
+					fmt.Fprintf(&g.out, "\tmovss %s, %s\n", c, g.incomingOperand(src))
 				} else {
-					fmt.Fprintf(&g.out, "\tmovsd %s, [rbp+%d]\n", c, src)
+					fmt.Fprintf(&g.out, "\tmovsd %s, %s\n", c, g.incomingOperand(src))
 				}
 			} else if c != "" {
-				fmt.Fprintf(&g.out, "\tmov %s, [rbp+%d]\n", c, src)
+				fmt.Fprintf(&g.out, "\tmov %s, %s\n", c, g.incomingOperand(src))
 			} else {
 				off := g.slots[p]
-				fmt.Fprintf(&g.out, "\tmov rax, [rbp+%d]\n\tmov [rbp%d], rax\n", src, off)
+				fmt.Fprintf(&g.out, "\tmov rax, %s\n\tmov %s, rax\n", g.incomingOperand(src), g.frameOperand(int64(off)))
 			}
 		}
 	}
@@ -1292,11 +1464,38 @@ func (g *x64Gen) fusedICmpForTerm(b *core.Block, in *core.Instr) *core.Instr {
 	return cond.Def
 }
 
+func (g *x64Gen) fusedFCmpForTerm(b *core.Block, in *core.Instr) *core.Instr {
+	if b == nil || in == nil || in.Op != core.OpCondBr || len(in.Args) != 1 {
+		return nil
+	}
+	cond := in.Args[0]
+	if cond == nil || cond.Def == nil || cond.Block != b || cond.Def.Op != core.OpFCmp || len(cond.Def.Args) != 2 {
+		return nil
+	}
+	if g.useCount[cond] != 1 {
+		return nil
+	}
+	n := len(b.Instrs)
+	if n < 2 || b.Instrs[n-2] != cond.Def {
+		return nil
+	}
+	switch cond.Def.Pred {
+	case core.CmpOeq, core.CmpEq, core.CmpOne, core.CmpNe,
+		core.CmpOlt, core.CmpOle, core.CmpOgt, core.CmpOge:
+		return cond.Def
+	}
+	return nil
+}
+
 func (g *x64Gen) emitBlock(fn *core.Function, b *core.Block) error {
 	fmt.Fprintf(&g.out, "%s:\n", g.blockLabel(fn, b))
 	var fused *core.Instr
 	if len(b.Instrs) > 0 {
-		fused = g.fusedICmpForTerm(b, b.Instrs[len(b.Instrs)-1])
+		last := b.Instrs[len(b.Instrs)-1]
+		fused = g.fusedICmpForTerm(b, last)
+		if fused == nil {
+			fused = g.fusedFCmpForTerm(b, last)
+		}
 	}
 	skipSelectCmp := map[*core.Instr]bool{}
 	for _, in := range b.Instrs {
@@ -1359,6 +1558,13 @@ func (g *x64Gen) emitFusedICmpCondBr(fn *core.Function, b *core.Block, term, cmp
 	default:
 		return fmt.Errorf("unsupported integer predicate %s", cmp.Pred)
 	}
+	return g.emitFusedJccBranch(fn, b, term, jcc)
+}
+
+// emitFusedJccBranch emits the conditional branch for a compare already
+// materialised in flags, jumping to term.True on jcc and term.False otherwise,
+// including phi-edge copies on the selected edge.
+func (g *x64Gen) emitFusedJccBranch(fn *core.Function, b *core.Block, term *core.Instr, jcc string) error {
 	truePhi := g.blockStartsWithPhi(term.True)
 	falsePhi := g.blockStartsWithPhi(term.False)
 	trueNext := g.isNextBlock(term.True)
@@ -1417,6 +1623,114 @@ func (g *x64Gen) emitFusedICmpCondBr(fn *core.Function, b *core.Block, term, cmp
 	return nil
 }
 
+// emitFusedFCmpCondBr emits ucomiss/ucomisd plus a direct branch instead of
+// materialising the comparison into a 0/1 register and testing it again.
+func (g *x64Gen) emitFusedFCmpCondBr(fn *core.Function, b *core.Block, term, cmp *core.Instr) error {
+	t := cmp.Args[0].Type
+	if t == nil || !t.IsFloat() || !t.Equal(cmp.Args[1].Type) {
+		return fmt.Errorf("fcmp needs two matching float operands")
+	}
+	aR := g.xmmColorOf(cmp.Args[0])
+	bR := g.xmmColorOf(cmp.Args[1])
+	switch {
+	case aR != "" && bR != "":
+	case aR != "":
+		scratch := "xmm0"
+		if aR == "xmm0" {
+			scratch = "xmm5"
+		}
+		if err := g.loadFloat(cmp.Args[1], scratch); err != nil {
+			return err
+		}
+		bR = scratch
+	case bR != "":
+		scratch := "xmm0"
+		if bR == "xmm0" {
+			scratch = "xmm5"
+		}
+		if err := g.loadFloat(cmp.Args[0], scratch); err != nil {
+			return err
+		}
+		aR = scratch
+	default:
+		if err := g.loadFloat(cmp.Args[0], "xmm0"); err != nil {
+			return err
+		}
+		if err := g.loadFloat(cmp.Args[1], "xmm5"); err != nil {
+			return err
+		}
+		aR, bR = "xmm0", "xmm5"
+	}
+	op := "ucomisd"
+	if t.Bits == 32 {
+		op = "ucomiss"
+	}
+	fmt.Fprintf(&g.out, "\t%s %s, %s\n", op, aR, bR)
+	var jcc string
+	needPF := false
+	switch cmp.Pred {
+	case core.CmpOeq, core.CmpEq:
+		jcc, needPF = "je", true
+	case core.CmpOne, core.CmpNe:
+		jcc, needPF = "jne", true
+	case core.CmpOlt:
+		jcc, needPF = "jb", true
+	case core.CmpOle:
+		jcc, needPF = "jbe", true
+	case core.CmpOgt:
+		jcc = "ja"
+	case core.CmpOge:
+		jcc = "jae"
+	default:
+		return fmt.Errorf("unsupported float predicate %s", cmp.Pred)
+	}
+	if !needPF {
+		return g.emitFusedJccBranch(fn, b, term, jcc)
+	}
+	// Ordered comparisons must reject unordered (PF=1) explicitly: for Oeq
+	// ucomisd sets ZF=1 when unordered, so testing ZF alone would be wrong.
+	truePhi := g.blockStartsWithPhi(term.True)
+	falsePhi := g.blockStartsWithPhi(term.False)
+	trueNext := g.isNextBlock(term.True)
+	falseNext := g.isNextBlock(term.False)
+	trueLbl := g.blockLabel(fn, term.True)
+	falseLbl := g.blockLabel(fn, term.False)
+	if !truePhi && !falsePhi {
+		switch {
+		case trueNext && falseNext:
+			return nil
+		case trueNext:
+			fmt.Fprintf(&g.out, "\tjp %s\n", falseLbl)
+			fmt.Fprintf(&g.out, "\t%s %s\n", invertJcc(jcc), falseLbl)
+		case falseNext:
+			fmt.Fprintf(&g.out, "\tjp %s\n", falseLbl)
+			fmt.Fprintf(&g.out, "\t%s %s\n", jcc, trueLbl)
+		default:
+			fmt.Fprintf(&g.out, "\tjp %s\n", falseLbl)
+			fmt.Fprintf(&g.out, "\t%s %s\n", jcc, trueLbl)
+			fmt.Fprintf(&g.out, "\tjmp %s\n", falseLbl)
+		}
+		return nil
+	}
+	falseEdge := g.nextLabel("fc")
+	trueEdge := g.nextLabel("ft")
+	fmt.Fprintf(&g.out, "\tjp %s\n", falseEdge)
+	fmt.Fprintf(&g.out, "\t%s %s\n", jcc, trueEdge)
+	fmt.Fprintf(&g.out, "%s:\n", falseEdge)
+	if err := g.emitEdgeCopiesAndVec(b, term.False); err != nil {
+		return err
+	}
+	fmt.Fprintf(&g.out, "\tjmp %s\n", falseLbl)
+	fmt.Fprintf(&g.out, "%s:\n", trueEdge)
+	if err := g.emitEdgeCopiesAndVec(b, term.True); err != nil {
+		return err
+	}
+	if !trueNext {
+		fmt.Fprintf(&g.out, "\tjmp %s\n", trueLbl)
+	}
+	return nil
+}
+
 func invertJcc(cc string) string {
 	switch cc {
 	case "je":
@@ -1458,11 +1772,16 @@ func (g *x64Gen) emitInstr(fn *core.Function, b *core.Block, in *core.Instr) err
 		core.OpSIToFP, core.OpUIToFP, core.OpFPToSI, core.OpFPToUI, core.OpFPExt, core.OpFPTrunc:
 		return g.emitCast(in)
 	case core.OpAlloca:
+		if in.Result != nil {
+			if _, ok := g.remat[in.Result]; ok {
+				return nil
+			}
+		}
 		off, ok := g.objOff[in]
 		if !ok {
 			return fmt.Errorf("alloca has no frame object")
 		}
-		fmt.Fprintf(&g.out, "\tlea rax, [rbp%d]\n", off)
+		fmt.Fprintf(&g.out, "\tlea rax, %s\n", g.frameOperand(int64(off)))
 		return g.storeResult(in, "rax")
 	case core.OpVaStart:
 		if g.curFn == nil || g.curFn.Type == nil || !g.curFn.Type.Variadic {
@@ -1495,6 +1814,9 @@ func (g *x64Gen) emitInstr(fn *core.Function, b *core.Block, in *core.Instr) err
 	case core.OpCondBr:
 		if cmp := g.fusedICmpForTerm(b, in); cmp != nil {
 			return g.emitFusedICmpCondBr(fn, b, in, cmp)
+		}
+		if cmp := g.fusedFCmpForTerm(b, in); cmp != nil {
+			return g.emitFusedFCmpCondBr(fn, b, in, cmp)
 		}
 		if c := g.regAlloc.colorOf(in.Args[0]); c != "" && gpr32Names[c] != "" {
 			fmt.Fprintf(&g.out, "\ttest %s, %s\n", c, c)
@@ -1901,9 +2223,9 @@ func (g *x64Gen) emitFloatBinary(in *core.Instr) error {
 	if dst == "" {
 		dst = "xmm0"
 	}
-	scratch := "xmm1"
-	if dst == "xmm1" {
-		scratch = "xmm0"
+	scratch := "xmm0"
+	if dst == "xmm0" {
+		scratch = "xmm5"
 	}
 	suf := "sd"
 	if in.Result.Type.Bits == 32 {
@@ -2018,7 +2340,7 @@ func (g *x64Gen) emitFCmp(in *core.Instr) error {
 	case aR != "":
 		scratch := "xmm0"
 		if aR == "xmm0" {
-			scratch = "xmm1"
+			scratch = "xmm5"
 		}
 		if err := g.loadFloat(in.Args[1], scratch); err != nil {
 			return err
@@ -2027,7 +2349,7 @@ func (g *x64Gen) emitFCmp(in *core.Instr) error {
 	case bR != "":
 		scratch := "xmm0"
 		if bR == "xmm0" {
-			scratch = "xmm1"
+			scratch = "xmm5"
 		}
 		if err := g.loadFloat(in.Args[0], scratch); err != nil {
 			return err
@@ -2037,10 +2359,10 @@ func (g *x64Gen) emitFCmp(in *core.Instr) error {
 		if err := g.loadFloat(in.Args[0], "xmm0"); err != nil {
 			return err
 		}
-		if err := g.loadFloat(in.Args[1], "xmm1"); err != nil {
+		if err := g.loadFloat(in.Args[1], "xmm5"); err != nil {
 			return err
 		}
-		aR, bR = "xmm0", "xmm1"
+		aR, bR = "xmm0", "xmm5"
 	}
 	cmp := "ucomisd"
 	if t.Bits == 32 {
@@ -2304,14 +2626,17 @@ func (g *x64Gen) loadRawBits(v *core.Value, reg string, bits int) error {
 			}
 			return nil
 		}
+		if a, ok := g.remat[v]; ok {
+			return g.loadRematAddr(a, reg)
+		}
 		off, err := g.slotOf(v)
 		if err != nil {
 			return err
 		}
 		if bits == 32 {
-			fmt.Fprintf(&g.out, "\tmov %s, dword [rbp%d]\n", gpr32Name(reg), off)
+			fmt.Fprintf(&g.out, "\tmov %s, dword %s\n", gpr32Name(reg), g.frameOperand(int64(off)))
 		} else {
-			fmt.Fprintf(&g.out, "\tmov %s, [rbp%d]\n", reg, off)
+			fmt.Fprintf(&g.out, "\tmov %s, %s\n", reg, g.frameOperand(int64(off)))
 		}
 		return nil
 	case core.VConstFloat:
@@ -2669,6 +2994,9 @@ func (g *x64Gen) emitStore(in *core.Instr) error {
 func (g *x64Gen) emitGEP(in *core.Instr) error {
 	if len(in.Args) < 1 || in.Result == nil {
 		return fmt.Errorf("gep malformed")
+	}
+	if _, ok := g.remat[in.Result]; ok {
+		return nil
 	}
 	base := in.Args[0].Type
 	if base == nil || !base.IsPtr() || base.Elem == nil {
@@ -3075,9 +3403,9 @@ func (g *x64Gen) storeFloatArgSlot(a *core.Value, slot int) error {
 		return err
 	}
 	if bits == 32 {
-		fmt.Fprintf(&g.out, "\tmov dword [rsp+%d], eax\n", slot)
+		fmt.Fprintf(&g.out, "\tmov dword %s, eax\n", g.callSlotOperand(slot))
 	} else {
-		fmt.Fprintf(&g.out, "\tmov [rsp+%d], rax\n", slot)
+		fmt.Fprintf(&g.out, "\tmov %s, rax\n", g.callSlotOperand(slot))
 	}
 	return nil
 }
@@ -3170,7 +3498,7 @@ func (g *x64Gen) emitCall(in *core.Instr) error {
 			if err := g.loadVal(a, "rax"); err != nil {
 				return err
 			}
-			fmt.Fprintf(&g.out, "\tmov [rsp+%d], rax\n", slot)
+			fmt.Fprintf(&g.out, "\tmov %s, rax\n", g.callSlotOperand(slot))
 		}
 		for i, a := range in.Args {
 			if i >= len(argRegs) {
@@ -3201,7 +3529,7 @@ func (g *x64Gen) emitCall(in *core.Instr) error {
 			if err := g.loadVal(a, "rax"); err != nil {
 				return err
 			}
-			fmt.Fprintf(&g.out, "\tmov [rsp+%d], rax\n", slot)
+			fmt.Fprintf(&g.out, "\tmov %s, rax\n", g.callSlotOperand(slot))
 		}
 		for i, a := range in.Args {
 			if i >= len(argRegs) {
@@ -3412,6 +3740,11 @@ func (g *x64Gen) valueLoc(v *core.Value) (coreLoc, bool, error) {
 		}
 		return coreLoc{kind: coreLocGPR, name: c}, true, nil
 	}
+	if _, ok := g.remat[v]; ok {
+		// Constant addresses are rematerialised by loadVal/memAddress rather
+		// than stored in a location.
+		return coreLoc{}, false, nil
+	}
 	off, err := g.slotOf(v)
 	if err != nil {
 		return coreLoc{}, false, err
@@ -3426,22 +3759,23 @@ func (g *x64Gen) moveLoc(src, dst coreLoc, typ *core.Type) error {
 	isF32 := typ != nil && typ.IsFloat() && typ.Bits == 32
 	switch src.kind {
 	case coreLocSlot:
+		srcMem := g.frameOperand(int64(src.off))
 		switch dst.kind {
 		case coreLocSlot:
-			fmt.Fprintf(&g.out, "\tmov rax, [rbp%d]\n\tmov [rbp%d], rax\n", src.off, dst.off)
+			fmt.Fprintf(&g.out, "\tmov rax, %s\n\tmov %s, rax\n", srcMem, g.frameOperand(int64(dst.off)))
 		case coreLocGPR:
-			fmt.Fprintf(&g.out, "\tmov %s, [rbp%d]\n", dst.name, src.off)
+			fmt.Fprintf(&g.out, "\tmov %s, %s\n", dst.name, srcMem)
 		case coreLocXMM:
 			if isF32 {
-				fmt.Fprintf(&g.out, "\tmovss %s, [rbp%d]\n", dst.name, src.off)
+				fmt.Fprintf(&g.out, "\tmovss %s, %s\n", dst.name, srcMem)
 			} else {
-				fmt.Fprintf(&g.out, "\tmovsd %s, [rbp%d]\n", dst.name, src.off)
+				fmt.Fprintf(&g.out, "\tmovsd %s, %s\n", dst.name, srcMem)
 			}
 		}
 	case coreLocGPR:
 		switch dst.kind {
 		case coreLocSlot:
-			fmt.Fprintf(&g.out, "\tmov [rbp%d], %s\n", dst.off, src.name)
+			fmt.Fprintf(&g.out, "\tmov %s, %s\n", g.frameOperand(int64(dst.off)), src.name)
 		case coreLocGPR:
 			if src.name != dst.name {
 				fmt.Fprintf(&g.out, "\tmov %s, %s\n", dst.name, src.name)
@@ -3452,10 +3786,11 @@ func (g *x64Gen) moveLoc(src, dst coreLoc, typ *core.Type) error {
 	case coreLocXMM:
 		switch dst.kind {
 		case coreLocSlot:
+			dstMem := g.frameOperand(int64(dst.off))
 			if isF32 {
-				fmt.Fprintf(&g.out, "\tmovss [rbp%d], %s\n", dst.off, src.name)
+				fmt.Fprintf(&g.out, "\tmovss %s, %s\n", dstMem, src.name)
 			} else {
-				fmt.Fprintf(&g.out, "\tmovsd [rbp%d], %s\n", dst.off, src.name)
+				fmt.Fprintf(&g.out, "\tmovsd %s, %s\n", dstMem, src.name)
 			}
 		case coreLocXMM:
 			if src.name != dst.name {
@@ -3492,9 +3827,9 @@ func (g *x64Gen) moveToLoc(src *core.Value, dst coreLoc) error {
 				return err
 			}
 			if src.Type.Bits == 32 {
-				fmt.Fprintf(&g.out, "\tmovss [rbp%d], xmm5\n", dst.off)
+				fmt.Fprintf(&g.out, "\tmovss %s, xmm5\n", g.frameOperand(int64(dst.off)))
 			} else {
-				fmt.Fprintf(&g.out, "\tmovsd [rbp%d], xmm5\n", dst.off)
+				fmt.Fprintf(&g.out, "\tmovsd %s, xmm5\n", g.frameOperand(int64(dst.off)))
 			}
 			return nil
 		default:
@@ -3508,7 +3843,7 @@ func (g *x64Gen) moveToLoc(src *core.Value, dst coreLoc) error {
 		if err := g.loadVal(src, "rax"); err != nil {
 			return err
 		}
-		fmt.Fprintf(&g.out, "\tmov [rbp%d], rax\n", dst.off)
+		fmt.Fprintf(&g.out, "\tmov %s, rax\n", g.frameOperand(int64(dst.off)))
 		return nil
 	default:
 		return fmt.Errorf("cannot move non-float value into %v", dst.kind)
@@ -3732,6 +4067,9 @@ func (g *x64Gen) emitRet(fn *core.Function, in *core.Instr) error {
 		fmt.Fprintf(&g.out, "\tadd rsp, %d\n", g.callArea)
 	}
 	for _, x := range g.regAlloc.usedXMM {
+		if !coreIsCalleeXMM(x) {
+			continue
+		}
 		fmt.Fprintf(&g.out, "\tmovdqa %s, [rbp%d]\n", x, g.saveSlots[x])
 	}
 	if g.frameless {

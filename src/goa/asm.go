@@ -578,6 +578,12 @@ func (a *Assembler) fixup(off int, sym string) {
 	a.fixups = append(a.fixups, Fixup{sect: a.cur, off: off, sym: sym})
 }
 
+// fixupMem records a RIP-relative fixup for a parsed memory operand, carrying
+// the [rip+sym+off] field offset into the relocation addend.
+func (a *Assembler) fixupMem(off int, o Operand) {
+	a.fixups = append(a.fixups, Fixup{sect: a.cur, off: off, sym: o.memSym, addend: o.memSymOff})
+}
+
 // fixupShort records a 1-byte (rel8) displacement for `jmp short label`,
 // `je short label` and `jrcxz label`. The displacement still points at the
 // instruction that follows the whole thing, but only eight of its bits survive,
@@ -1829,9 +1835,9 @@ func (a *Assembler) emitOpRM(width int, prefixes []byte, twoByte bool, op byte, 
 				// follows the disp32, so the true RIP is off+4+trailer
 				// bytes. Without ripAdj the rel32 was 1 byte short and the
 				// fixup pointed the CPU at the immediate's own byte.
-				a.fixups = append(a.fixups, Fixup{sect: a.cur, off: off, sym: rm.memSym, ripAdj: 1})
+				a.fixups = append(a.fixups, Fixup{sect: a.cur, off: off, sym: rm.memSym, addend: rm.memSymOff, ripAdj: 1})
 			} else {
-				a.fixup(off, rm.memSym)
+				a.fixupMem(off, rm)
 			}
 			if tail != nil {
 				tail()
@@ -2499,13 +2505,12 @@ func (a *Assembler) encodeLea(ops []Operand, ln string) error {
 	}
 	// RIP-relative: lea reg, [rip+sym]
 	if mem.kind == K_MEM && mem.isRip {
-		sym := mem.memSym
 		a.rexW(dst.reg, 0)
 		a.emitByte(0x8D)
 		a.emitByte(modrmRip(dst.reg))
 		off := a.curOff()
 		a.emitInt32(0)
-		a.fixup(off, sym)
+		a.fixupMem(off, mem)
 		return nil
 	}
 	// bare symbol: lea reg, sym  (RIP-relative)
@@ -2669,7 +2674,7 @@ func (a *Assembler) encodeMov(ops []Operand, ln string) error {
 		a.emitByte(modrmRip(dst.reg))
 		off := a.curOff()
 		a.emitInt32(0)
-		a.fixup(off, src.memSym)
+		a.fixupMem(off, src)
 		return nil
 	}
 
@@ -2708,7 +2713,7 @@ func (a *Assembler) encodeMov(ops []Operand, ln string) error {
 		}
 		off := a.curOff()
 		a.emitInt32(0)
-		a.fixup(off, dst.memSym)
+		a.fixupMem(off, dst)
 		return nil
 	}
 
@@ -2725,7 +2730,7 @@ func (a *Assembler) encodeMov(ops []Operand, ln string) error {
 		a.emitByte(modrmRip(dst.reg))
 		off := a.curOff()
 		a.emitInt32(0)
-		a.fixup(off, src.memSym)
+		a.fixupMem(off, src)
 		return nil
 	}
 
@@ -2764,7 +2769,7 @@ func (a *Assembler) encodeMov(ops []Operand, ln string) error {
 		if width != 1 {
 			trailer = 4
 		}
-		a.fixups = append(a.fixups, Fixup{sect: a.cur, off: off, sym: dst.memSym, ripAdj: trailer})
+		a.fixups = append(a.fixups, Fixup{sect: a.cur, off: off, sym: dst.memSym, addend: dst.memSymOff, ripAdj: trailer})
 		switch width {
 		case 1:
 			a.emitByte(byte(src.imm))
@@ -2992,7 +2997,7 @@ func (a *Assembler) encodeArith(mnem string, ops []Operand, ln string) error {
 			a.emitByte(modrmRip(src.reg))
 			off := a.curOff()
 			a.emitInt32(0)
-			a.fixup(off, dst.memSym)
+			a.fixupMem(off, dst)
 			return nil
 		}
 		enc, err := a.planMem(src.reg, dst)
@@ -3066,7 +3071,7 @@ func (a *Assembler) encodeArith(mnem string, ops []Operand, ln string) error {
 					a.emitByte(modrmRip(int(c.dig)))
 					off := a.curOff()
 					a.emitInt32(0)
-					a.fixups = append(a.fixups, Fixup{sect: a.cur, off: off, sym: dst.memSym, ripAdj: 1})
+					a.fixups = append(a.fixups, Fixup{sect: a.cur, off: off, sym: dst.memSym, addend: dst.memSymOff, ripAdj: 1})
 					a.emitByte(byte(src.imm))
 					return nil
 				}
@@ -3081,7 +3086,7 @@ func (a *Assembler) encodeArith(mnem string, ops []Operand, ln string) error {
 					a.emitByte(modrmRip(int(c.dig)))
 					off := a.curOff()
 					a.emitInt32(0)
-					a.fixups = append(a.fixups, Fixup{sect: a.cur, off: off, sym: dst.memSym, ripAdj: 1})
+					a.fixups = append(a.fixups, Fixup{sect: a.cur, off: off, sym: dst.memSym, addend: dst.memSymOff, ripAdj: 1})
 					a.emitByte(byte(int8(src.imm)))
 					return nil
 				}
@@ -3089,7 +3094,7 @@ func (a *Assembler) encodeArith(mnem string, ops []Operand, ln string) error {
 				a.emitByte(modrmRip(int(c.dig)))
 				off := a.curOff()
 				a.emitInt32(0)
-				a.fixups = append(a.fixups, Fixup{sect: a.cur, off: off, sym: dst.memSym, ripAdj: 4})
+				a.fixups = append(a.fixups, Fixup{sect: a.cur, off: off, sym: dst.memSym, addend: dst.memSymOff, ripAdj: 4})
 				a.emitInt32(int32(src.imm))
 				return nil
 			}
@@ -3208,7 +3213,7 @@ func (a *Assembler) encodeArith(mnem string, ops []Operand, ln string) error {
 			}
 			off := a.curOff()
 			a.emitInt32(0)
-			a.fixup(off, src.memSym)
+			a.fixupMem(off, src)
 			return nil
 		}
 
@@ -3398,7 +3403,7 @@ func (a *Assembler) encodeImul(ops []Operand, ln string) error {
 			a.emitByte(modrmRip(dst.reg))
 			off := a.curOff()
 			a.emitInt32(0)
-			a.fixup(off, src.memSym)
+			a.fixupMem(off, src)
 			return nil
 		}
 		enc, err := a.planMem(dst.reg, src)
@@ -3704,7 +3709,7 @@ func (a *Assembler) encodeSSE(mnem string, ops []Operand, ln string) error {
 				a.emitByte(modrmRip(gp.reg))
 				off := a.curOff()
 				a.emitInt32(0)
-				a.fixup(off, src.memSym)
+				a.fixupMem(off, src)
 				return nil
 			}
 			e, err := a.planMem(gp.reg, src)
@@ -3773,7 +3778,7 @@ func (a *Assembler) encodeSSE(mnem string, ops []Operand, ln string) error {
 			a.emitByte(modrmRip(xmmOp.reg))
 			off := a.curOff()
 			a.emitInt32(0)
-			a.fixup(off, other.memSym)
+			a.fixupMem(off, other)
 		} else {
 			a.emitMemEnc(e)
 		}
@@ -3874,7 +3879,7 @@ func (a *Assembler) emitModRMMem(reg int, mem Operand) error {
 		a.emitByte(modrmRip(reg))
 		off := a.curOff()
 		a.emitInt32(0)
-		a.fixup(off, mem.memSym)
+		a.fixupMem(off, mem)
 		return nil
 	}
 	e, err := a.planMem(reg, mem)
@@ -3951,7 +3956,7 @@ func (a *Assembler) encodeSSEInt(mnem string, ops []Operand, ln string) error {
 				a.emitByte(modrmRip(dst.reg))
 				off := a.curOff()
 				a.emitInt32(0)
-				a.fixup(off, src.memSym)
+				a.fixupMem(off, src)
 				return nil
 			}
 			e, err := a.planMem(dst.reg, src)
@@ -3989,7 +3994,7 @@ func (a *Assembler) encodeSSEInt(mnem string, ops []Operand, ln string) error {
 				a.emitByte(modrmRip(dst.reg))
 				off := a.curOff()
 				a.emitInt32(0)
-				a.fixup(off, src.memSym)
+				a.fixupMem(off, src)
 				a.emitByte(imm)
 				return nil
 			}
@@ -4066,7 +4071,7 @@ func (a *Assembler) encodeSSECmp(mnem string, ops []Operand, ln string) error {
 			a.emitByte(modrmRip(xmmOp.reg))
 			off := a.curOff()
 			a.emitInt32(0)
-			a.fixup(off, other.memSym)
+			a.fixupMem(off, other)
 			a.emitByte(pred)
 			return nil
 		}
@@ -4114,7 +4119,7 @@ func (a *Assembler) encodeSSEMaskToGP(mnem string, ops []Operand, ln string) err
 			a.emitByte(modrmRip(gp.reg))
 			off := a.curOff()
 			a.emitInt32(0)
-			a.fixup(off, src.memSym)
+			a.fixupMem(off, src)
 			return nil
 		}
 		e, err := a.planMem(gp.reg, src)

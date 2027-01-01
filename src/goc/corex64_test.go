@@ -1802,10 +1802,12 @@ int main(void) { return f(2); }`)
 	// _start + f + main each allocate one fixed outgoing call area; per-call
 	// sub/add would produce additional sub rsp instructions in f. A frameless
 	// prologue may fold its rbp alignment pad into the call area (32 -> 40),
-	// so only count the fixed stack adjustments, not the exact size.
+	// so only count the fixed stack adjustments, not the exact size. Duplicate
+	// epilogues may be merged into an out-of-line tail reached by jmp, which
+	// reduces the add rsp count without adding per-call adjustments.
 	subs := strings.Count(asm, "\tsub rsp, ")
 	adds := strings.Count(asm, "\tadd rsp, ")
-	if subs != 3 || adds < 3 {
+	if subs != 3 || adds < 2 {
 		t.Fatalf("fixed call area not shared: sub rsp=%d add rsp=%d\n%s", subs, adds, asm)
 	}
 }
