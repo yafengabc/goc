@@ -3666,8 +3666,10 @@ func (g *x64Gen) emitSelect(b *core.Block, in *core.Instr) error {
 		if !ok {
 			return fmt.Errorf("unsupported integer predicate %s", cmp.Pred)
 		}
-		if err := g.emitCmpFlags(cmp.Args[0], cmp.Args[1]); err != nil {
-			return err
+		if g.sel == nil || g.sel.emitCmp[in] {
+			if err := g.emitCmpFlags(cmp.Args[0], cmp.Args[1]); err != nil {
+				return err
+			}
 		}
 		cc = suffix
 	} else {

@@ -2347,6 +2347,19 @@ int main(void) {
 	coreRunExit(t, src, 42)
 }
 
+func TestCoreX64SharedSelectCompareFlags(t *testing.T) {
+	asm := coreAsmFor(t, `
+int f(int x) {
+    int a = 0, b = 0;
+    if (x < 0) { a = 1; b = 2; }
+    return a * 10 + b;
+}
+int main(int argc, char **argv) { return f(argc - 2); }`)
+	if strings.Contains(asm, "setl") || strings.Count(asm, "cmovl") < 2 {
+		t.Fatalf("shared-condition selects should reuse comparison flags:\n%s", asm)
+	}
+}
+
 func TestCoreX64FusedFCmpUnorderedBranch(t *testing.T) {
 	coreRunExit(t, `
 int main(void) {
