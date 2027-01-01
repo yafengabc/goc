@@ -1,5 +1,22 @@
 # 小 LLVM：新的 64 位优先 typed SSA 核心计划
 
+> 文档说明：本文兼作设计与进展日志，后续章节按时间顺序追加，其中的基准数字是当时快照；当前基线以本节和 `bench/*/README.md` 为准。
+
+## 当前状态快照（截至 95b1ef5）
+
+- 默认后端：仍为旧原生后端（oracle）；新路径通过 `-core-x64` / `-emit-core-ir` 使用。
+- core-x64 可用范围：Windows x64，PE 可执行与 COFF 对象；前端 goclib 可达闭包、多对象库符号去重、黄金用例、VLA、`_BitInt` 已接入。
+- 黄金用例：`tools/coregolden` 82/82 通过（输出逐字节一致、退出码正确）；旧原生路径 82 例 × `-O0/-O1/-Os` 246/246 通过；全部 Go 模块测试与 `go vet` 通过。
+- M2 状态：Win64/PE/COFF 子集基本完成；尚未达到“默认切换到新核心”的退出标准；Linux SysV/ELF64、Linux x87 long double、完整链接期按需抽取尚未实现。
+- M3（toscc/RV32/Thumb）：只有 `goc/core` 共享 IR 与 TargetInfo 骨架，后端迁移未开始。
+- 当前 benchmark 基线（详见 `bench/toscc/README.md`、`bench/input/README.md`）：
+  - toscc 12 例 `.text` 总计 core 1620 B vs clang `-Os` 2720 B（core 小 40.4%，12/12 更小；sieve 因 SSE2 向量化为 277 B）。
+  - input 3 例 `.text` clang/core：array_sum 160/450 B、sort_input 608/274 B、calls_input 128/125 B；速度 clang/core 为 186/88 ms、162/186 ms、240/370 ms（core/clang 0.47x/1.15x/1.54x）。
+- 当前主要遗留风险：
+  1. 大函数体积：本轮把 regalloc 改为全 SSA 值 bitset 图着色（取消 600 值热点预算）、peephole 改为全函数 liveness 驱动的多轮 fixpoint（取消 >500 行局部规则限制），补齐 XMM 直接着色、XMM↔GPR 位转换、浮点常量池、帧槽按访问密度排序、CFG 逃逸状态/load CSE，以及 goa 自动局部短跳松弛（rel8）和一批发射层 peephole。`printf("%.2f")` 的 PE 从 30,720 B 降到 19,968 B（`.text` 18,850 B），已小于 clang `-Oz` 基线 23,040 B（`.text` 11,168 B，约为 clang 的 1.69×）；剩余大函数（`vfmt`、`tf128_fmt`、`double_to_hex` 等）仍有继续压缩空间，后续候选包括 CFG 块布局 chain-cover、常量池/大整数和分支表优化，同时需关注大函数编译耗时。
+  2. 黄金用例未覆盖的语义 bug（如刚修复的指针 `++/--` 步长）说明需要更多差分/随机测试再切默认后端。
+  3. 对象模式链接已在 `gocld` 实现链接期函数级 `.text` GC（`ef883b8`）、重复库代码删除与 `.rdata/.data` 顶层数据块回收（`e59434a`）；并修复了内联汇编局部标签被误当作函数起点导致函数尾部被 GC 的问题（`ab7f138`）。`-c` 对象内部仍保留完整 goclib 副本，COMDAT/函数分段对象格式、库归档按需抽取仍未实现。
+
 目标：给 goc 做一个**范围小、纯 Go、自包含**的机器无关中端，替代已经接近天花板的
 x86 指令级优化路径；后续让 TinyOS 的 toscc（RV32/Thumb）和 goc（x86-64）共用同一套
 IR、优化 pass 和 legalization 框架，但**不**复刻完整 LLVM IR，也不依赖 libLLVM。
@@ -64,6 +81,7 @@ C AST (goc/frontend)
   PE/ELF64 对象与 gocld/goa/goclib 现有链接路径。
 - 建立 goc 全量测试、示例和 gocl/LLVM 差分对照。
 - 退出标准：goc 默认路径可切到新核心，旧后端可回退一个版本。
+- 当前落地状态：Win64/PE/COFF 子集已通过黄金 82/82；默认切换、SysV/ELF64 与 Linux long double 尚未完成（见开头“当前状态快照”）。
 
 ## 6. M3：toscc / RV32 / Thumb 接入同一核心
 
@@ -407,9 +425,7 @@ __goc_iat_thunk_GetCurrentProcessId:
   `.data` 中混合输出 `db` 与 `dq symbol`。
 - `core.Global` 的 `InitBytes` 现在也允许 struct/union 对象（长度必须等于布局大小），
   x64 后端写入 `.data` 的 `db` 序列；零初始化聚合仍进入 `.bss`。
-- 局部/全局/静态聚合整体拷贝：`emitAggregateCopy` 将对象指针 bitcast 为 `*i8`，逐字节
-  load/store 复制（含 padding），用于 `q = p;`、`struct P q = p;`、`union U u = gu;`
-  和局部聚合数组元素拷贝；不同聚合类型赋值明确报错。
+- 局部/全局/静态聚合整体拷贝：`emitAggregateCopy` 将对象指针 bitcast 为 `*i8`；≤32 字节按 8 字节块 load/store + 字节尾巴内联展开，>32 字节调用按需生成、内部静态命名的 `void __goc_agg_copy(dst, src, n)` 字节循环 helper（含 padding 复制），用于 `q = p;`、`struct P q = p;`、`union U u = gu;`、大结构体复制和局部聚合数组元素拷贝；不同聚合类型赋值明确报错。
 - 全局聚合指针字段：`Global.InitPtrs []GlobalReloc` 标记 `InitBytes` 内需要符号重定位
   的指针槽（offset + VGlobal/VFunc）；验证器检查对齐、范围、互不重叠；x64
   `aggregateDataLines` 将字节段与 `dq` 重定位段按偏移混合输出，支持字符串指针、
@@ -1000,7 +1016,7 @@ __goc_iat_thunk_GetCurrentProcessId:
     折叠）；除 compute 持平外 core 落后 clang 约 3.3x–4.7x，下一步继续补
     move coalescing、spill 槽复用与更激进的 CFG/分支块重排。
 
-## toscc 标量 benchmark 对照（12 例）
+## toscc 标量 benchmark 对照（12 例，历史快照；当前表见 `bench/toscc/README.md`）
 
 - 将 `TinyOS/toscc/tests/cases/` 的 12 个标量基准复制到 `bench/toscc/` 作为
   clang `-Os` 与 core x64 的对照语料；两者结果全部与 toscc 参考值一致
@@ -1039,7 +1055,7 @@ __goc_iat_thunk_GetCurrentProcessId:
   180→265 ms）。原因是 header phi 边复制在 entry/latch 被复制且引入额外分支。
   因此当前保留 fallthrough 布局、不启用该旋转实现。
 
-## 输入驱动 benchmark（3 例）
+## 输入驱动 benchmark（3 例，历史快照；当前表见 `bench/input/README.md`）
 
 - 为降低 12 例闭式程序被 clang 常量折叠/向量化的口径失真，新增
   `bench/input/`：`array_sum.c`（volatile 运行时数组长度初始化+加权求和）、
@@ -1089,7 +1105,7 @@ __goc_iat_thunk_GetCurrentProcessId:
   正确，编译/运行无超时）。当前 benchmark `.text`：toscc 总
   1620 B（比 clang 2720 B 小约 40.4%），input array_sum/sort_input/calls_input
   450/274/125 B。
-- 后续硬化（本计划落地）：
+- 已完成硬化（截至 ef883b8）：
   - 对象模式 goclib 多单元链接：`CoreLibrarySymbols` 把 core 模块里来自
     goclib 的函数/全局符号表传给 `goa.AssembleOpts.LibSyms`，COFF 的
     `.goc_lib:` 元数据让链接器把多个目标内联的同一库定义识别为同一份库
@@ -1127,7 +1143,7 @@ __goc_iat_thunk_GetCurrentProcessId:
 - **发射层 peephole（`src/goc/corepeephole.go`）**：当前 >500 行函数整体跳过，且每轮全量重算 liveness、每次只改一处并从 0 重扫。改为 worklist/单遍局部重试，只在必要时重算受影响基本块的 liveness；取消 500 行硬跳过；过渡方案是大函数只跑不依赖 `liveOut` 的局部规则（copy-op-copy、mov+add→lea、load-use 折叠、inc/dec 等）。
 - **CFG 内存优化（`src/core/memcfg.go` 的 `runCFGMemoryOpt`）**：去掉 `len(fn.Blocks) > 48 || len(keys) > 24` 的直接跳过，改用稀疏 key 状态和 worklist 数据流（保留 must-available、store/call 屏障和屏障处的状态收敛）；验收分支/循环存储转发、`atan/cbrt/fmtexp` 不挂起且输出正确。
 - **GVN 边界**：保持 `runGVN` 只做基本块内 load CSE，不恢复沿支配树的跨块 load 转发；跨块转发只由修正后的 `runCFGMemoryOpt` 负责，避免循环/分支 store 后的陈旧值。
-- **聚合拷贝 lowering（实测暴露的优先项）**：`printf("%.2f")` 的 `-core-x64` PE 为 411,648 B（`.text` 410,210 B），其中 `bi_to_digits` 的 `bi t = *x`（5164 B 结构体）被逐字节展开成约 5,168 组 load/store、6.3 万行汇编（约 370 KB `.text`），并因整函数全栈槽产生约 1.5 万条 `[rbp-x]` 存值和 129 KB 栈帧；同程序旧后端 `.text` 仅 72,277 B。应让聚合赋值/初始化走 `memcpy`/`rep movsb`（或按 8 字节分块），并与大函数分配/peephole 改进一起验收。
+- **聚合拷贝 lowering（已完成，`db8851d`）**：`printf("%.2f")` 原先 PE 411,648 B（`.text` 410,210 B），`bi_to_digits` 的 `bi t = *x`（5164 B）逐字节展开成约 5,168 组 load/store、6.3 万行汇编并整函数全栈槽（129 KB 栈帧）。现改为小对象 8 字节块 + 字节尾巴内联、大对象走共享字节循环 helper；同程序 PE 降到 50,176 B（`.text` 48,920 B，已小于旧后端 74,752 B），`bi_to_digits` 降到约 138 行，栈帧约 5 KB，多值浮点格式化输出与旧后端逐字节一致。剩余大函数退化主要来自 `vfmt`（约 4,127 行）、`tf128_fmt`（约 1,699 行）、`double_to_hex`（约 1,156 行），继续由上面的 regalloc/peephole/CFG 阈值改进处理。
 
 ### core-x64 PE 体积与按需链接实测
 
@@ -1138,11 +1154,11 @@ __goc_iat_thunk_GetCurrentProcessId:
   | `int main(void){return 0;}` | 1,536 B | 28 B | 1,536 B | 89 B |
   | `printf("hello\n")` | 3,584 B | 2,246 B | 6,656 B | 5,388 B |
   | `printf("n=%d\n", argc)` | 3,584 B | 2,354 B | 11,264 B | 10,212 B |
-  | `printf("%.2f\n", 3.25)` | 411,648 B | 410,210 B | 74,752 B | 72,277 B |
+  | `printf("%.2f\n", 3.25)` | 50,176 B | 48,920 B | 74,752 B | 72,277 B |
   | `bench/toscc/sieve.c` | 1,536 B | 277 B | 2,048 B | 689 B |
   | `bench/input/array_sum.c` | 1,536 B | 450 B | 2,048 B | 525 B |
 
-  `printf("%d")` 的 PE 文件虽仅 3,584 B，但 `.bss` 有 0x18008（Windows argv 缓冲），SizeOfImage 114,688 B；`%.2f` 的异常体积来自上述 `bi_to_digits` 逐字节聚合拷贝 + 大函数全栈槽。
+  `printf("%d")` 的 PE 文件虽仅 3,584 B，但 `.bss` 有 0x18008（Windows argv 缓冲），SizeOfImage 114,688 B；`%.2f` 经聚合拷贝 lowering 后 PE 已降到 50,176 B，`.bss` 为 0x2238，较大函数主要剩 `vfmt`/`tf128_fmt`/`double_to_hex` 的阈值退化。
 - **已做的前端按需裁剪**：`src/goc/corelib.go` 的 `attachCoreLibrarySyms` 从用户 AST 做符号扫描和传递闭包，只把用到的 goclib 函数/全局对象/原型并入 core 模块；`PruneUnreachableFunctions` 再删除不可达定义。`printf` 常量格式特化把纯文本导向 `fwrite`、简单整数导向 `printf_lite`，避免拉入整套浮点格式机。因此单文件整程序 PE 只含可达的 goclib 代码（`return 0` 仅 28 B `.text`，不会带入 printf/malloc）。
 - **实现前的链接期限制**：独立 `-c` 的每个目标会把该翻译单元需要的 goclib 函数内联进自身并写入 `.goc_lib:` 元数据；`gocld` 遇到重复库符号只保留第一个符号定义（`img.deduped`），不会删除后一个目标 `.text` 中已并入的字节（无归档 `.lib/.a` 成员抽取，也无 `--gc-sections` 级段回收）。实测两个都调用 `printf("%d")` 的单元各约 0x7bb `.text`，三对象链接后 `.text` 为 0x101e（近似两份之和）；两个都调用 `strlen` 的单元也各带一份 `strlen`。链接期函数级 GC 已按下节计划落地（见实现记录）。
 
@@ -1162,10 +1178,55 @@ __goc_iat_thunk_GetCurrentProcessId:
 **实现记录（链接期函数级 GC 已完成，行为等价版本）**：
 
 - 采用 `gocld` 侧按函数符号切分对象 `.text` 的方案，不改变 `goa` 对象格式。`coffmerge.go` 合并 COFF 对象时用顶层函数符号划定 `Image.textChunks`（跳过 section symbol 与含 `.L` 的基本块标签）；新增 `src/gocld/gctext.go`，以 `img.Entry`、非代码区 fixup（`.data`/`.rdata` 全局函数指针、跳转表、`.pdata` 等）为根沿重定位做可达性分析，删除不可达 chunk 与重复库定义对应的 chunk，并压缩 `.text`。被删 chunk 的符号移除；指向被压缩区间的 fixup 同步改偏移，section-base+addend 或跨 chunk 的目标改写为映射到新偏移的合成锚点符号；`UWRecs` 同步更新。`BuildPE`/`BuildELF` 入口调用该 pass。
-- 当前边界：`-c` 生成的可重定位对象仍完整保留本 TU 的 goclib 副本（不做对象内裁剪），COMDAT/函数分段对象格式和库归档按需抽取仍留作后续增强；压缩只作用于 `.text`，重复的 `.rdata/.data` 小数据未回收。
+- 当前边界：`-c` 生成的可重定位对象仍完整保留本 TU 的 goclib 副本（不做对象内裁剪），COMDAT/函数分段对象格式和库归档按需抽取仍留作后续增强；`.rdata/.data` 的顶层数据块回收已按下方记录补齐。
 - 验证：`gocld` 全测通过（新增 `TestGCTextDropsUnreachableAndDuplicateLibraryCode`，覆盖入口可达、数据段函数指针根保活、死函数删除、重复 `.goc_lib` 函数副本删除）；`goa` 全测通过；`src/goc` 的 `TestCoreX64Object*`、`TestCoreX64Golden`、`TestCoreX64ObjectMode*` 通过。实测两个都调用 `printf("%d")` 的单元加 main 链接：PE 5632 B -> 3584 B，`.text` 0x101e(4126 B) -> 0x88a(2186 B)；两个 `strlen` 单元加 main：`.text` 0x13a(314 B) -> 0x10f(271 B)；输出正确。`goc -core-x64 lib.o main.c` 混合链接（函数指针全局初始化 + 死函数）运行输出 `9`、PE 3584 B；`goc -core-x64 a.c b.c` 整程序路径输出正确、PE 3584 B。
 
-## 9. 风险与控制
+**实现记录（链接期 `.rdata/.data` 数据块 GC 已完成）**：
+
+- 仍不改变 `goa` COFF 对象格式：`coffmerge.go` 在合并 `.rdata/.data` 时，直接用该 COFF 节的顶层非 section 符号（跳过 `.L` 局部/块标签与空名/FILE/越界符号）按地址排序划分半开 `dataChunk`，写入 `Image.dataChunks`；无符号的填充字节始终保留。这样避免把数组内部标签切成可被错误删除的碎片。
+- 新增 `src/gocld/gcdata.go`：`gcData()` 在 `gcText()` 之后、布局之前运行。它以存活 `.text` 及固定区域的 fixup 为根，沿数据块自身的 relocations 做数据块图可达性传播；`G_goc_tls_index` 作为 PE TLS 头直接使用的符号额外保活。删除死块及其内部符号/fixup 站点，并把跨块引用/节相对引用改写到按新偏移生成的 `__gclink_danchor_<sect>_<hex>` 锚点；必要时推断 REL32 指令 trailer 调整 addend。任何无法安全重映射的 fixup 会放弃整次压缩并保留原 image，不会生成损坏链接结果。保留块按原偏移的 2 的幂对齐（上限 16 字节）插零填充；`pe.go` 合并数据段的 `.data` 起始偏移由 8 字节改为 16 字节对齐。`BuildPE` 与 `BuildELF` 均在 `gcText()` 后调用 `gcData()`。
+- 验证：新增 `TestGCDataDropsDeadAndDuplicateData`（入口代码保活、data→data 指针链、死链删除、重复库数据删除、符号偏移更新）与 `TestGCDataPreservesChunkAlignment`（压缩后 16 字节对齐块仍保持对齐）；`gocld`、`goa` 全测及 `src/goc` 的 `TestCoreX64Object*`/`TestCoreX64Golden`/`TestCoreX64ObjectMode*` 通过。真实对象链接：`dead_data.c`（含 4 KB 未引用 `dead_blob`）单对象 PE 7680 B -> 3584 B，`.data` 0x10d1 -> 0xd1，可执行文件中不再含 `DEADMARK`，运行输出正确；带静态数组/结构体/死数据的 `gc_cases.c` 链接 PE 5632 B -> 3584 B、`.data` 0x929 -> 0x129、死数据 marker 消失且输出一致。
+
+**实现记录（聚合拷贝 lowering 与 gctext 内联汇编标签修复）**：
+
+- `src/goc/coregen.go` 新增按需创建的内部静态 helper `aggCopyHelper`：签名 `void(dst *i8, src *i8, n i64)`，字节前向循环；`emitAggregateCopy` 对 ≤32 字节对象内联 8 字节块拷贝 + 字节尾巴，>32 字节生成一次 Call，避免大结构体赋值展开数千 IR 指令并触发大函数退栈。helper 名称带 unit 前缀并查重，避免多对象链接冲突。
+- `src/goc/corelib.go` 的 `typeHasBig` 改为带 visited 集合的 DFS，避免递归类型（自引用结构体）扫描无限递归（递归结构体的 core 类型转换仍未支持，另见后续）。
+- `src/gocld/gctext.go` 的 `coffTextFuncStarts` 改为跳过所有含 `.` 的局部标签，而不只跳过含 `.L` 的标签：goa 也会把内联汇编局部标签限定成 `func.next_arg` 这种形式，之前会把 `__goc_core_get_args` 从函数中间切开，链接期 GC 丢掉后半段，对象模式 `argc/argv` 运行访问异常；新增 `TestGCTextIgnoresDotPrefixedLocalLabels` 固化。
+- 验证：`src/gocld` 全测、`src/goc` 全包测试（约 323s，含新增 `TestCoreX64LargeAggregateCopy` 大小 137 字节结构体 + 自身赋值、PE 与 COFF 对象路径）通过；`printf("%.2f\n", 3.25)` 输出 `3.25`、PE 50,176 B（`.text` 48,920 B），多值浮点格式化（含 `%f/%e`、负数、0、极大/极小数）与旧后端输出完全一致；137 字节结构体复制程序直接编译与对象链接输出与旧后端一致。
+
+**实现记录（大函数热点值着色与局部 peephole，`aeeea3e`）**：
+
+- `src/goc/coreregalloc.go` 不再对 >400 值或 >64 块函数整函数退栈：新增 `selectCoreHotValues`，用 CFG 循环权重累计每个值的定义/使用/phi 入边权重，最多取 `maxColorValues = 600` 个热点值走原有图着色，其余值保持现有栈槽路径；输出顺序恢复原始 `fn.Values` 顺序，保证确定性。小函数行为不变。
+- `src/goc/corepeephole.go` 对 >500 行函数不再整体跳过：新增 `peepholeFuncLocal`，依次执行 `foldAlignPad` 及不依赖 liveness 的 `matchMovAddLea`、`matchGepBaseFold`、`matchIncDec`、`matchBranchFold` 局部规则，单遍线性处理（重写后回退一位以允许与上一行组合，全部规则严格缩短或一次性 add/sub→inc/dec，不会循环）。
+- 验证：新增 `TestCoreX64LargeFunctionHotValuesAndLocalPeephole`（360 个链式变量 + 360 次累加 + 40 个条件分支，覆盖 >600 值、>64 块、>500 行三条路径，直接运行退出码正确）；`src/goc` 全包测试通过（`go test -count=1 -timeout 20m .`，439.814s；改动前 323.210s，耗时增长来自大函数也进行着色/局部 peephole，属于体积换编译时间，后续可再按预算调优）；`bigfunc.c`（420 个链式变量）core PE 18,944 B→16,384 B、退出码与旧后端一致（103）。`printf("%.2f\n", 3.25)` PE 50,176 B→30,720 B（`-core-x64` 编译 3 次约 1.56–1.94s，改动前约 1.12–1.15s）；`float_many.c` PE 31,232 B、输出与旧后端 diff=0；生成汇编约 11,050 行→9,017 行（600 值无 peephole 时 31,232 B，400 值约 34,304 B，800 值约 29,696 B）。
+
+**实现记录（CFG 跨块内存转发改为稀疏 worklist，`0e3d9a4`）**：
+
+- `src/core/memcfg.go` 删除 `len(fn.Blocks) > 48 || len(keys) > 24` 的整函数跳过，并重写 `runCFGMemoryOpt`：状态从「每块一整套 key 的 dense map（含 top/bottom 哨兵）」改为稀疏 map，**缺失 key 即 bottom**，只保存当前路径上已 concrete 的 `key -> (value, typ)`；初始 top 通过 worklist 中尚未处理的块/前驱隐式实现（未处理前驱不约束交汇），标准 forward must-available 工作列表从 entry 出发，只在块 out 状态变化时把后继入队，直到不动点，不再受 512 轮固定上限影响。
+- 交汇 `meetMemStates` 只遍历较小 map 求交集（仅两边同 key 且同 value 类型/简化键才保留），`memStatesEqual` 做稀疏比较；`OpCall`/`OpInlineAsm`/volatile 访问清空 map 代替逐 key 清零；store 清除 may-alias 时只遍历当前活跃的稀疏 key，不再遍历全部函数 keys。
+- 修复/保持语义：入口状态为空（bottom），循环回边经 meet 会把只在一路存储的值收敛掉，避免循环/分支 store 后使用陈旧值；`load` 转发仍只针对非 pointer 标量；调用/内联汇编/volatile 仍是屏障。
+- 验证：`src/core` 全测通过（新增 `TestSimplifyCFGMemoryLoopStoreNotForwarded` 覆盖循环体内 store 后出口 load 不被转发、`TestSimplifyCFGMemoryBranchDifferentStoreNotForwarded` 覆盖两分支 store 不同值时交汇不转发、`TestCFGMemoryLargeFunctionForwarding` 用 61 块 + 26 个 alloca 独立 key 验证超过旧阈值仍转发）；`src/goc` 全包测试通过（`go test -count=1 -timeout 20m .`，394.558s，含新增大函数用例）；`gocld`、`goa` 全测通过；82/82 core-x64 黄金用例（含 `mathlib`、`mathlib2`、`fmtexp`、`fmt`、`printf` 相关）通过，无编译超时/挂起；重新构建的 `goc -core-x64` 编译 `printf("%.2f\n", 3.25)` 仍为 PE 30,720 B、运行输出 `3.25`，耗时约 1.62s。
+
+**实现记录（全函数图着色、全量 peephole、XMM/常量池与自动短跳转，95b1ef5）**：
+
+- `src/goc/coreregalloc.go` 重写为全函数 Chaitin-Briggs 图着色：按块维护 SSA liveness 的 bitset use/def 传递集合，干涉关系用 bitset 矩阵，simplify/select 用 degree 工作队列；不再对大函数按 600 值热点预算退化（`vfmt`/`tf128_fmt`/`double_to_hex` 等全值参与着色，未着色值仍留栈槽）。保留 phi move/操作数提示偏置着色与循环权重 spill 代价；XMM 值同步由分配器直接着到 XMM 寄存器。
+- `src/goc/corepeephole.go` 取消 >500 行函数的局部规则跳过，所有函数走完整 liveness 驱动 fixpoint：每轮批量执行互不冲突重写、liveness 传递用 bitset；新增共享 epilogue 合并（`foldSharedEpilogues`）、共享分支体合并（`foldSharedBranchBodies`）、比较链折叠为范围检查 + 64 位成员位图测试（`foldSharedBranchSets`）、`setcc+movzx` 前置 xor（`foldSetccMovzx`）、`mov+movsxd` 合并为 `movsxd dword [mem]`（`foldMovsxdLoad`）、冗余自拷贝与 load-selfmov 间隔折叠（`foldRedundantSelfMovs`/`foldLoadSelfMovGap`），并保留 copy-op-copy、mov+add→lea、load-use、inc/dec、地址折叠等局部规则。
+- core 中端：`src/core/mem2reg.go` 支持同宽指针 bitcast 别名下的标量 type-punning 提升与 float alloca；`src/core/memcfg.go` 增加 fresh alloca 的流敏感逃逸状态（未逃逸局部 alloca 不被未知指针 store 误杀，稀疏 worklist + escape meet）；`src/core/memopt.go` 规范化零偏移 GEP 基址；`src/core/simplify.go` 的 GVN 不再跨块共享整数比较，避免强制 setcc/movzx 物化；新增 `src/core/loadcse.go` 做跨块 must-available 标量 load CSE（循环回边和 store/call 屏障保持保守）。
+- `src/goc/corex64.go` / `vecx64.go`：XMM 值直接着色与寄存器间 XMM↔GPR 位转换（`emitBitCast`/`loadRawBits`，movq/movd）、F32/F64 浮点常量池去重进 `.rdata`、`prepareFrame` 按访问密度排序栈槽以让热点访问使用 8 位 rbp 位移、`OpCondBr` 直接 test 着色、变参浮点参数先物化再寄存器拷贝、整数/浮点 cast 更紧凑序列。
+- `src/goa/asm.go` / `api.go`：`AssembleSource`/`AssembleObject`/`AssembleWithObject` 启用 `autoRelax`，对同函数内以 `.` 开头的局部标签迭代尝试 rel8（`jmp` 5→2、`jcc` 6→2，最多 32 轮；只松弛同 section 局部标签，跨函数/全局符号保持 rel32）；低层 `NewAssembler().Assemble` 保持默认不启用，保留 `TestRel32Unaffected` 的显式 rel32 契约；新增 `src/goa/relax_test.go` 覆盖近跳转松弛、远跳转及全局目标保持 rel32。
+- 验证与结果：`src/goc` 全包测试通过（`go test -count=1 -timeout 20m .`，339.760s）、`src/goa`（含新增自动松弛单测）、`src/core`、`src/gocld` 全测通过；`tools/coregolden` 82/82 通过；临时构建的 `-core-x64` 编译器编译 `printf("%.2f\n", 3.25)` 输出 `3.25`，PE **19,968 B**、`.text` **18,850 B**（上一轮 opt26 为 PE 22,528 B/`.text` 21,320 B；clang `-Oz` 基线 PE 23,040 B/`.text` 11,168 B，当前 PE 小 3,072 B，`.text` 约为 clang 的 1.69×）。多文件 `a.c b.c` 直接编译与分别 `-c` 后链接均运行输出 `42 3.25`。
+
+## 9. 当前评估与下一步优先级（截至 95b1ef5）
+
+- **P0 大函数体积与代码密度（本轮已完成一轮）**：全函数 bitset 图着色（取消 600 热点上限）、全量 liveness peephole（共享 epilogue/分支体/分支集合、setcc/movsxd/自拷贝折叠等）、CFG 逃逸状态与跨块 load CSE、XMM 直接着色/位转换/浮点常量池/帧槽密度排序、goa 自动 rel8 短跳均已落地。`printf("%.2f")` 当前 PE 19,968 B / `.text` 18,850 B（clang `-Oz` 23,040 / 11,168）；下一批优先候选是 CFG 块布局 chain-cover、常量池/大整数与分支表优化，继续压缩 `vfmt`/`tf128_fmt`/`double_to_hex`，验收保持黄金 82/82、benchmark 不回退并观察大函数编译耗时。
+- **P0 正确性测试补强**：增加差分/随机小 C 语料，覆盖指针 `++/--`、复合赋值、数组/结构体、函数指针、volatile/别名；在切换默认后端前作为门槛。
+- **P2 对象格式 COMDAT / 按需抽取**：链接期函数级 `.text` GC 与 `.rdata/.data` 顶层数据块回收已由 `gocld` 落地（见上文实现记录）；剩余 `goa` 分节/COMDAT 与库归档抽取工作量较大，仅在明确需要时再做。
+- **P1 `fib` / `calls_input` 性能（1.54x）**：这里不是尾递归/累加器模式，而是二叉自递归；优先降低每次调用开销（排查无用 callee-saved 保存/对齐、栈帧与调用区），再评估纯函数递推的定向迭代化。
+- **P2 `matmul` 跨步点积 SSE2（2.23x）**：`B[k*8+j]` 需要 gather/pack，SSE2 无原生 gather，收益有限且会增加体积；放在 P0 后做 A/B。
+- **暂不优先 `globals` 常量折叠（3.23x）**：差距主要来自 clang 对闭式程序的常量折叠；追平需要“带内存循环求值”，与先前范围决策冲突，除非重新明确调整范围。
+- **后置 M3（toscc/RV32/Thumb）**：当前只有共享 IR 与 TargetInfo 骨架。
+
+## 10. 风险与控制
 
 - 最大风险是范围膨胀：每加一种 C 扩展/目标前先评估是否必须进入核心，优先做 goc/TinyOS
   真实程序需要的特性。
