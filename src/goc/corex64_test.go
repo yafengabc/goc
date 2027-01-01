@@ -2330,6 +2330,23 @@ int main(void) { return f(2047); }`
 	coreRunExit(t, src, 2047)
 }
 
+func TestCoreX64SelectedCompareAcrossCall(t *testing.T) {
+	src := `
+int id(int x) { return x; }
+int main(void) {
+    int x = 5;
+    int c = (x == 5);
+    int y = id(3);
+    if (c) return y + 39;
+    return y;
+}`
+	asm := coreAsmFor(t, src)
+	if strings.Contains(asm, "sete") {
+		t.Fatalf("non-adjacent compare should be selected into the branch:\n%s", asm)
+	}
+	coreRunExit(t, src, 42)
+}
+
 func TestCoreX64FusedFCmpUnorderedBranch(t *testing.T) {
 	coreRunExit(t, `
 int main(void) {

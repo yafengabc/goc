@@ -1241,6 +1241,7 @@ __goc_iat_thunk_GetCurrentProcessId:
 - 新增 `-core-no-peephole`（`CoreX64Options.NoPeephole`）临时关闭最终汇编 peephole，按“先 IR/no-peephole 分析、再开 peephole 复验”的流程评估 IR 优化。据此新增 `foldImpliedSelects`：单条件前驱块内若 select 使用同一条件（包括 GVN 不跨块共享而保留的等价 `icmp` 定义），直接选择对应边方向的臂，消除 else-if if-conversion 留下的重复 `cmp`+`cmov`。no-peephole 下 `vfmt` 汇编 7202→7182 行，开 peephole 后 6062→6045 行，`.text` 17,164→17,108 B（0x42d4）；新增 `TestSimplifyImpliedEdgeSelect`。
 - `src/goc/corex64.go`：新增 `spillValueLiveBlocks` 做 CFG 级 SSA 活性分析，`prepareFrame` 对活跃基本块集合不相交的 8 字节标量 spill/callSpill 槽做共享复用（局部数组 alloca 仍独立分配），减少栈帧大小和 `[rbp]` 位移编码；`printf("%.2f")` `.text` 17,108→16,986 B（0x425a），no-peephole/peephole 行数保持 7182/6045，黄金 82/82，toscc/input benchmark 不回退。
 - `src/goc/corex64.go`：`emitStore` 对能编码的整数/空指针常量直接发射 `mov <width> [mem], imm`（64 位仅在 imm32 符号扩展可表示时，零值宽 store 仍走异或寄存器以缩短编码），不再先物化到 rax 再写入；no-peephole 下 `printf("%.2f")` 汇编 7182→7064 行，开 peephole 后 6045→6044 行，`.text` 16,986→16,984 B，toscc/input benchmark 保持不变。另试验把 RA 着色后 recolor 合并从 phi 对扩展到所有 operand/result hint 对：`printf("%.2f")` `.text` -31 B，但 toscc/input 小 benchmark 回退 +10/+7 B，未保留。
+- `src/goc/x64sel.go`（薄 pre-RA 选择层第一步）：新增 `x64Selection`/`buildX64Selection`，在寄存器分配前统一决定 CondBr/Select 的 compare 融合（`fusedCmp`）。RA 的 `opsOf` 直接消费该计划延长比较操作数生命周期，因此同块内非相邻的 compare（可跨普通指令/调用）也能在终结符处发射，不再依赖 alloca 相邻限制；emitter 只读取同一计划。`printf("%.2f")` `.text` 16,984→16,907 B（0x420b）、peephole 汇编 6044→6033 行、no-peephole 7064→7054 行；toscc 总 `.text` 1434→1428 B，input 422/241/113 B 不回退。新增 `TestCoreX64SelectedCompareAcrossCall`。
 
 ## 9. 当前评估与下一步优先级（95b1ef5 评估；最新快照见上条记录）
 

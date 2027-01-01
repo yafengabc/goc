@@ -111,7 +111,7 @@ const (
 // The implementation uses per-block bitsets and a bitset interference matrix,
 // so it scales to large functions (vfmt/tf128_fmt/double_to_hex) without
 // falling back to a hot-subset allocation.
-func allocateCoreRegisters(fn *core.Function, skip map[*core.Value]coreRematAddr, extraXMM bool) *coreRegAllocResult {
+func allocateCoreRegisters(fn *core.Function, skip map[*core.Value]coreRematAddr, fusedCmp map[*core.Instr]*core.Instr, extraXMM bool) *coreRegAllocResult {
 	res := &coreRegAllocResult{color: map[*core.Value]string{}}
 	if fn == nil {
 		return res
@@ -213,24 +213,6 @@ func allocateCoreRegisters(fn *core.Function, skip map[*core.Value]coreRematAddr
 			}
 		}
 	}
-	fusedCmp := map[*core.Instr]*core.Instr{}
-	for _, b := range fn.Blocks {
-		if b == nil {
-			continue
-		}
-		for _, in := range b.Instrs {
-			if in == nil || in.Op != core.OpSelect || len(in.Args) != 3 || in.Args[0] == nil {
-				continue
-			}
-			cond := in.Args[0]
-			if cond.Def == nil || cond.Def.Op != core.OpICmp || cond.Block != b ||
-				len(cond.Def.Args) != 2 || useCount[cond] != 1 {
-				continue
-			}
-			fusedCmp[in] = cond.Def
-		}
-	}
-
 	// Cache per-instruction operand IDs (including fused compare operands) to
 	// avoid reallocating slices on every liveness/interference pass.
 	opsCache := make(map[*core.Instr][]int, n)

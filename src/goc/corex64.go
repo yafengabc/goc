@@ -32,6 +32,7 @@ type x64Gen struct {
 	slots        map[*core.Value]int
 	objOff       map[*core.Instr]int
 	useCount     map[*core.Value]int
+	sel          *x64Selection
 	regAlloc     *coreRegAllocResult
 	remat        map[*core.Value]coreRematAddr
 	saveSlots    map[string]int
@@ -656,7 +657,8 @@ func (g *x64Gen) prepareFrame(fn *core.Function) error {
 			}
 		}
 	}
-	g.regAlloc = allocateCoreRegisters(fn, g.remat, !g.vectorize)
+	g.sel = buildX64Selection(fn, g.useCount)
+	g.regAlloc = allocateCoreRegisters(fn, g.remat, g.sel.fusedCmp, !g.vectorize)
 	used := 0
 	g.tempSlot = 0
 	// Only values that were not assigned a physical register need frame slots.
@@ -1677,66 +1679,26 @@ func (g *x64Gen) emitCmpRegImmW(reg string, imm int64, width32 bool) {
 	g.emitCmpRegImm(reg, imm)
 }
 
-// cmpAdjacentToTerm reports whether only non-emitting pseudo instructions
-// (alloca, whose frame address is rematerialized) sit between cmp and the
-// block terminator. Such instructions produce no machine code and define no
-// allocated register, so fusing the compare into the terminator is safe.
-func cmpAdjacentToTerm(b *core.Block, cmp *core.Instr) bool {
-	if b == nil || cmp == nil || len(b.Instrs) < 2 {
-		return false
-	}
-	for i := len(b.Instrs) - 2; i >= 0; i-- {
-		in := b.Instrs[i]
-		if in == cmp {
-			return true
-		}
-		if in == nil || in.Op != core.OpAlloca {
-			return false
-		}
-	}
-	return false
-}
-
 func (g *x64Gen) fusedICmpForTerm(b *core.Block, in *core.Instr) *core.Instr {
-	if b == nil || in == nil || in.Op != core.OpCondBr || len(in.Args) != 1 {
+	if b == nil || in == nil || in.Op != core.OpCondBr {
 		return nil
 	}
-	cond := in.Args[0]
-	if cond == nil || cond.Def == nil || cond.Block != b || cond.Def.Op != core.OpICmp || len(cond.Def.Args) != 2 {
+	cmp := g.selectedCmp(in)
+	if cmp == nil || cmp.Op != core.OpICmp {
 		return nil
 	}
-	if g.useCount[cond] != 1 {
-		return nil
-	}
-	// Require the compare to precede the branch with only non-emitting allocas
-	// between, so extending operand lifetimes to the branch cannot overlap a
-	// later allocated def.
-	if !cmpAdjacentToTerm(b, cond.Def) {
-		return nil
-	}
-	return cond.Def
+	return cmp
 }
 
 func (g *x64Gen) fusedFCmpForTerm(b *core.Block, in *core.Instr) *core.Instr {
-	if b == nil || in == nil || in.Op != core.OpCondBr || len(in.Args) != 1 {
+	if b == nil || in == nil || in.Op != core.OpCondBr {
 		return nil
 	}
-	cond := in.Args[0]
-	if cond == nil || cond.Def == nil || cond.Block != b || cond.Def.Op != core.OpFCmp || len(cond.Def.Args) != 2 {
+	cmp := g.selectedCmp(in)
+	if cmp == nil || cmp.Op != core.OpFCmp {
 		return nil
 	}
-	if g.useCount[cond] != 1 {
-		return nil
-	}
-	if !cmpAdjacentToTerm(b, cond.Def) {
-		return nil
-	}
-	switch cond.Def.Pred {
-	case core.CmpOeq, core.CmpEq, core.CmpOne, core.CmpNe,
-		core.CmpOlt, core.CmpOle, core.CmpOgt, core.CmpOge:
-		return cond.Def
-	}
-	return nil
+	return cmp
 }
 
 func (g *x64Gen) emitBlock(fn *core.Function, b *core.Block) error {
@@ -3587,18 +3549,14 @@ func (g *x64Gen) addIndex(baseReg string, idx *core.Value, size int64) error {
 }
 
 func (g *x64Gen) icmpForSelect(b *core.Block, in *core.Instr) *core.Instr {
-	if b == nil || in == nil || in.Op != core.OpSelect || len(in.Args) != 3 {
+	if b == nil || in == nil || in.Op != core.OpSelect {
 		return nil
 	}
-	cond := in.Args[0]
-	if cond == nil || cond.Def == nil || cond.Def.Op != core.OpICmp ||
-		cond.Block != b || len(cond.Def.Args) != 2 {
+	cmp := g.selectedCmp(in)
+	if cmp == nil || cmp.Op != core.OpICmp {
 		return nil
 	}
-	if g.useCount[cond] != 1 {
-		return nil
-	}
-	return cond.Def
+	return cmp
 }
 
 func cmpCondSuffix(pred core.CmpPred) (string, bool) {
