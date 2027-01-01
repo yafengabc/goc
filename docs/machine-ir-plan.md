@@ -106,6 +106,7 @@ Core SSA IR → RIR8/V2 lowering/合法化 → RIR8/V2 bytecode IR（CFG/虚拟�
 ### 3.2 包职责
 
 - `core/machine`：CFG/Function/Module/Block/vreg/Operand/栈槽、通用指令容器、OpInfo/TargetInfo 接口、pass 框架、verifier、打印。
+- 共享目标/分析接口层（放在 `core` 根包，体量增大后可拆 `core/target`、`core/analysis`、`core/emit`）：Target/DataLayout/ABI/Legalizer、AliasAnalysis/MemoryEffects、LoopInfo、PassManager 分析缓存、TargetEmitter/输出契约；不依赖具体 ISA 或物理 MachineIR 后端。
 - `core/amd64`：x64 opcode/OpInfo、isel、ABI（win64/sysv64）、寄存器类/约束、发射。
 - `core/riscv`：RV32（后续 RV64）opcode/OpInfo、isel、ABI、寄存器类/约束、发射。
 - `core/rir8`：RIR8/V2 bytecode IR/OpInfo/TargetInfo、Core IR → bytecode lowering（含 >8 位类型/指针/浮点/varargs/聚合体合法化到 VM 模型）、常量池/符号表、局部优化、verifier、字节码发射；RIR64 扩展作为同一 package 的方言/宽度配置。
@@ -164,7 +165,7 @@ Core SSA IR → RIR8/V2 lowering/合法化 → RIR8/V2 bytecode IR（CFG/虚拟�
    - RV32 MIR → 汇编文本发射，先跑通整数/指针子集。
    - 运行依赖固定版本、可复现：在仓库脚本/CI 中明确 QEMU/工具链路径与版本；若外部兄弟仓库工具链不能稳定用于 CI，则增加仓内最小 RV32 解释器或 golden 运行脚本，不把未固定路径的 `rv32c/toscc` 作为唯一验收手段。
    - 运行 `bench/toscc` 纯 32 位整数/指针程序与 x64 对照。
-   - **到达本检查点后立即并行启动 P2 的 x64 MIR isel/ABI/parity 工作**，不必等 P1 合法化和全部语料完成，避免生产必选的 x64 后端长期延后。
+   - **到达本检查点后先进入 P1.5 做多后端公共基础设施收口，随后再并行启动 P2**；不必等 P1 合法化和全部语料完成，但 Target/ABI/Legalizer、opcode 边界和 alias 接口必须先定，避免生产必选的 x64 后端与后续目标各自固化一套实现。
 5. **合法化层**
    - i64 → 寄存器对/32 位序列或 helper；f32/f64 → 软浮点/helper；varargs、结构体按值参数/返回拆解；明确 long double 等不支持能力并诊断。
 6. **共享 pass 验证**
@@ -172,7 +173,41 @@ Core SSA IR → RIR8/V2 lowering/合法化 → RIR8/V2 bytecode IR（CFG/虚拟�
 
 **P1 验收**：RV32 上选定整数/指针 C 语料编译运行，输出与 x64/clang 对照一致；MIR verifier 全过；新增测试不依赖 x64 专属路径；运行对拍命令在干净环境可按文档复现。
 
-### P2 — x64 MachineIR 与 win64/linux64 统一（在 P1 最小闭环检查点后并行启动）
+### P1.5 — 多后端公共基础设施收口（P2/P3 前置，当前优先）
+
+目的：趁 x64 MIR parity 和 RIR8/V2 尚未大规模展开，把已经验证的 RV32/旧 x64 经验收口成共享接口，避免后续每个目标重复实现 lowering/ABI/alias/emitter。本阶段只做接口化、抽取和现有代码迁移，不追求 LLVM 级完整实现；暂不实现的项保留 hook 与明确边界，但接口契约先冻结。
+
+1. **统一 Target/DataLayout/ABI/Legalizer**
+   - 统一 `core.TargetInfo` 与 `machine.TargetInfo` 的关系（单一主描述或明确投影），消除两份指针宽度/字宽/对齐/合法宽度来源漂移；继续遵循目标描述显式挂载到 Module/流水线。
+   - 定义 `TargetABI`/`TargetLowering` 等价接口：类型合法化（整数/浮点/指针宽度、合法宽度集合）、聚合体布局与分类、参数/返回/varargs/sret/byval 位置、栈对齐、callee/caller-save 与 call-clobber、常量和全局寻址。目标私有规则通过 hook 提供。
+   - 抽取 `riscv/lower.go`、`amd64/lower.go` 中的公共合法化/ABI 逻辑到共享框架；暂不支持特性返回明确诊断，不做静默截断。
+2. **清理共享 MachineIR 的 opcode 边界**
+   - 泛型 `machine` OpTable 只保留真正目标无关的 op（move/copy、基本算术/比较、通用 load/store、转换、控制流等）；将当前泛型表中的 RISC-V 风格 op（如 `Addi/Seqz/Snez/Lw/Sw/...`）迁到 `core/riscv` 的目标私有区（`>= OpTargetBase`）。
+   - 同步更新 verifier/parse/print/共享 pass 和 riscv/amd64 lowering/emitter；保证同一进程加载多个目标时 TargetInfo/OpTable 隔离，不通过字符串名称猜测 op 语义。
+3. **Alias/Memory-effects 接口**
+   - 把现有 `core/memopt.go` 的 `memoryRoot`/根对象判别提升为共享 `AliasAnalysis`/`MemoryEffects` 接口：支持 distinct globals/allocas、GEP 零偏移，未知/逃逸指针保守 may-alias。
+   - 定义 volatile/atomic/对齐/call/未知内存 clobber 的查询语义；core 的 load 转发/store 消除、MIR 栈槽转发、共享 DSE/清理使用同一接口。先做保守实现和负例测试，不要求完整的 points-to/SCEV。
+4. **LoopInfo 与分析管理**
+   - 从现有 `pureloop.go`/`lsr.go` 等抽取共享自然循环/LoopInfo（入口、回边、前驱块、嵌套关系，可先做满足现有 pass 的简化版）；现有循环 pass 改用它。
+   - 在 `PassManager` 上增加显式分析缓存和失效规则（CFG/指令/函数变化时失效对应分析）；没有消费者的分析不强制实现。
+5. **Emitter/object 输出契约**
+   - 定义统一的 `TargetEmitter`/输出契约：函数入口、全局数据/只读数据、符号与可见性、常量池、重定位、调用目标、分支偏移/松弛等，明确“汇编文本”和“对象文件”两种输出边界。
+   - RV32 的 GNU asm + 仓内解释器、x64 的现有 `goa` 汇编链路先作为两个适配实现；共享 ABI/帧元数据不复制。暂不实现 LLVM 式完整 MC/反汇编器，但保留扩展点。
+6. **Machine 层接口预留（增量实现）**
+   - 在现有 liveness + Chaitin-Briggs RA 上抽象目标寄存器类、固定寄存器、call-clobber、spill 成本、栈槽约束 hook；为后续 live interval、coalescing、rematerialization、spill 成本、shrink-wrap 预留接口。
+   - 暂不实现完整指令调度和 LLVM 式 MachineLoop 优化；只在 P2 x64 MIR 确有需要时增量加入，不阻塞 P1.5。
+7. **调试/EH/IPA 边界**
+   - 最小预留 source location（函数/指令位置）与栈帧/unwind 元数据接口；即使暂不生成 DWARF/CodeView/`.pdata/.eh_frame`，也要让后续能加而不改遍 IR/MIR/发射器。
+   - 保留并完善现有 `inline.go`/死函数裁剪的最小能力；调用图/函数属性/全局 DCE 作为后续增量，不纳入 P1.5 阻塞项。
+
+**P1.5 验收**：
+- `cd src/core && go test ./...` 通过；RV32 汇编/解释器对拍、现有 x64 golden、`src/goc`/`src/goa` 相关测试不回归。
+- 泛型 `machine` 表无 RISC-V 专有 opcode；多目标 OpTable 隔离负例通过；`riscv`/`amd64` lowering 使用统一 Target/ABI/Legalizer 接口（至少公共查询路径和接口实现落地）。
+- 共享 alias 接口接入 core memopt 与 MIR 栈槽转发各至少一处，附 volatile/call-clobber/unknown alias 负例；LoopInfo 接入至少一个现有循环 pass；PassManager 分析失效有单测。
+- Emitter 输出契约至少被 RV32/x64 适配；source location/unwind 接口文档与字段/空实现预留完成。
+- 确认共享层未泄漏 x64 寻址、RISC-V opcode 或 VM 宽度语义；新增接口不明显拖慢 `vfmt`/`tf128_fmt` 编译。
+
+### P2 — x64 MachineIR 与 win64/linux64 统一（P1.5 基础设施收口后启动）
 
 1. **x64 MachineIR 表达**
    - 在 `core/amd64` 定义 x64 OpInfo 与操作数约束：EFLAGS 隐式 def-use、`cmp+jcc` 融合为目标私有形态、二地址/固定寄存器（div/shift/call）、`base+index*scale+disp`/RIP 相对寻址、立即数宽度、GPR/XMM/栈槽寄存器类、call-clobber、Win64 shadow space/16 字节对齐。
@@ -276,6 +311,7 @@ Core SSA IR → RIR8/V2 lowering/合法化 → RIR8/V2 bytecode IR（CFG/虚拟�
 - 现有回归：`coregolden` 82/82，`src/goc`/`src/core`/`src/goa` 测试通过，`bench/toscc`/`bench/input` 回退需明确记录；
 - 体积门槛：x64 `printf("%.2f\n", 3.25)` 等基线不回退；新后端记录 `.text`；
 - peephole 归因：使用 `-core-no-peephole` 对每条迁移规则做“MIR/IR 实现关 peephole”与“旧路径开 peephole”的 `.text`/golden/benchmark 对照，确认收益来源且不重复维护；
+- 多后端接口回归（P1.5）：泛型 OpTable 隔离、Target/DataLayout/ABI/Legalizer 一致性、alias/LoopInfo/PassManager 失效单测、Emitter 符号/重定位/输出契约、源位置/unwind 接口预留检查；
 - 编译耗时门槛：大函数（`vfmt`/`tf128_fmt`）不得因 MIR/verifier 超时或明显退化；
 - 测试命令：`cd src/core && go test ./...`；`cd src/goc && go test -run 'TestCoreX64|TestCoreGen' .`。
 
@@ -283,7 +319,8 @@ Core SSA IR → RIR8/V2 lowering/合法化 → RIR8/V2 bytecode IR（CFG/虚拟�
 
 - **范围膨胀**：P4/P5 明确延后；第三后端按序为 P3 RIR8/V2，排在 x64/RV32 之后；先 RV32 小闭环 + x64 必选 MIR，再推进字节码目标；P0 拆成 P0a/P0b，不让 Module 符号模型阻塞正确性修复。
 - **过度设计**：P0 只冻结最小共享接口和条件值语义，不在没有真实目标消费方时冻结完整 flags/条件码/寻址模型；目标私有细节随对应后端落地迭代。
-- **阶段顺序**：P1 达到最小整数/指针闭环检查点后立即并行推进 P2 x64 parity，避免通用框架在 RV32 上长期打转而生产 x64 迁移延后；P3 RIR8/V2 排在 P2 稳定后，不抢跑稀释原生后端主线。
+- **阶段顺序**：P1 达到最小整数/指针闭环检查点后，先做 **P1.5 多后端公共基础设施收口**，再推进 P2 x64 parity，避免各目标重复实现 lowering/ABI/emitter；P3 RIR8/V2 排在 P2 稳定后。
+- **基础设施先于多后端扩张**：P1.5 完成前不启动 P3/RIR8 和新原生后端，P2 的 parity 扩展也以接口收口为前提；只允许不固化新 ABI/合法化/输出逻辑的现有缺陷修复。接口优先服务已有 RV32/x64，避免为了假想需求过度设计。
 - **字节码后端定位**：RIR8/V2 是 Core SSA IR 之后的独立 bytecode target，不提升为共享 IL，不硬塞进 `core/machine` 的物理寄存器/帧布局/原生对象链路；RIR64 仅作为 bytecode 方言配置，避免共享中端被 VM 宽度/指令语义污染。
 - **双重后端维护**：x64 旧路径保留为 oracle，设迁移清单和删除条件；不同时维护多套语义不一致的选择逻辑；x64 MIR 的浮点/varargs/聚合/重定位 parity 未完成前不切默认。
 - **目标特性泄漏**：共享 `machine` 通过 OpInfo/TargetInfo 查询语义；目标专用 op/约束留在 ISA 包；目标元数据显式挂在 Module/流水线上，不用 `init()` 全局注册。
@@ -295,11 +332,14 @@ Core SSA IR → RIR8/V2 lowering/合法化 → RIR8/V2 bytecode IR（CFG/虚拟�
 
 ## 8. 立即可执行的下一步
 
+> **当前优先：P1.5 多后端公共基础设施收口**。P0/P1 已完成项以下保留为验收基线；P2/P3 在 P1.5 验收后启动。
+
 1. **P0a**：完成 `machine` CFG/Dominators/def-use + 强 `Verify`（单定义、按边语义的 phi 支配、前驱一致、OpInfo 操作数检查）；验证器在测试/CI 默认开关、生产可关闭。
 2. **P0a**：补 `SimplifyBranches` 宽度和不可达块/phi 清理；switch 改为显式 `OpSwitch` 终结符并修掉 `lowerSwitch` 的 pseudo 前驱/phi 问题。
 3. **P0a**：冻结最小 OpInfo/TargetInfo 接口与所有权（显式挂载、无全局注册、opcode 隔离）；统一 `OpCmp -> 条件值 -> CondBr/Select` 语义，目标 flags 融合规则留到对应原生后端（P2/P4/P5）。
 4. **P0a**：增加 `src/core/cmd/mirtool` 与 verifier/pass 负例测试，确保 x64/RV32 双 MIR 通过强 verifier；同时记录大函数验证/优化耗时。
 5. **P0b**：补 Module Global/符号/外部函数签名模型，随后开启外部调用签名/参数数量校验。
 6. **进入 P1**：先实现 RV32 `StackSlot` + ABI + liveness/phi 消除 + 参数化 Chaitin-Briggs RA + 汇编文本发射，固定可复现的 RV32 运行验证环境；先跑通 `bench/toscc` 纯 32 位整数/指针用例。
-7. **P1 最小闭环通过后**：立即并行启动 P2 x64 MIR 的 flag 融合、XMM/浮点/varargs/聚合/重定位 parity 工作，并明确“发射汇编给现有 `goa`”的边界；peephole 按 §5.1 先迁共享 MIR 的 CFG/copy/栈槽清理，再迁 x64 目标 MIR 地址/访存模式，最后用 `-core-no-peephole` 归因并收缩文本 peephole。
-8. **P2 稳定后进入 P3（第三后端 RIR8/V2）**：新建 `src/core/rir8`，在 Core SSA IR 之后接独立 lowering → bytecode IR → verifier/局部优化 → bytecode image 链路；先跑通整数/指针和 >8 位类型合法化语料并用 RIR8/V2 VM 对拍 x64，再评估常量池/槽压缩/superinstruction 与后续 RIR64 方言；不经过原生 MachineIR 的物理 RA/帧布局/汇编对象层。
+7. **P1.5（当前优先）**：按 §4 P1.5 补齐多后端基础设施：统一 Target/DataLayout/ABI/Legalizer；清理 `machine` 泛型表中的 RISC-V 专有 opcode；抽取 AliasAnalysis/MemoryEffects、LoopInfo/分析缓存；定义 Emitter/输出契约；预留 machine 层与 source location/unwind 接口，并用 RV32 解释器、x64 golden 验证不回退。
+8. **P1.5 验收通过后**：启动 P2 x64 MIR 的 flag 融合、XMM/浮点/varargs/聚合/重定位 parity 工作，并明确“发射汇编给现有 `goa`”的边界；peephole 按 §5.1 先迁共享 MIR 的 CFG/copy/栈槽清理，再迁 x64 目标 MIR 地址/访存模式，最后用 `-core-no-peephole` 归因并收缩文本 peephole。
+9. **P2 稳定后进入 P3（第三后端 RIR8/V2）**：新建 `src/core/rir8`，在 Core SSA IR 之后接独立 lowering → bytecode IR → verifier/局部优化 → bytecode image 链路；先跑通整数/指针和 >8 位类型合法化语料并用 RIR8/V2 VM 对拍 x64，再评估常量池/槽压缩/superinstruction 与后续 RIR64 方言；不经过原生 MachineIR 的物理 RA/帧布局/汇编对象层。
