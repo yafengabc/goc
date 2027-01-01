@@ -181,6 +181,28 @@ func randomBinary(b *core.Builder, rng *rand.Rand, lhs *core.Value, x *core.Valu
 }
 
 func buildSeedModule(seed int) *core.Module {
+	switch seed % 3 {
+	case 1:
+		return buildSeedAggFloatModule(seed)
+	case 2:
+		return buildSeedVarargsModule(seed)
+	default:
+		return buildSeedIntModule(seed)
+	}
+}
+
+func seedKind(seed int) string {
+	switch seed % 3 {
+	case 1:
+		return "agg_float"
+	case 2:
+		return "varargs"
+	default:
+		return "i32_cfg"
+	}
+}
+
+func buildSeedIntModule(seed int) *core.Module {
 	rng := rand.New(rand.NewSource(int64(seed)))
 	m := core.NewModule(fmt.Sprintf("seed%d", seed), core.X86_64Windows())
 	fn, _ := m.NewFunction("f", core.FuncOf(core.I32, []*core.Type{core.I32}, false), []string{"x"})
@@ -241,8 +263,132 @@ func buildSeedModule(seed int) *core.Module {
 	return m
 }
 
+// buildSeedAggFloatModule generates a struct/float mix: field stores and loads,
+// whole-aggregate copy, float conversion/round-trip and a branch on fcmp.
+func buildSeedAggFloatModule(seed int) *core.Module {
+	rng := rand.New(rand.NewSource(int64(seed)))
+	m := core.NewModule(fmt.Sprintf("seed_agg_%d", seed), core.X86_64Windows())
+	agg := core.StructOf("SeedAgg",
+		core.Field{Name: "i", Type: core.I32},
+		core.Field{Name: "f", Type: core.F64},
+		core.Field{Name: "j", Type: core.I32},
+	)
+	fn, _ := m.NewFunction("f", core.FuncOf(core.I32, []*core.Type{core.I32}, false), []string{"x"})
+	b := core.NewBuilder(fn)
+	x := fn.Params[0]
+	z := b.ConstInt(0, core.I32)
+	f0 := b.ConstInt(0, core.I32)
+	f1 := b.ConstInt(1, core.I32)
+	f2 := b.ConstInt(2, core.I32)
+	c1 := int64(rng.Intn(21) - 10)
+	c2 := int64(rng.Intn(21) - 10)
+	c3 := int64(rng.Intn(21) - 10)
+	fm1 := float64(rng.Intn(8)+1) / 4.0
+	fa1 := float64(rng.Intn(12)-6) / 2.0
+	thresh := float64(rng.Intn(5)-1) / 2.0
+
+	p := b.Alloca(agg, 8)
+	pi := b.GEP(p, z, f0)
+	pf := b.GEP(p, z, f1)
+	b.Store(pi, b.Add(x, b.ConstInt(c1, core.I32)), 4, false)
+	xf := b.SIToFP(x, core.F64)
+	fv := b.FAdd(b.FMul(xf, b.ConstFloat(fm1, core.F64)), b.ConstFloat(fa1, core.F64))
+	b.Store(pf, fv, 8, false)
+
+	q := b.Alloca(agg, 8)
+	whole := b.Load(p, 8, false)
+	b.Store(q, whole, 8, false)
+	qi := b.GEP(q, z, f0)
+	qf := b.GEP(q, z, f1)
+	qj := b.GEP(q, z, f2)
+	iv := b.Load(qi, 4, false)
+	fdec := b.Load(qf, 8, false)
+	f32 := b.FPTrunc(fdec, core.F32)
+	f64 := b.FPExt(f32, core.F64)
+	cond := b.FCmp(core.CmpOgt, f64, b.ConstFloat(thresh, core.F64))
+	conv := b.FPToSI(f64, core.I32)
+
+	left := fn.NewBlock("left")
+	right := fn.NewBlock("right")
+	merge := fn.NewBlock("merge")
+	b.CondBr(cond, left, right)
+
+	b.SetBlock(left)
+	lv := randomBinary(b, rng, b.Add(conv, iv), x, c2)
+	b.Br(merge)
+	b.SetBlock(right)
+	rv := randomBinary(b, rng, b.Sub(conv, iv), x, c3)
+	b.Br(merge)
+
+	b.SetBlock(merge)
+	r := b.Phi(core.I32)
+	b.Store(qj, r.Result, 4, false)
+	out := b.Load(qj, 4, false)
+	b.Ret(out)
+
+	b.AddIncoming(r, left, lv)
+	b.AddIncoming(r, right, rv)
+	return m
+}
+
+// buildSeedVarargsModule generates a variadic helper that walks 8-byte
+// argument slots with va_start, called from a seeded wrapper function.
+func buildSeedVarargsModule(seed int) *core.Module {
+	rng := rand.New(rand.NewSource(int64(seed)))
+	m := core.NewModule(fmt.Sprintf("seed_va_%d", seed), core.X86_64Windows())
+	ft := core.FuncOf(core.I32, []*core.Type{core.I32}, true)
+	vsum, _ := m.NewFunction("vsum", ft, []string{"n"})
+	bv := core.NewBuilder(vsum)
+	zero := bv.ConstInt(0, core.I32)
+	one := bv.ConstInt(1, core.I32)
+	eight := bv.ConstInt(8, core.I32)
+	va := bv.VaStart()
+	loop := vsum.NewBlock("loop")
+	body := vsum.NewBlock("body")
+	done := vsum.NewBlock("done")
+	bv.Br(loop)
+
+	bv.SetBlock(loop)
+	i := bv.Phi(core.I32)
+	cur := bv.Phi(core.PtrTo(core.I8))
+	acc := bv.Phi(core.I32)
+	lc := bv.ICmp(core.CmpSlt, i.Result, vsum.Params[0])
+	bv.CondBr(lc, body, done)
+
+	bv.SetBlock(body)
+	p64 := bv.BitCast(cur.Result, core.PtrTo(core.I64))
+	raw := bv.Load(p64, 8, false)
+	val := bv.Trunc(raw, core.I32)
+	nextAcc := randomBinary(bv, rng, acc.Result, val, int64(rng.Intn(9)-4))
+	nextCur := bv.GEP(cur.Result, eight)
+	nextI := bv.Add(i.Result, one)
+	bv.Br(loop)
+
+	bv.SetBlock(done)
+	bv.Ret(acc.Result)
+
+	bv.SetBlock(vsum.Entry)
+	bv.AddIncoming(i, vsum.Entry, zero)
+	bv.AddIncoming(cur, vsum.Entry, va)
+	bv.AddIncoming(acc, vsum.Entry, zero)
+	bv.AddIncoming(i, body, nextI)
+	bv.AddIncoming(cur, body, nextCur)
+	bv.AddIncoming(acc, body, nextAcc)
+
+	fn, _ := m.NewFunction("f", core.FuncOf(core.I32, []*core.Type{core.I32}, false), []string{"x"})
+	b := core.NewBuilder(fn)
+	x := fn.Params[0]
+	a0 := randomBinary(b, rng, x, x, int64(rng.Intn(21)-10))
+	a1 := b.Add(x, b.ConstInt(int64(rng.Intn(15)-7), core.I32))
+	a2 := b.Sub(x, b.ConstInt(int64(rng.Intn(15)-7), core.I32))
+	r := b.Call(vsum, b.ConstInt(3, core.I32), a0, a1, a2)
+	b.Ret(randomBinary(b, rng, r, x, int64(rng.Intn(9)-4)))
+	return m
+}
+
 type savedDiffFailure struct {
 	Seed      int     `json:"seed"`
+	Kind      string  `json:"kind"`
 	PassIndex int     `json:"pass_index"`
 	Pass      string  `json:"pass"`
 	Inputs    []int   `json:"inputs"`
@@ -279,6 +425,7 @@ func runSeedDifferential(seed int) (*savedDiffFailure, error) {
 		if !equalInt64s(before, after) || !equalInt64s(base, after) {
 			return &savedDiffFailure{
 				Seed:      seed,
+				Kind:      seedKind(seed),
 				PassIndex: pi,
 				Pass:      p.name,
 				Inputs:    append([]int(nil), passDiffInputs...),
@@ -304,7 +451,7 @@ func recordDiffFailure(f savedDiffFailure) error {
 }
 
 func TestPassDifferentialSeeded(t *testing.T) {
-	for seed := 1; seed <= 32; seed++ {
+	for seed := 1; seed <= 48; seed++ {
 		fail, err := runSeedDifferential(seed)
 		if err != nil {
 			if fail != nil {

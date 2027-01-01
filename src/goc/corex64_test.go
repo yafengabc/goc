@@ -1,6 +1,7 @@
 package compiler
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"os/exec"
@@ -33,26 +34,34 @@ func coreAsmFor(t *testing.T, src string) string {
 
 func assembleAndExitCode(t *testing.T, asm string) int {
 	t.Helper()
+	code, _ := assembleAndRunIO(t, asm)
+	return code
+}
+
+func assembleAndRunIO(t *testing.T, asm string) (int, []byte) {
+	t.Helper()
 	dir := t.TempDir()
 	exe := filepath.Join(dir, "prog.exe")
 	if _, err := goa.AssembleWithObject(asm, nil, exe, false); err != nil {
 		t.Fatalf("goa assemble: %v\n%s", err, asm)
 	}
 	cmd := exec.Command(exe)
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
 	err := cmd.Run()
 	if err == nil {
-		return 0
+		return 0, stdout.Bytes()
 	}
 	if ee, ok := err.(*exec.ExitError); ok {
-		return ee.ExitCode()
+		return ee.ExitCode(), stdout.Bytes()
 	}
 	// A Windows process returning a non-zero exit code can surface as a
 	// platform-specific error; check ProcessState before failing the test.
 	if cmd.ProcessState != nil {
-		return cmd.ProcessState.ExitCode()
+		return cmd.ProcessState.ExitCode(), stdout.Bytes()
 	}
 	t.Fatalf("running %s: %v", exe, err)
-	return -1
+	return -1, stdout.Bytes()
 }
 
 func coreRunExit(t *testing.T, src string, want int) {
@@ -444,6 +453,12 @@ func linkCoreObjectsWithArgs(t *testing.T, args []string, srcs ...string) int {
 
 func linkCoreObjectsWithUnitsArgs(t *testing.T, sameUnit bool, args []string, srcs ...string) int {
 	t.Helper()
+	code, _ := linkCoreObjectsWithUnitsArgsIO(t, sameUnit, args, srcs...)
+	return code
+}
+
+func linkCoreObjectsWithUnitsArgsIO(t *testing.T, sameUnit bool, args []string, srcs ...string) (int, []byte) {
+	t.Helper()
 	dir := t.TempDir()
 	img := gocld.NewImage(gocld.TargetPE)
 	img.DeferUndefined(true)
@@ -488,18 +503,20 @@ func linkCoreObjectsWithUnitsArgs(t *testing.T, sameUnit bool, args []string, sr
 		t.Fatalf("LinkObject: %v", err)
 	}
 	cmd := exec.Command(exe, args...)
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
 	err := cmd.Run()
 	if err == nil {
-		return 0
+		return 0, stdout.Bytes()
 	}
 	if ee, ok := err.(*exec.ExitError); ok {
-		return ee.ExitCode()
+		return ee.ExitCode(), stdout.Bytes()
 	}
 	if cmd.ProcessState != nil {
-		return cmd.ProcessState.ExitCode()
+		return cmd.ProcessState.ExitCode(), stdout.Bytes()
 	}
 	t.Fatalf("running linked exe: %v", err)
-	return -1
+	return -1, stdout.Bytes()
 }
 
 func TestCoreX64ObjectModeMultiUnit(t *testing.T) {

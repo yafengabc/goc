@@ -1,6 +1,7 @@
 package interp_test
 
 import (
+	"encoding/binary"
 	"math"
 	"strings"
 	"testing"
@@ -402,5 +403,65 @@ func TestInterpreterRV32PointerWidth(t *testing.T) {
 	vm := newVM(t, m, interp.Options{})
 	if got := callInt(t, vm, "main"); got != 99 {
 		t.Fatalf("rv32 main = %d, want 99", got)
+	}
+}
+
+func TestInterpreterExternGlobalsAndCString(t *testing.T) {
+	m := core.NewModule("extern", core.X86_64Windows())
+	ext := m.NewGlobal("ext", core.ArrayOf(core.I32, 3), 4)
+	ext.External = true
+	msg := m.NewGlobal("msg", core.ArrayOf(core.I8, 8), 1)
+	msg.InitBytes = []byte{'h', 'i', 0, 0, 0, 0, 0, 0}
+	mainFn, _ := m.NewFunction("main", core.FuncOf(core.I32, nil, false), nil)
+	b := core.NewBuilder(mainFn)
+	zero := b.ConstInt(0, core.I32)
+	one := b.ConstInt(1, core.I32)
+	base := b.GlobalAddr(ext)
+	p0 := b.GEP(base, zero, zero)
+	p1 := b.GEP(base, zero, one)
+	v := b.Load(p1, 4, false)
+	b.Store(p0, b.Add(v, b.ConstInt(5, core.I32)), 4, false)
+	b.Ret(v)
+
+	init := make([]byte, 12)
+	binary.LittleEndian.PutUint32(init[0:], 7)
+	binary.LittleEndian.PutUint32(init[4:], 9)
+	binary.LittleEndian.PutUint32(init[8:], 11)
+	vm := newVM(t, m, interp.Options{ExternGlobals: map[string][]byte{"ext": init}})
+	if got := callInt(t, vm, "main"); got != 9 {
+		t.Fatalf("main = %d, want 9", got)
+	}
+	addr, ok := vm.GlobalAddr("ext")
+	if !ok {
+		t.Fatal("GlobalAddr(ext) missing")
+	}
+	got, err := vm.ReadMemory(addr, 12)
+	if err != nil {
+		t.Fatalf("ReadMemory: %v", err)
+	}
+	if len(got) != 12 || binary.LittleEndian.Uint32(got[0:]) != 14 ||
+		binary.LittleEndian.Uint32(got[4:]) != 9 || binary.LittleEndian.Uint32(got[8:]) != 11 {
+		t.Fatalf("ext bytes after main = %v", got)
+	}
+	msgAddr, ok := vm.GlobalAddr("msg")
+	if !ok {
+		t.Fatal("GlobalAddr(msg) missing")
+	}
+	s, err := vm.ReadCString(msgAddr, 8)
+	if err != nil || s != "hi" {
+		t.Fatalf("ReadCString = %q, %v; want hi", s, err)
+	}
+	if _, err := vm.ReadCString(msgAddr, 1); err == nil {
+		t.Fatal("ReadCString accepted an unterminated limit")
+	}
+
+	for name, bad := range map[string]map[string][]byte{
+		"wrong-size": {"ext": {1, 2, 3}},
+		"unknown":    {"nope": {1}},
+		"non-extern": {"msg": make([]byte, 8)},
+	} {
+		if _, err := interp.New(m, interp.Options{ExternGlobals: bad}); err == nil {
+			t.Errorf("%s ExternGlobals unexpectedly accepted", name)
+		}
 	}
 }

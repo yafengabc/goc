@@ -113,6 +113,7 @@ func (vm *VM) staticValue(v *core.Value) (Value, error) {
 }
 
 func (vm *VM) initGlobals() error {
+	usedExtern := make(map[string]bool, len(vm.externGlobals))
 	for _, g := range vm.mod.Globals {
 		if g == nil {
 			continue
@@ -124,6 +125,18 @@ func (vm *VM) initGlobals() error {
 		size, err := vm.ti.SizeOf(g.Type)
 		if err != nil {
 			return fmt.Errorf("global @%s: %v", g.Name, err)
+		}
+		if g.External {
+			if data, ok := vm.externGlobals[g.Name]; ok {
+				if int64(len(data)) != size {
+					return fmt.Errorf("global @%s: ExternGlobals has %d bytes, want %d", g.Name, len(data), size)
+				}
+				if size > 0 {
+					copy(vm.mem[base:base+uint64(size)], data)
+				}
+				usedExtern[g.Name] = true
+				continue
+			}
 		}
 		if size <= 0 {
 			continue
@@ -188,6 +201,18 @@ func (vm *VM) initGlobals() error {
 			if err := vm.writeValue(base, g.Type, val); err != nil {
 				return fmt.Errorf("global @%s: initializer: %v", g.Name, err)
 			}
+		}
+	}
+	for name := range vm.externGlobals {
+		if usedExtern[name] {
+			continue
+		}
+		g, ok := vm.globalByName[name]
+		if !ok {
+			return fmt.Errorf("ExternGlobals names unknown global @%s", name)
+		}
+		if !g.External {
+			return fmt.Errorf("ExternGlobals entry @%s is not an external declaration", name)
 		}
 	}
 	return nil

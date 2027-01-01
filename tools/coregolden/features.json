@@ -1,0 +1,662 @@
+{
+  "cases": {
+    "ar_print": [
+      "aggregate",
+      "array",
+      "float",
+      "int",
+      "loop",
+      "pointer",
+      "stdio",
+      "string"
+    ],
+    "args7": [
+      "int",
+      "stdio",
+      "string"
+    ],
+    "arr_edge": [
+      "aggregate",
+      "array",
+      "float",
+      "int",
+      "loop",
+      "pointer",
+      "stdio",
+      "string"
+    ],
+    "arr_method": [
+      "aggregate",
+      "array",
+      "float",
+      "int",
+      "loop",
+      "pointer",
+      "string"
+    ],
+    "arrays2": [
+      "array",
+      "float",
+      "global",
+      "int",
+      "loop",
+      "pointer",
+      "pp",
+      "stdio",
+      "string",
+      "varargs"
+    ],
+    "arrdesig": [
+      "aggregate",
+      "array",
+      "global",
+      "int",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "asm1": [
+      "array",
+      "asm",
+      "global",
+      "int",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "asm2": [
+      "asm",
+      "global",
+      "int",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "bitint": [
+      "array",
+      "bitint",
+      "c23",
+      "int",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "bitor": [
+      "int",
+      "stdio",
+      "string"
+    ],
+    "boolloc": [
+      "int",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "brace": [
+      "aggregate",
+      "array",
+      "float",
+      "global",
+      "int",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "c11_threads_basic": [
+      "array",
+      "global",
+      "int",
+      "loop",
+      "pointer",
+      "pp",
+      "stdio",
+      "string",
+      "thread"
+    ],
+    "c23_align": [
+      "c23",
+      "float",
+      "int",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "c23_anon": [
+      "aggregate",
+      "array",
+      "c23",
+      "float",
+      "int",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "c23_attr": [
+      "c23",
+      "int",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "c23_ckd": [
+      "array",
+      "c23",
+      "int",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "c23_constexpr": [
+      "c23",
+      "float",
+      "int",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "c23_embed": [
+      "array",
+      "c23",
+      "embed",
+      "int",
+      "loop",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "c23_emptyinit": [
+      "aggregate",
+      "array",
+      "c23",
+      "float",
+      "int",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "c23_enum": [
+      "c23",
+      "enum",
+      "int",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "c23_nullptr": [
+      "c23",
+      "int",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "c23_static_assert": [
+      "c23",
+      "int",
+      "stdio",
+      "string"
+    ],
+    "c23_string": [
+      "array",
+      "c23",
+      "int",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "c23_typeof": [
+      "c23",
+      "int",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "c23_vaopt": [
+      "c23",
+      "int",
+      "pp",
+      "stdio",
+      "string",
+      "varargs"
+    ],
+    "c23b_keywords": [
+      "c23",
+      "float",
+      "int",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "c23b_pp": [
+      "c23",
+      "int",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "c23b_thread_local": [
+      "c23",
+      "int",
+      "pp",
+      "stdio",
+      "string",
+      "thread"
+    ],
+    "c99_hexfloat": [
+      "float",
+      "int",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "castnarrow": [
+      "int",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "constptr": [
+      "aggregate",
+      "int",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "control": [
+      "enum",
+      "goto",
+      "int",
+      "loop",
+      "pp",
+      "stdio",
+      "string",
+      "switch"
+    ],
+    "ctypestr": [
+      "array",
+      "int",
+      "loop",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "decay": [
+      "array",
+      "int",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "demo": [
+      "int",
+      "loop",
+      "stdio",
+      "string"
+    ],
+    "embstr": [
+      "aggregate",
+      "array",
+      "embed",
+      "global",
+      "int",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "enums": [
+      "array",
+      "enum",
+      "global",
+      "int",
+      "stdio",
+      "string"
+    ],
+    "fact": [
+      "int",
+      "pointer",
+      "stdio",
+      "string"
+    ],
+    "fileio": [
+      "array",
+      "file-io",
+      "int",
+      "loop",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "float": [
+      "aggregate",
+      "array",
+      "float",
+      "global",
+      "int",
+      "pointer",
+      "stdio",
+      "string"
+    ],
+    "fmt": [
+      "float",
+      "int",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "fmtexp": [
+      "float",
+      "int",
+      "libm",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "fmtlu": [
+      "int",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "fmtp": [
+      "int",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "fnptrs": [
+      "aggregate",
+      "array",
+      "float",
+      "function-pointer",
+      "int",
+      "loop",
+      "pointer",
+      "pp",
+      "stdio",
+      "string",
+      "varargs"
+    ],
+    "fp": [
+      "float",
+      "int",
+      "loop",
+      "stdio",
+      "string"
+    ],
+    "fpcmp": [
+      "float",
+      "int",
+      "libm",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "fx": [
+      "int",
+      "stdio",
+      "string"
+    ],
+    "globarrinit": [
+      "aggregate",
+      "array",
+      "global",
+      "int",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "goclib": [
+      "int",
+      "stdio",
+      "string"
+    ],
+    "goclib2": [
+      "int",
+      "stdio",
+      "string"
+    ],
+    "goclib_test": [
+      "array",
+      "float",
+      "int",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "gstr": [
+      "global",
+      "int",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "headers": [
+      "array",
+      "int",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "hello": [
+      "int",
+      "stdio",
+      "string"
+    ],
+    "intprint": [
+      "int",
+      "pp"
+    ],
+    "libmisc": [
+      "array",
+      "file-io",
+      "float",
+      "int",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "lllit": [
+      "float",
+      "int",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "longmin": [
+      "global",
+      "int"
+    ],
+    "mathlib": [
+      "float",
+      "int",
+      "libm",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "mathlib2": [
+      "float",
+      "int",
+      "libm",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "phase1": [
+      "array",
+      "global",
+      "int",
+      "loop",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "pp_line": [
+      "int",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "print_thin": [
+      "int",
+      "pp",
+      "string"
+    ],
+    "printf_len": [
+      "int",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "scope": [
+      "float",
+      "int",
+      "loop",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "snprintfs": [
+      "array",
+      "int",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "stress": [
+      "int",
+      "loop",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "strinit": [
+      "array",
+      "global",
+      "int",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "structs": [
+      "aggregate",
+      "array",
+      "float",
+      "int",
+      "loop",
+      "stdio",
+      "string"
+    ],
+    "t1": [
+      "int",
+      "stdio",
+      "string"
+    ],
+    "t2": [
+      "int",
+      "stdio",
+      "string"
+    ],
+    "test_bitfield": [
+      "aggregate",
+      "bitfield",
+      "int",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "test_bool": [
+      "aggregate",
+      "int",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "test_c89": [
+      "external",
+      "float",
+      "global",
+      "int",
+      "loop",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "test_const": [
+      "array",
+      "int",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "timelib": [
+      "aggregate",
+      "array",
+      "float",
+      "int",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "ufcs_print": [
+      "aggregate",
+      "int",
+      "pointer",
+      "pp",
+      "stdio",
+      "string"
+    ],
+    "variadic": [
+      "array",
+      "int",
+      "loop",
+      "pointer",
+      "pp",
+      "stdio",
+      "string",
+      "varargs"
+    ],
+    "vla_loop": [
+      "array",
+      "int",
+      "loop",
+      "pp",
+      "stdio",
+      "string",
+      "vla"
+    ],
+    "wintest": [
+      "int",
+      "pointer",
+      "pp",
+      "stdio",
+      "string",
+      "win32"
+    ]
+  }
+}

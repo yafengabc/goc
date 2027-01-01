@@ -17,6 +17,10 @@ type Options struct {
 	MaxCallDepth int    // call nesting limit; 0 => 256
 	StackSize    int64  // stack bytes; 0 => 1 MiB
 	Host         map[string]HostFunc
+	// ExternGlobals supplies initial bytes for external (declaration-only)
+	// globals. The key must name an external global in the module and the
+	// byte length must match its target-specific size exactly.
+	ExternGlobals map[string][]byte
 }
 
 const (
@@ -43,12 +47,13 @@ type VM struct {
 	stackLimit uint64
 	stackCur   uint64
 
-	globals      map[*core.Global]uint64
-	globalByName map[string]*core.Global
-	funcs        map[string]*core.Function
-	funcAddr     map[*core.Function]uint64
-	funcByAddr   map[uint64]*core.Function
-	host         map[string]HostFunc
+	globals       map[*core.Global]uint64
+	globalByName  map[string]*core.Global
+	funcs         map[string]*core.Function
+	funcAddr      map[*core.Function]uint64
+	funcByAddr    map[uint64]*core.Function
+	host          map[string]HostFunc
+	externGlobals map[string][]byte
 
 	maxSteps uint64
 	steps    uint64
@@ -96,21 +101,25 @@ func New(m *core.Module, opts Options) (*VM, error) {
 		return nil, fmt.Errorf("interp: invalid stack size %d", stackSize)
 	}
 	vm := &VM{
-		mod:          m,
-		ti:           ti,
-		ptrBytes:     ti.PointerBits / 8,
-		dataBase:     dataBase,
-		globals:      make(map[*core.Global]uint64),
-		globalByName: make(map[string]*core.Global),
-		funcs:        make(map[string]*core.Function),
-		funcAddr:     make(map[*core.Function]uint64),
-		funcByAddr:   make(map[uint64]*core.Function),
-		host:         make(map[string]HostFunc),
-		maxSteps:     maxSteps,
-		maxDepth:     maxDepth,
+		mod:           m,
+		ti:            ti,
+		ptrBytes:      ti.PointerBits / 8,
+		dataBase:      dataBase,
+		globals:       make(map[*core.Global]uint64),
+		globalByName:  make(map[string]*core.Global),
+		funcs:         make(map[string]*core.Function),
+		funcAddr:      make(map[*core.Function]uint64),
+		funcByAddr:    make(map[uint64]*core.Function),
+		host:          make(map[string]HostFunc),
+		externGlobals: make(map[string][]byte, len(opts.ExternGlobals)),
+		maxSteps:      maxSteps,
+		maxDepth:      maxDepth,
 	}
 	for name, h := range opts.Host {
 		vm.host[name] = h
+	}
+	for name, data := range opts.ExternGlobals {
+		vm.externGlobals[name] = append([]byte(nil), data...)
 	}
 	for i, fn := range m.Functions {
 		if fn == nil {
@@ -198,6 +207,27 @@ func (vm *VM) WriteMemory(addr uint64, data []byte) error {
 	}
 	copy(vm.mem[int(addr):int(addr)+len(data)], data)
 	return nil
+}
+
+// ReadCString reads a NUL-terminated byte string starting at addr. At most max
+// bytes (excluding the terminator) are accepted; max <= 0 selects 4096.
+func (vm *VM) ReadCString(addr uint64, max int) (string, error) {
+	if max <= 0 {
+		max = 4096
+	}
+	out := make([]byte, 0, 32)
+	for i := 0; i < max; i++ {
+		a := addr + uint64(i)
+		if err := vm.checkMem(a, 1); err != nil {
+			return "", err
+		}
+		b := vm.mem[int(a)]
+		if b == 0 {
+			return string(out), nil
+		}
+		out = append(out, b)
+	}
+	return "", fmt.Errorf("unterminated C string at 0x%x (limit %d bytes)", addr, max)
 }
 
 // Call invokes a named function with Go arguments. Fixed parameters are

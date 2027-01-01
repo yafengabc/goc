@@ -5,6 +5,8 @@
 //
 //	cd tools && go run ./coregolden
 //	cd tools && go run ./coregolden -goc ../bin/goc.exe
+//	cd tools && go run ./coregolden -features
+//	cd tools && go run ./coregolden -feature varargs
 //
 // Known-unimplemented features listed in unsupported are reported as SKIP when
 // compilation rejects them; if they start compiling they are executed and
@@ -30,6 +32,9 @@ func main() {
 	rootFlag := flag.String("root", "", "repo root (default: auto-detect from cwd)")
 	gocFlag := flag.String("goc", "", "path to goc executable (default: <root>/bin/goc.exe)")
 	filter := flag.String("run", "", "only run cases whose name contains this substring")
+	featureFilter := flag.String("feature", "", "only run cases carrying this feature tag")
+	printFeatures := flag.Bool("features", false, "print the case/feature matrix and exit")
+	listFeatureTags := flag.Bool("list-features", false, "list feature tags and exit")
 	compileTimeout := flag.Duration("compile-timeout", 20*time.Second, "per-case compile timeout")
 	runTimeout := flag.Duration("run-timeout", 5*time.Second, "per-case run timeout")
 	flag.Parse()
@@ -39,6 +44,68 @@ func main() {
 		fmt.Fprintln(os.Stderr, "coregolden:", err)
 		os.Exit(2)
 	}
+
+	examplesDir := filepath.Join(root, "src", "examples")
+	expectedDir := filepath.Join(root, "src", "expected")
+	entries, err := os.ReadDir(examplesDir)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "coregolden:", err)
+		os.Exit(2)
+	}
+	var allNames []string
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".c") {
+			continue
+		}
+		name := strings.TrimSuffix(e.Name(), ".c")
+		if _, err := os.Stat(filepath.Join(expectedDir, name+".txt")); err != nil {
+			continue
+		}
+		allNames = append(allNames, name)
+	}
+	sort.Strings(allNames)
+	features, err := loadFeatureManifest(filepath.Join(root, "tools", "coregolden", "features.json"))
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "coregolden:", err)
+		os.Exit(2)
+	}
+	if err := validateFeatureManifest(features, allNames); err != nil {
+		fmt.Fprintln(os.Stderr, "coregolden:", err)
+		os.Exit(2)
+	}
+	if *printFeatures {
+		printFeatureMatrix(allNames, features)
+		return
+	}
+	if *listFeatureTags {
+		printFeatureTags(features)
+		return
+	}
+	if *featureFilter != "" {
+		knownTag := false
+		for _, tags := range features {
+			if hasFeature(tags, *featureFilter) {
+				knownTag = true
+				break
+			}
+		}
+		if !knownTag {
+			fmt.Fprintf(os.Stderr, "coregolden: unknown feature tag %q\n", *featureFilter)
+			os.Exit(2)
+		}
+	}
+
+	var names []string
+	for _, name := range allNames {
+		if *filter != "" && !strings.Contains(name, *filter) {
+			continue
+		}
+		if *featureFilter != "" && !hasFeature(features[name], *featureFilter) {
+			continue
+		}
+		names = append(names, name)
+	}
+
 	goc := *gocFlag
 	if goc == "" {
 		goc = filepath.Join(root, "bin", "goc.exe")
@@ -53,29 +120,6 @@ func main() {
 		os.Exit(2)
 	}
 	defer os.RemoveAll(tmp)
-
-	examplesDir := filepath.Join(root, "src", "examples")
-	expectedDir := filepath.Join(root, "src", "expected")
-	entries, err := os.ReadDir(examplesDir)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, "coregolden:", err)
-		os.Exit(2)
-	}
-	var names []string
-	for _, e := range entries {
-		if e.IsDir() || !strings.HasSuffix(e.Name(), ".c") {
-			continue
-		}
-		name := strings.TrimSuffix(e.Name(), ".c")
-		if *filter != "" && !strings.Contains(name, *filter) {
-			continue
-		}
-		if _, err := os.Stat(filepath.Join(expectedDir, name+".txt")); err != nil {
-			continue
-		}
-		names = append(names, name)
-	}
-	sort.Strings(names)
 
 	pass, fail, skip := 0, 0, 0
 	for _, name := range names {
