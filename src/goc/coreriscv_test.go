@@ -54,6 +54,49 @@ int main(void) { return *p + fp(2, 3) + fib(10); }`
 	}
 }
 
+func TestCoreRiscvAsmRunCrc32AndPointerWidth(t *testing.T) {
+	crcSrc := `
+int data[64];
+int main(void) {
+    int i;
+    int j;
+    unsigned crc;
+    i = 0;
+    while (i < 64) {
+        data[i] = (i * 37 + 5) & 255;
+        i++;
+    }
+    crc = 4294967295u;
+    i = 0;
+    while (i < 64) {
+        crc ^= data[i];
+        j = 0;
+        while (j < 8) {
+            if (crc & 1u) crc = (crc >> 1) ^ 3988292384u;
+            else crc >>= 1;
+            j++;
+        }
+        i++;
+    }
+    return ~crc;
+}`
+	if got := runRiscvCoreSrc(t, crcSrc); got != 1271955429 {
+		t.Fatalf("rv32 crc32 returned %d, want 1271955429", got)
+	}
+	ptrSrc := `
+int a[5];
+int main(void) {
+    int *p;
+    int *q;
+    p = &a[0];
+    q = &a[4];
+    return (int)(q - p) + (int)sizeof(a);
+}`
+	if got := runRiscvCoreSrc(t, ptrSrc); got != 24 {
+		t.Fatalf("rv32 pointer-width test returned %d, want 24", got)
+	}
+}
+
 func TestCoreRiscvAsmRunGlobalsArraysCalls(t *testing.T) {
 	src := `
 int g = 5;

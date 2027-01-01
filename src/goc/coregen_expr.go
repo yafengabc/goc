@@ -577,7 +577,8 @@ func (fg *funcGen) evalLValue(e frontend.Expr) (*core.Value, *frontend.Type, err
 		if err != nil {
 			return nil, nil, err
 		}
-		idx, err = fg.convertValue(idx, core.I64)
+		idxT := fg.cg.ptrIndexCoreType()
+		idx, err = fg.convertValue(idx, idxT)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -589,7 +590,7 @@ func (fg *funcGen) evalLValue(e frontend.Expr) (*core.Value, *frontend.Type, err
 			if err != nil {
 				return nil, nil, err
 			}
-			zero := fg.b.ConstInt(0, core.I64)
+			zero := fg.b.ConstInt(0, idxT)
 			basePtr = fg.b.GEP(addr, zero, idx)
 			elemType = bt.Elem
 		case frontend.KPtr:
@@ -639,7 +640,7 @@ func (fg *funcGen) loadLValue(addr *core.Value, typ *frontend.Type) (*core.Value
 		return nil, nil, fmt.Errorf("nil lvalue type")
 	}
 	if typ.Kind == frontend.KArr {
-		zero := fg.b.ConstInt(0, core.I64)
+		zero := fg.b.ConstInt(0, fg.cg.ptrIndexCoreType())
 		p := fg.b.GEP(addr, zero, zero)
 		return p, frontend.PtrType(typ.Elem), nil
 	}
@@ -665,7 +666,7 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 		if x.BigWords != nil {
 			return fg.evalBigLiteral(x)
 		}
-		ft := numLitType(x)
+		ft := fg.cg.numLitTypeTarget(x)
 		ct, err := fg.cg.convertType(ft)
 		if err != nil {
 			return nil, ft, err
@@ -687,7 +688,7 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 			return nil, nil, err
 		}
 		addr := fg.b.GlobalAddr(g)
-		zero := fg.b.ConstInt(0, core.I64)
+		zero := fg.b.ConstInt(0, fg.cg.ptrIndexCoreType())
 		p := fg.b.GEP(addr, zero, zero)
 		if p == nil {
 			return nil, nil, fg.b.Err()
@@ -998,12 +999,13 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 			if err != nil {
 				return nil, nil, err
 			}
-			idx := fg.b.ConstInt(1, core.I64)
+			idxT := fg.cg.ptrIndexCoreType()
+			idx := fg.b.ConstInt(1, idxT)
 			var nv *core.Value
 			if x.Op == "++" {
 				nv = fg.b.GEP(old, idx)
 			} else {
-				nv = fg.b.GEP(old, fg.b.ConstInt(-1, core.I64))
+				nv = fg.b.GEP(old, fg.b.ConstInt(-1, idxT))
 			}
 			fg.b.Store(addr, nv, 0, false)
 			if x.Prefix {
@@ -1098,8 +1100,8 @@ func (fg *funcGen) evalExpr(e frontend.Expr) (*core.Value, *frontend.Type, error
 		if err != nil {
 			return nil, nil, err
 		}
-		ft := &frontend.Type{Kind: frontend.KInt, Width: 8, Signed: false}
-		return fg.b.ConstInt(n, core.U64), ft, nil
+		ft := fg.cg.ptrWidthFrontendInt(false)
+		return fg.b.ConstInt(n, fg.cg.ptrUIndexCoreType()), ft, nil
 	case *frontend.GenericExpr:
 		return fg.evalExpr(x.Chosen)
 	case *frontend.VaArgExpr:
@@ -1230,18 +1232,19 @@ func (fg *funcGen) applyCompound(op string, lv *core.Value, lt *frontend.Type, r
 	switch op {
 	case "+", "-":
 		ld, rd := decayType(lt), decayType(rt)
+		idxT := fg.cg.ptrIndexCoreType()
 		if ld.Kind == frontend.KPtr && rd.Kind == frontend.KInt {
-			idx, err := fg.convertValue(rv, core.I64)
+			idx, err := fg.convertValue(rv, idxT)
 			if err != nil {
 				return nil, nil, err
 			}
 			if op == "-" {
-				idx = fg.b.Sub(fg.b.ConstInt(0, core.I64), idx)
+				idx = fg.b.Sub(fg.b.ConstInt(0, idxT), idx)
 			}
 			return fg.b.GEP(lv, idx), ld, nil
 		}
 		if ld.Kind == frontend.KInt && rd.Kind == frontend.KPtr && op == "+" {
-			idx, err := fg.convertValue(lv, core.I64)
+			idx, err := fg.convertValue(lv, idxT)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1308,18 +1311,19 @@ func (fg *funcGen) evalBinaryValues(op string, lv *core.Value, lt *frontend.Type
 	case "==", "!=", "<", ">", "<=", ">=":
 		return fg.evalCompare(op, lv, ldt, rv, rdt)
 	case "+", "-":
+		idxT := fg.cg.ptrIndexCoreType()
 		if ldt.Kind == frontend.KPtr && rdt.Kind == frontend.KInt {
-			idx, err := fg.convertValue(rv, core.I64)
+			idx, err := fg.convertValue(rv, idxT)
 			if err != nil {
 				return nil, nil, err
 			}
 			if op == "-" {
-				idx = fg.b.Sub(fg.b.ConstInt(0, core.I64), idx)
+				idx = fg.b.Sub(fg.b.ConstInt(0, idxT), idx)
 			}
 			return fg.b.GEP(lv, idx), ldt, nil
 		}
 		if ldt.Kind == frontend.KInt && rdt.Kind == frontend.KPtr && op == "+" {
-			idx, err := fg.convertValue(lv, core.I64)
+			idx, err := fg.convertValue(lv, idxT)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -1337,17 +1341,19 @@ func (fg *funcGen) evalBinaryValues(op string, lv *core.Value, lt *frontend.Type
 			if err != nil || sz == 0 {
 				return nil, nil, fmt.Errorf("pointer subtraction needs a sized pointee")
 			}
-			lp, err := fg.convertValue(lv, core.U64)
+			uT := fg.cg.ptrUIndexCoreType()
+			iT := fg.cg.ptrIndexCoreType()
+			lp, err := fg.convertValue(lv, uT)
 			if err != nil {
 				return nil, nil, err
 			}
-			rp, err := fg.convertValue(rv, core.U64)
+			rp, err := fg.convertValue(rv, uT)
 			if err != nil {
 				return nil, nil, err
 			}
 			diff := fg.b.Sub(lp, rp)
-			res := fg.b.SDiv(fg.b.BitCast(diff, core.I64), fg.b.ConstInt(int64(sz), core.I64))
-			return res, &frontend.Type{Kind: frontend.KInt, Width: 8, Signed: true}, nil
+			res := fg.b.SDiv(fg.b.BitCast(diff, iT), fg.b.ConstInt(int64(sz), iT))
+			return res, fg.cg.ptrWidthFrontendInt(true), nil
 		}
 	case "*", "/", "%", "&", "|", "^", "<<", ">>":
 		// fall through to integer path below

@@ -792,6 +792,61 @@ func (cg *coreGen) addGlobal(g *frontend.DeclStmt) error {
 // sizeOfFrontendType computes sizeof in the core target layout (this is what
 // makes long double follow the target ABI rather than frontend's historical
 // 16-byte default).
+// ptrIndexCoreType is the signed integer type used for pointer/array indices
+// and GEP offsets. On 64-bit targets this is i64 (unchanged historical
+// behavior); on ILP32 targets it is i32 so pointer arithmetic does not
+// synthesize i64 values that the 32-bit backend cannot legalize yet.
+func (cg *coreGen) ptrIndexCoreType() *core.Type {
+	if cg != nil && cg.ti != nil && cg.ti.PointerBits == 32 {
+		return core.I32
+	}
+	return core.I64
+}
+
+// ptrUIndexCoreType is the unsigned counterpart used for pointer subtraction
+// and size-like pointer-width arithmetic.
+func (cg *coreGen) ptrUIndexCoreType() *core.Type {
+	if cg != nil && cg.ti != nil && cg.ti.PointerBits == 32 {
+		return core.U32
+	}
+	return core.U64
+}
+
+// ptrWidthFrontendInt returns a frontend integer type with pointer width
+// (ptrdiff_t/size_t) for the active target.
+func (cg *coreGen) ptrWidthFrontendInt(signed bool) *frontend.Type {
+	w := 8
+	if cg != nil && cg.ti != nil && cg.ti.PointerBits == 32 {
+		w = 4
+	}
+	return &frontend.Type{Kind: frontend.KInt, Width: w, Signed: signed}
+}
+
+// numLitTypeTarget refines literal typing for ILP32 targets: an unsigned
+// 32-bit literal (for example 3988292384u) is unsigned int, not u64.
+func (cg *coreGen) numLitTypeTarget(x *frontend.NumLit) *frontend.Type {
+	if cg == nil || cg.ti == nil || cg.ti.PointerBits != 32 {
+		return numLitType(x)
+	}
+	if x.BigWords != nil || x.IsLongDouble || x.IsFloat || x.Kind == frontend.TDouble {
+		return numLitType(x)
+	}
+	if x.LongLong || x.Long {
+		if x.Long && !x.LongLong {
+			fits := (x.Unsig && x.Val >= 0 && x.Val <= 0xffffffff) ||
+				(!x.Unsig && x.Val >= -0x80000000 && x.Val <= 0x7fffffff)
+			if fits {
+				return &frontend.Type{Kind: frontend.KInt, Width: 4, Signed: !x.Unsig}
+			}
+		}
+		return numLitType(x)
+	}
+	if x.Unsig && x.Val >= 0 && x.Val <= 0xffffffff {
+		return &frontend.Type{Kind: frontend.KInt, Width: 4, Signed: false}
+	}
+	return numLitType(x)
+}
+
 func (cg *coreGen) sizeOfFrontendType(t *frontend.Type) (int64, error) {
 	ct, err := cg.convertType(t)
 	if err != nil {
@@ -1739,7 +1794,8 @@ func (cg *coreGen) aggCopyHelper() (*core.Function, error) {
 		name = fmt.Sprintf("%s_%d", base, n)
 	}
 	ptr8 := core.PtrTo(core.I8)
-	ft := core.FuncOf(core.VoidType, []*core.Type{ptr8, ptr8, core.I64}, false)
+	idxT := cg.ptrIndexCoreType()
+	ft := core.FuncOf(core.VoidType, []*core.Type{ptr8, ptr8, idxT}, false)
 	fn, err := cg.mod.NewFunction(name, ft, []string{"dst", "src", "n"})
 	if err != nil {
 		return nil, err
@@ -1747,14 +1803,14 @@ func (cg *coreGen) aggCopyHelper() (*core.Function, error) {
 	fn.Internal = true
 	b := core.NewBuilder(fn)
 	dst, src, count := fn.Params[0], fn.Params[1], fn.Params[2]
-	zero := b.ConstInt(0, core.I64)
-	one := b.ConstInt(1, core.I64)
+	zero := b.ConstInt(0, idxT)
+	one := b.ConstInt(1, idxT)
 	loop := fn.NewBlock("loop")
 	done := fn.NewBlock("done")
 	b.CondBr(b.ICmp(core.CmpUgt, count, zero), loop, done)
 
 	b.SetBlock(loop)
-	pos := b.Phi(core.I64)
+	pos := b.Phi(idxT)
 	b.AddIncoming(pos, fn.Entry, zero)
 	v := b.Load(b.GEP(src, pos.Result), 1, false)
 	b.Store(b.GEP(dst, pos.Result), v, 1, false)

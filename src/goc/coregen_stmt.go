@@ -341,11 +341,12 @@ func (fg *funcGen) emitVLADecl(d *frontend.DeclStmt) error {
 	if err != nil {
 		return fmt.Errorf("local VLA %s length: %w", d.Name, err)
 	}
-	cnt, err = fg.convertValue(cnt, core.I64)
+	idxT := fg.cg.ptrIndexCoreType()
+	cnt, err = fg.convertValue(cnt, idxT)
 	if err != nil {
 		return fmt.Errorf("local VLA %s length: %w", d.Name, err)
 	}
-	bytes := fg.b.Mul(cnt, fg.b.ConstInt(elemSize, core.I64))
+	bytes := fg.b.Mul(cnt, fg.b.ConstInt(elemSize, idxT))
 	if err := fg.b.Err(); err != nil {
 		return err
 	}
@@ -498,8 +499,9 @@ func (fg *funcGen) zeroValueForType(t *core.Type) (*core.Value, error) {
 }
 
 func (fg *funcGen) arrayElemAddr(addr *core.Value, idx int) *core.Value {
-	zero := fg.b.ConstInt(0, core.I64)
-	i := fg.b.ConstInt(int64(idx), core.I64)
+	idxT := fg.cg.ptrIndexCoreType()
+	zero := fg.b.ConstInt(0, idxT)
+	i := fg.b.ConstInt(int64(idx), idxT)
 	return fg.b.GEP(addr, zero, i)
 }
 
@@ -538,8 +540,9 @@ func (fg *funcGen) zeroArray(addr *core.Value, typ *frontend.Type) error {
 }
 
 func (fg *funcGen) structFieldAddr(addr *core.Value, idx int) *core.Value {
-	zero := fg.b.ConstInt(0, core.I64)
-	fi := fg.b.ConstInt(int64(idx), core.I64)
+	idxT := fg.cg.ptrIndexCoreType()
+	zero := fg.b.ConstInt(0, idxT)
+	fi := fg.b.ConstInt(int64(idx), idxT)
 	return fg.b.GEP(addr, zero, fi)
 }
 
@@ -624,26 +627,33 @@ func (fg *funcGen) emitAggregateCopy(dstAddr, srcAddr *core.Value, ct *core.Type
 	}
 	dstP := fg.b.BitCast(dstAddr, core.PtrTo(core.I8))
 	srcP := fg.b.BitCast(srcAddr, core.PtrTo(core.I8))
+	idxT := fg.cg.ptrIndexCoreType()
 	if sz > 32 {
 		helper, err := fg.cg.aggCopyHelper()
 		if err != nil {
 			return err
 		}
-		fg.b.Call(helper, dstP, srcP, fg.b.ConstInt(sz, core.I64))
+		fg.b.Call(helper, dstP, srcP, fg.b.ConstInt(sz, idxT))
 		return nil
 	}
 	off := int64(0)
-	if sz >= 8 {
-		dstQ := fg.b.BitCast(dstAddr, core.PtrTo(core.I64))
-		srcQ := fg.b.BitCast(srcAddr, core.PtrTo(core.I64))
-		for ; off+8 <= sz; off += 8 {
-			idx := fg.b.ConstInt(off/8, core.I64)
+	chunk := int64(8)
+	chunkT := core.I64
+	if fg.cg.ti != nil && fg.cg.ti.PointerBits == 32 {
+		chunk = 4
+		chunkT = core.I32
+	}
+	if sz >= chunk {
+		dstQ := fg.b.BitCast(dstAddr, core.PtrTo(chunkT))
+		srcQ := fg.b.BitCast(srcAddr, core.PtrTo(chunkT))
+		for ; off+chunk <= sz; off += chunk {
+			idx := fg.b.ConstInt(off/chunk, idxT)
 			v := fg.b.Load(fg.b.GEP(srcQ, idx), 1, false)
 			fg.b.Store(fg.b.GEP(dstQ, idx), v, 1, false)
 		}
 	}
 	for ; off < sz; off++ {
-		idx := fg.b.ConstInt(off, core.I64)
+		idx := fg.b.ConstInt(off, idxT)
 		sa := fg.b.GEP(srcP, idx)
 		v := fg.b.Load(sa, 1, false)
 		da := fg.b.GEP(dstP, idx)
