@@ -8,7 +8,17 @@ import (
 func buildRoundTripModule() *Module {
 	m := NewModule("rt", "x64")
 	m.Info = NewTargetInfo("x64", 64, 64)
-	fn := &Function{Name: "f", Entry: 0, RetBits: 64, RetPtr: true}
+	m.Globals = append(m.Globals, &Global{Name: "g", Size: 8, Align: 8, Init: []byte{1, 0, 0, 0, 0, 0, 0, 0}})
+	extParam := &VReg{ID: 0, Class: GPR64, Bits: 64, Signed: true}
+	ext := &Function{
+		Name: "ext", External: true, RetBits: 64, Params: []int{0},
+		VRegs: []*VReg{extParam}, ParamBits: []int{64}, ParamPtr: []bool{false},
+		ImportLibrary: "libc",
+	}
+	m.Functions = append(m.Functions, ext)
+	fn := &Function{Name: "f", Entry: 0, RetBits: 64}
+	fn.ParamBits = []int{64}
+	fn.ParamPtr = []bool{true}
 	m.Functions = append(m.Functions, fn)
 	p := fn.NewVReg(GPR64, 64, false, true, "p")
 	fn.Params = append(fn.Params, p.ID)

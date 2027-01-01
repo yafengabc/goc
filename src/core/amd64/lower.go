@@ -31,9 +31,11 @@ func LowerModule(m *core.Module) (*machine.Module, error) {
 			continue
 		}
 		if fn.External {
-			out.Functions = append(out.Functions, &machine.Function{
-				Name: fn.Name, External: true, Internal: fn.Internal,
-			})
+			mf, err := lowerExternalFunction(fn)
+			if err != nil {
+				return nil, fmt.Errorf("x64 MIR external @%s: %w", fn.Name, err)
+			}
+			out.Functions = append(out.Functions, mf)
 			continue
 		}
 		mf, err := lowerFunction(fn, m.Target)
@@ -42,6 +44,11 @@ func LowerModule(m *core.Module) (*machine.Module, error) {
 		}
 		out.Functions = append(out.Functions, mf)
 	}
+	globals, err := lowerGlobals(m, m.Target)
+	if err != nil {
+		return nil, fmt.Errorf("x64 MIR globals: %w", err)
+	}
+	out.Globals = globals
 	if err := out.Verify(); err != nil {
 		return nil, fmt.Errorf("x64 MIR verify: %w", err)
 	}
@@ -103,6 +110,8 @@ func lowerFunction(fn *core.Function, ti *core.TargetInfo) (*machine.Function, e
 		v := l.mir.NewVReg(machine.GPR64, b, signed, ptr, p.Name)
 		l.vreg[p] = v.ID
 		l.mir.Params = append(l.mir.Params, v.ID)
+		l.mir.ParamBits = append(l.mir.ParamBits, b)
+		l.mir.ParamPtr = append(l.mir.ParamPtr, ptr)
 	}
 	for _, v := range fn.Values {
 		if v == nil || v.Kind != core.VReg {

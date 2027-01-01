@@ -6,6 +6,7 @@
 package machine
 
 import (
+	"encoding/hex"
 	"fmt"
 	"sort"
 	"strings"
@@ -272,12 +273,38 @@ type Function struct {
 	Variadic bool
 	RetBits  int
 	RetPtr   bool
+	// ParamBits/ParamPtr describe the ABI-level parameter signature. They are
+	// filled for both defined and external functions so direct calls can be
+	// checked by the verifier and later lowered by a target ABI.
+	ParamBits []int
+	ParamPtr  []bool
+	// ImportLibrary is an optional link hint for an External declaration.
+	ImportLibrary string
+}
+
+// Reloc is one pointer-sized relocated symbol reference inside Global.Init.
+type Reloc struct {
+	Offset int64
+	Symbol string
+	Addend int64
+}
+
+// Global is a module-level data symbol.
+type Global struct {
+	Name     string
+	Size     int64
+	Align    int64
+	Init     []byte // exact initialized bytes; nil means zeroinitializer / no storage
+	Relocs   []Reloc
+	Internal bool
+	External bool
 }
 
 type Module struct {
 	Name      string
 	Target    string
 	Functions []*Function
+	Globals   []*Global
 	// Info is the explicit target descriptor (opcode table and data layout).
 	// It is owned by the module and never registered in a global init().
 	Info *TargetInfo
@@ -398,11 +425,32 @@ func (f *Function) String() string {
 			b.WriteString(" ptr")
 		}
 	}
+	if f.Variadic {
+		b.WriteString(" variadic")
+	}
 	if f.External {
-		b.WriteString(" external\n")
+		b.WriteString(" external")
+		if f.ImportLibrary != "" {
+			fmt.Fprintf(&b, " import %q", f.ImportLibrary)
+		}
+		b.WriteString("\n")
 		return b.String()
 	}
 	b.WriteString(" {\n")
+	isParam := make(map[int]bool, len(f.Params))
+	for _, p := range f.Params {
+		isParam[p] = true
+	}
+	for i, r := range f.VRegs {
+		if r == nil || isParam[i] {
+			continue
+		}
+		fmt.Fprintf(&b, "; vreg v%d:%s/%d", i, r.Class, r.Bits)
+		if r.Ptr {
+			b.WriteString(" ptr")
+		}
+		b.WriteString("\n")
+	}
 	for _, blk := range f.Blocks {
 		fmt.Fprintf(&b, "b%d %s:\n", blk.Index, blk.Name)
 		for _, in := range blk.Instrs {
@@ -433,6 +481,29 @@ func (m *Module) String() string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "machine %q target=%q\n", m.Name, m.Target)
+	for _, g := range m.Globals {
+		if g == nil {
+			continue
+		}
+		fmt.Fprintf(&b, "global @%s size=%d align=%d", g.Name, g.Size, g.Align)
+		if g.Internal {
+			b.WriteString(" internal")
+		}
+		if g.External {
+			b.WriteString(" external")
+		}
+		if len(g.Init) > 0 {
+			fmt.Fprintf(&b, " init=%s", hex.EncodeToString(g.Init))
+		}
+		for _, r := range g.Relocs {
+			addend := ""
+			if r.Addend != 0 {
+				addend = fmt.Sprintf("%+d", r.Addend)
+			}
+			fmt.Fprintf(&b, " reloc=%d:%s%s", r.Offset, r.Symbol, addend)
+		}
+		b.WriteString("\n")
+	}
 	for _, f := range m.Functions {
 		if f == nil {
 			continue

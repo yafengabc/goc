@@ -183,18 +183,21 @@ func (m *Module) verifyStrong() error {
 	if m.Target != "" && m.Info != nil && m.Info.Name != "" && m.Info.Name != m.Target {
 		return fmt.Errorf("target mismatch: module %q vs target info %q", m.Target, m.Info.Name)
 	}
+	if err := verifyModuleSymbols(m); err != nil {
+		return err
+	}
 	for _, f := range m.Functions {
 		if f == nil || f.External {
 			continue
 		}
-		if err := verifyFunctionStrong(f, ops); err != nil {
+		if err := verifyFunctionStrong(m, f, ops); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func verifyFunctionStrong(f *Function, ops *OpTable) error {
+func verifyFunctionStrong(m *Module, f *Function, ops *OpTable) error {
 	nb := len(f.Blocks)
 	if nb == 0 {
 		return fmt.Errorf("func @%s: no blocks", f.Name)
@@ -382,12 +385,60 @@ func verifyFunctionStrong(f *Function, ops *OpTable) error {
 						return fmt.Errorf("func @%s: b%d: %w", f.Name, bi, err)
 					}
 				}
+			case OpLa:
+				if len(in.Args) == 1 && in.Args[0].Kind == OpndSym {
+					if _, ok := m.LookupSymbol(in.Args[0].Sym); !ok {
+						return fmt.Errorf("func @%s: b%d la references unknown symbol %q", f.Name, bi, in.Args[0].Sym)
+					}
+				}
 			case OpCall:
 				if !in.Indirect && in.Callee == "" {
 					return fmt.Errorf("func @%s: b%d direct call without callee", f.Name, bi)
 				}
 				if in.Indirect && len(in.Args) == 0 {
 					return fmt.Errorf("func @%s: b%d indirect call without target", f.Name, bi)
+				}
+				if !in.Indirect {
+					callee := m.Function(in.Callee)
+					if callee == nil {
+						return fmt.Errorf("func @%s: b%d call to undeclared symbol %q", f.Name, bi, in.Callee)
+					}
+					if callee.Variadic {
+						if len(in.Args) < len(callee.ParamBits) {
+							return fmt.Errorf("func @%s: b%d call @%s: got %d args, need at least %d",
+								f.Name, bi, callee.Name, len(in.Args), len(callee.ParamBits))
+						}
+					} else if len(in.Args) != len(callee.ParamBits) {
+						return fmt.Errorf("func @%s: b%d call @%s: got %d args, want %d",
+							f.Name, bi, callee.Name, len(in.Args), len(callee.ParamBits))
+					}
+					for ai := 0; ai < len(callee.ParamBits) && ai < len(in.Args); ai++ {
+						arg := in.Args[ai]
+						if arg.Kind != OpndReg || arg.Offset != 0 {
+							return fmt.Errorf("func @%s: b%d call @%s arg %d: expected a vreg",
+								f.Name, bi, callee.Name, ai)
+						}
+						v := f.VRegs[arg.Reg]
+						wantPtr := ai < len(callee.ParamPtr) && callee.ParamPtr[ai]
+						if wantPtr != v.Ptr || (!wantPtr && v.Bits != callee.ParamBits[ai]) {
+							return fmt.Errorf("func @%s: b%d call @%s arg %d: type mismatch (got ptr=%v bits=%d, want ptr=%v bits=%d)",
+								f.Name, bi, callee.Name, ai, v.Ptr, v.Bits, wantPtr, callee.ParamBits[ai])
+						}
+					}
+					if callee.RetBits == 0 {
+						if in.Dst >= 0 {
+							return fmt.Errorf("func @%s: b%d call to void @%s defines v%d", f.Name, bi, callee.Name, in.Dst)
+						}
+					} else {
+						if in.Dst < 0 {
+							return fmt.Errorf("func @%s: b%d call @%s missing result", f.Name, bi, callee.Name)
+						}
+						v := f.VRegs[in.Dst]
+						if v.Ptr != callee.RetPtr || (!v.Ptr && v.Bits != callee.RetBits) {
+							return fmt.Errorf("func @%s: b%d call @%s result type mismatch (got ptr=%v bits=%d, want ptr=%v bits=%d)",
+								f.Name, bi, callee.Name, v.Ptr, v.Bits, callee.RetPtr, callee.RetBits)
+						}
+					}
 				}
 			case OpRet:
 				if f.RetBits == 0 {
@@ -396,6 +447,16 @@ func verifyFunctionStrong(f *Function, ops *OpTable) error {
 					}
 				} else if len(in.Args) != 1 {
 					return fmt.Errorf("func @%s: b%d ret needs value", f.Name, bi)
+				} else {
+					arg := in.Args[0]
+					if arg.Kind != OpndReg || arg.Offset != 0 {
+						return fmt.Errorf("func @%s: b%d ret value must be a vreg", f.Name, bi)
+					}
+					v := f.VRegs[arg.Reg]
+					if v.Ptr != f.RetPtr || (!v.Ptr && v.Bits != f.RetBits) {
+						return fmt.Errorf("func @%s: b%d ret type mismatch (got ptr=%v bits=%d, want ptr=%v bits=%d)",
+							f.Name, bi, v.Ptr, v.Bits, f.RetPtr, f.RetBits)
+					}
 				}
 			}
 			if !in.Op.IsTerminator() && in.Op != OpPhi && ii == len(b.Instrs)-1 {

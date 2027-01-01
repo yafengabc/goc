@@ -340,6 +340,67 @@ func TestMachineOpTableOwnershipAndDefUse(t *testing.T) {
 	}
 }
 
+func TestMachineVerifyCallSignaturesAndSymbols(t *testing.T) {
+	build := func(nargs int, paramBits int, variadic bool, callee string) *Module {
+		m := NewModule("calls", "x64")
+		m.Info = NewTargetInfo("x64", 64, 64)
+		m.Globals = append(m.Globals, &Global{Name: "g", Size: 8, Align: 8})
+		ext := &Function{
+			Name: "ext", External: true, RetBits: 64, Variadic: variadic,
+			ParamBits: []int{paramBits}, ParamPtr: []bool{false},
+		}
+		m.Functions = append(m.Functions, ext)
+		fn := &Function{Name: "caller", Entry: 0, RetBits: 64,
+			ParamBits: []int{64}, ParamPtr: []bool{false}}
+		m.Functions = append(m.Functions, fn)
+		p := fn.NewVReg(GPR64, 64, true, false, "p")
+		fn.Params = append(fn.Params, p.ID)
+		r := fn.NewVReg(GPR64, 64, true, false, "")
+		addr := fn.NewVReg(GPR64, 64, false, true, "")
+		blk := fn.NewBlock("entry")
+		blk.Instrs = append(blk.Instrs, &Instr{Op: OpLa, Dst: addr.ID, Args: []Operand{Sym(callee, 0)}})
+		args := make([]Operand, 0, nargs)
+		for i := 0; i < nargs; i++ {
+			args = append(args, Reg(p.ID))
+		}
+		blk.Instrs = append(blk.Instrs, &Instr{Op: OpCall, Dst: r.ID, Callee: callee, Args: args})
+		blk.Instrs = append(blk.Instrs, &Instr{Op: OpRet, Dst: -1, Args: []Operand{Reg(r.ID)}})
+		return m
+	}
+	if err := build(1, 64, false, "ext").Verify(); err != nil {
+		t.Fatalf("valid call rejected: %v", err)
+	}
+	if err := build(0, 64, false, "ext").Verify(); err == nil {
+		t.Fatalf("wrong call argument count accepted")
+	}
+	if err := build(1, 32, false, "ext").Verify(); err == nil {
+		t.Fatalf("call argument type mismatch accepted")
+	}
+	if err := build(1, 64, false, "nope").Verify(); err == nil {
+		t.Fatalf("call/la to undeclared symbol accepted")
+	}
+	if err := build(0, 64, true, "ext").Verify(); err == nil {
+		t.Fatalf("variadic call with too few fixed args accepted")
+	}
+	if err := build(2, 64, true, "ext").Verify(); err != nil {
+		t.Fatalf("valid variadic call rejected: %v", err)
+	}
+
+	// Global symbol table validation.
+	bad := NewModule("badglob", "x64")
+	bad.Info = NewTargetInfo("x64", 64, 64)
+	bad.Globals = append(bad.Globals, &Global{Name: "g", Size: 4, Align: 4, Relocs: []Reloc{{Offset: 0, Symbol: "missing"}}})
+	if err := bad.Verify(); err == nil {
+		t.Fatalf("global reloc to unknown symbol accepted")
+	}
+	dup := NewModule("dupglob", "x64")
+	dup.Info = NewTargetInfo("x64", 64, 64)
+	dup.Globals = append(dup.Globals, &Global{Name: "g", Size: 4}, &Global{Name: "g", Size: 4})
+	if err := dup.Verify(); err == nil {
+		t.Fatalf("duplicate global accepted")
+	}
+}
+
 func TestMachineVerifyLoopPhiEdgeDomination(t *testing.T) {
 	m := NewModule("loop", "test")
 	fn := &Function{Name: "f", Entry: 0, RetBits: 32}

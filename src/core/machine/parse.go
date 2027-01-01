@@ -1,6 +1,7 @@
 package machine
 
 import (
+	"encoding/hex"
 	"fmt"
 	"strconv"
 	"strings"
@@ -21,6 +22,15 @@ func ParseModule(text string) (*Module, error) {
 	for ln, raw := range lines {
 		lineNo := ln + 1
 		line := strings.TrimSpace(raw)
+		if strings.HasPrefix(line, "; vreg ") {
+			if fn == nil {
+				return nil, fmt.Errorf("line %d: vreg declaration outside function", lineNo)
+			}
+			if err := parseVRegDecl(fn, line); err != nil {
+				return nil, fmt.Errorf("line %d: %w", lineNo, err)
+			}
+			continue
+		}
 		if line == "" || strings.HasPrefix(line, ";") || strings.HasPrefix(line, "//") {
 			continue
 		}
@@ -36,6 +46,14 @@ func ParseModule(text string) (*Module, error) {
 			continue
 		}
 		if fn == nil {
+			if strings.HasPrefix(line, "global @") {
+				g, err := parseGlobal(line)
+				if err != nil {
+					return nil, fmt.Errorf("line %d: %w", lineNo, err)
+				}
+				m.Globals = append(m.Globals, g)
+				continue
+			}
 			if !strings.HasPrefix(line, "func @") {
 				return nil, fmt.Errorf("line %d: expected func declaration, got %q", lineNo, line)
 			}
@@ -178,15 +196,35 @@ func parseFunctionHeader(line string) (*Function, error) {
 			ptr := len(meta) > 1 && meta[1] == "ptr"
 			v := ensureParseVReg(f, id, cls, bits, true, ptr, "")
 			f.Params = append(f.Params, v.ID)
+			f.ParamBits = append(f.ParamBits, bits)
+			f.ParamPtr = append(f.ParamPtr, ptr)
 		}
 	}
 	tail := strings.TrimSpace(rest[closeIdx+1:])
 	if strings.HasSuffix(tail, "{") {
 		tail = strings.TrimSpace(strings.TrimSuffix(tail, "{"))
 	}
-	if strings.HasSuffix(tail, "external") {
-		f.External = true
-		tail = strings.TrimSpace(strings.TrimSuffix(tail, "external"))
+	for {
+		if strings.HasSuffix(tail, "external") {
+			f.External = true
+			tail = strings.TrimSpace(strings.TrimSuffix(tail, "external"))
+			continue
+		}
+		if strings.HasSuffix(tail, "variadic") {
+			f.Variadic = true
+			tail = strings.TrimSpace(strings.TrimSuffix(tail, "variadic"))
+			continue
+		}
+		if idx := strings.LastIndex(tail, " import "); idx >= 0 {
+			lib, err := strconv.Unquote(strings.TrimSpace(tail[idx+len(" import "):]))
+			if err != nil {
+				return nil, fmt.Errorf("bad import library %q", tail[idx+1:])
+			}
+			f.ImportLibrary = lib
+			tail = strings.TrimSpace(tail[:idx])
+			continue
+		}
+		break
 	}
 	if strings.HasPrefix(tail, "->") {
 		tail = strings.TrimSpace(strings.TrimPrefix(tail, "->"))
@@ -204,6 +242,117 @@ func parseFunctionHeader(line string) (*Function, error) {
 		}
 	}
 	return f, nil
+}
+
+func parseVRegDecl(fn *Function, line string) error {
+	rest := strings.TrimSpace(strings.TrimPrefix(line, "; vreg "))
+	fields := strings.Fields(rest)
+	if len(fields) == 0 {
+		return fmt.Errorf("empty vreg declaration")
+	}
+	name, typ, ok := strings.Cut(fields[0], ":")
+	if !ok || !strings.HasPrefix(name, "v") {
+		return fmt.Errorf("bad vreg declaration %q", fields[0])
+	}
+	id, err := strconv.Atoi(strings.TrimPrefix(name, "v"))
+	if err != nil || id < 0 {
+		return fmt.Errorf("bad vreg id %q", name)
+	}
+	clsBits := strings.SplitN(typ, "/", 2)
+	if len(clsBits) != 2 {
+		return fmt.Errorf("bad vreg type %q", typ)
+	}
+	cls, err := parseRegClass(clsBits[0])
+	if err != nil {
+		return err
+	}
+	bits, err := strconv.Atoi(clsBits[1])
+	if err != nil || bits < 0 {
+		return fmt.Errorf("bad vreg bits %q", clsBits[1])
+	}
+	ptr := len(fields) > 1 && fields[1] == "ptr"
+	for len(fn.VRegs) <= id {
+		i := len(fn.VRegs)
+		fn.VRegs = append(fn.VRegs, &VReg{ID: i})
+	}
+	v := fn.VRegs[id]
+	v.Class, v.Bits, v.Ptr = cls, bits, ptr
+	if v.Signed == false && bits > 0 {
+		// Signedness is not part of the printed metadata; default to signed
+		// integers, matching the parser's default for operands.
+		v.Signed = true
+	}
+	return nil
+}
+
+func parseGlobal(line string) (*Global, error) {
+	fields := strings.Fields(line)
+	if len(fields) < 3 || fields[0] != "global" {
+		return nil, fmt.Errorf("bad global declaration %q", line)
+	}
+	name := strings.TrimPrefix(fields[1], "@")
+	if name == "" || !strings.HasPrefix(fields[1], "@") {
+		return nil, fmt.Errorf("bad global name %q", fields[1])
+	}
+	g := &Global{Name: name}
+	for _, fld := range fields[2:] {
+		switch {
+		case fld == "internal":
+			g.Internal = true
+		case fld == "external":
+			g.External = true
+		case strings.HasPrefix(fld, "size="):
+			n, err := strconv.ParseInt(strings.TrimPrefix(fld, "size="), 0, 64)
+			if err != nil || n < 0 {
+				return nil, fmt.Errorf("bad global size %q", fld)
+			}
+			g.Size = n
+		case strings.HasPrefix(fld, "align="):
+			n, err := strconv.ParseInt(strings.TrimPrefix(fld, "align="), 0, 64)
+			if err != nil || n < 0 {
+				return nil, fmt.Errorf("bad global align %q", fld)
+			}
+			g.Align = n
+		case strings.HasPrefix(fld, "init="):
+			data, err := hex.DecodeString(strings.TrimPrefix(fld, "init="))
+			if err != nil {
+				return nil, fmt.Errorf("bad global init hex: %w", err)
+			}
+			g.Init = data
+		case strings.HasPrefix(fld, "reloc="):
+			offPart, symPart, ok := strings.Cut(strings.TrimPrefix(fld, "reloc="), ":")
+			if !ok {
+				return nil, fmt.Errorf("bad reloc %q", fld)
+			}
+			off, err := strconv.ParseInt(offPart, 0, 64)
+			if err != nil || off < 0 {
+				return nil, fmt.Errorf("bad reloc offset %q", offPart)
+			}
+			sym, addend := splitSymbolAddend(symPart)
+			if sym == "" {
+				return nil, fmt.Errorf("bad reloc symbol %q", symPart)
+			}
+			g.Relocs = append(g.Relocs, Reloc{Offset: off, Symbol: sym, Addend: addend})
+		default:
+			return nil, fmt.Errorf("unknown global field %q", fld)
+		}
+	}
+	return g, nil
+}
+
+func splitSymbolAddend(s string) (string, int64) {
+	for i := len(s) - 1; i > 0; i-- {
+		if s[i] == '+' || s[i] == '-' {
+			if n, err := strconv.ParseInt(s[i:], 0, 64); err == nil {
+				return strings.TrimSpace(s[:i]), n
+			}
+			break
+		}
+		if s[i] < '0' || s[i] > '9' {
+			break
+		}
+	}
+	return s, 0
 }
 
 func addFunction(m *Module, f *Function) error {
