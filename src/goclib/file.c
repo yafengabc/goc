@@ -43,9 +43,11 @@ typedef struct __goclib_FILE {
 #if defined(_WIN32)
 /* ---- Windows: kernel32 externs (DLL named inline on each prototype) ------- */
 extern void *CreateFileA(const char *name, long access, long share,
-                        long secattr, long disp, long flags, long templ);
-extern long  ReadFile(void *h, void *buf, long n, long *got, long overlapped);
-extern long  WriteFile(void *h, const void *buf, long n, long *written, long overlapped);
+                        long secattr, long disp, long flags, void *templ);
+extern void *CreateFileW(const wchar_t *name, long access, long share,
+                        long secattr, long disp, long flags, void *templ);
+extern long  ReadFile(void *h, void *buf, long n, long *got, void *overlapped);
+extern long  WriteFile(void *h, const void *buf, long n, long *written, void *overlapped);
 extern long  CloseHandle(void *h);
 extern long  SetFilePointer(void *h, long lo, long *hi, long whence);
 extern long  GetFileSize(void *h, long *hi);

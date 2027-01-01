@@ -15,8 +15,8 @@
 #if defined(_WIN32)
 
 extern void *GetStdHandle(long which);
-extern long  WriteFile(void *h, const void *buf, long n, long *written, long overlapped);
-extern long  ReadFile(void *h, void *buf, long n, long *got, long overlapped);
+extern long  WriteFile(void *h, const void *buf, long n, long *written, void *overlapped);
+extern long  ReadFile(void *h, void *buf, long n, long *got, void *overlapped);
 extern void  ExitProcess(long code);
 extern void *GetProcessHeap(void);
 extern void *HeapAlloc(void *heap, long flags, long bytes);

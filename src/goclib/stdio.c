@@ -659,7 +659,7 @@ static int vfmt_f(char *out, long limit, const char *fmt, va_list ap) {
  * crash-safe writer in rt.c: one WriteFile per call, no stdio state. */
 #ifdef _WIN32
 extern void *GetStdHandle(long which);
-extern long  WriteFile(void *h, const void *buf, long n, long *written, long overlapped);
+extern long  WriteFile(void *h, const void *buf, long n, long *written, void *overlapped);
 #define GOC_LITE_STDOUT (-11)  /* STD_OUTPUT_HANDLE: a HANDLE, not an fd */
 static int lite_write(const char *s, long n) {
     void *h = GetStdHandle(GOC_LITE_STDOUT);

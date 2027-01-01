@@ -49,7 +49,7 @@ static long g_live_bytes, g_peak_bytes, g_last_oob;
 /* ---- raw stderr output (safe inside a crash handler) -------------------- */
 #ifdef _WIN32
 extern void *GetStdHandle(long which);
-extern long  WriteFile(void *h, const void *buf, long n, long *written, long overlapped);
+extern long  WriteFile(void *h, const void *buf, long n, long *written, void *overlapped);
 typedef long (*goc_rt_veh_t)(void *);
 extern void *AddVectoredExceptionHandler(long first, goc_rt_veh_t handler), kernel32;
 
