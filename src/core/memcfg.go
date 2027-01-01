@@ -4,20 +4,15 @@ package core
 // by a stored value when every path to the load has stored the same value to
 // the exact same pointer key and no intervening call, opaque asm, volatile
 // access, or may-alias store killed it. The analysis is a small forward
-// dataflow over typed pointer keys with top -> concrete -> bottom cells.
-// Only scalar (non-pointer) loads are forwarded so pointer-key expressions
-// remain stable while rewriting uses.
-
-type memCellState uint8
-
-const (
-	memBottom memCellState = iota
-	memConcrete
-	memTop
-)
+// dataflow over typed pointer keys. Only scalar (non-pointer) loads are
+// forwarded so pointer-key expressions remain stable while rewriting uses.
+//
+// States are sparse maps: a missing key means "not available" (bottom), and
+// only keys that are concrete on all incoming paths are stored. Top is implicit
+// at the start of the worklist (an unprocessed predecessor contributes no
+// constraint), so large functions do not pay for a dense block x key matrix.
 
 type memCell struct {
-	state memCellState
 	value *Value
 	typ   *Type
 }
@@ -28,12 +23,6 @@ type memKeyMeta struct {
 }
 
 func memCellSame(a, b memCell) bool {
-	if a.state != b.state {
-		return false
-	}
-	if a.state != memConcrete {
-		return true
-	}
 	if a.typ == nil || b.typ == nil || !a.typ.Equal(b.typ) {
 		return false
 	}
@@ -41,72 +30,67 @@ func memCellSame(a, b memCell) bool {
 	return simplifyValueKey(a.value, ident) == simplifyValueKey(b.value, ident)
 }
 
-func meetMemCell(a, b memCell) memCell {
-	if a.state == memTop {
-		return b
-	}
-	if b.state == memTop {
-		return a
-	}
-	if a.state == memBottom || b.state == memBottom {
-		return memCell{}
-	}
-	if memCellSame(a, b) {
-		return a
-	}
-	return memCell{}
-}
-
-func cloneMemState(in map[string]memCell, keys []string) map[string]memCell {
-	out := make(map[string]memCell, len(keys))
-	for _, k := range keys {
-		if c, ok := in[k]; ok {
-			out[k] = c
-		}
+func cloneMemState(in map[string]memCell) map[string]memCell {
+	out := make(map[string]memCell, len(in))
+	for k, c := range in {
+		out[k] = c
 	}
 	return out
 }
 
-func memStatesEqual(a, b map[string]memCell, keys []string) bool {
-	for _, k := range keys {
-		if !memCellSame(a[k], b[k]) {
+func memStatesEqual(a, b map[string]memCell) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, ca := range a {
+		cb, ok := b[k]
+		if !ok || !memCellSame(ca, cb) {
 			return false
 		}
 	}
 	return true
 }
 
-func clearMemState(state map[string]memCell, keys []string) {
-	for _, k := range keys {
-		state[k] = memCell{}
+// meetMemStates intersects two available-store maps: a key survives only when
+// both paths have the same concrete value for it.
+func meetMemStates(a, b map[string]memCell) map[string]memCell {
+	if len(a) == 0 || len(b) == 0 {
+		return map[string]memCell{}
 	}
-}
-
-func meetMemStates(a, b map[string]memCell, keys []string) map[string]memCell {
-	out := make(map[string]memCell, len(keys))
-	for _, k := range keys {
-		out[k] = meetMemCell(a[k], b[k])
+	if len(a) > len(b) {
+		a, b = b, a
+	}
+	out := make(map[string]memCell, len(a))
+	for k, ca := range a {
+		if cb, ok := b[k]; ok && memCellSame(ca, cb) {
+			out[k] = ca
+		}
 	}
 	return out
 }
 
 // transferMemState applies one block's memory effects to an entry state.
 // When rewrite is true, matching scalar loads are recorded in repl.
-func transferMemState(in map[string]memCell, b *Block, keys []string,
+func transferMemState(in map[string]memCell, b *Block,
 	meta map[string]memKeyMeta, storeKey map[*Instr]string,
 	rewrite bool, repl map[*Value]*Value, resolve func(*Value) *Value) (map[string]memCell, bool) {
-	out := cloneMemState(in, keys)
+	out := cloneMemState(in)
 	changed := false
+	clearAll := func() {
+		if len(out) != 0 {
+			out = make(map[string]memCell)
+		}
+	}
 	for _, ins := range b.Instrs {
 		if ins == nil {
 			continue
 		}
 		switch ins.Op {
 		case OpCall, OpInlineAsm:
-			clearMemState(out, keys)
+			clearAll()
 		case OpLoad:
 			if ins.Volatile {
-				clearMemState(out, keys)
+				clearAll()
 				continue
 			}
 			if !rewrite || ins.Result == nil || ins.Result.Type == nil || ins.Result.Type.IsPtr() {
@@ -121,7 +105,7 @@ func transferMemState(in map[string]memCell, b *Block, keys []string,
 			}
 			key := memoryPtrKey(ptr, resolve)
 			cell, ok := out[key]
-			if !ok || cell.state != memConcrete || cell.value == nil || cell.typ == nil {
+			if !ok || cell.value == nil || cell.typ == nil {
 				continue
 			}
 			if !ins.Result.Type.Equal(cell.typ) {
@@ -137,7 +121,7 @@ func transferMemState(in map[string]memCell, b *Block, keys []string,
 			}
 		case OpStore:
 			if ins.Volatile {
-				clearMemState(out, keys)
+				clearAll()
 				continue
 			}
 			key := storeKey[ins]
@@ -145,34 +129,62 @@ func transferMemState(in map[string]memCell, b *Block, keys []string,
 				continue
 			}
 			km := meta[key]
-			for _, k := range keys {
+			for k := range out {
 				if k == key {
 					continue
 				}
 				other := meta[k]
 				if memoryRootsMayAlias(other.root, other.rootOK, km.root, km.rootOK) {
-					out[k] = memCell{}
+					delete(out, k)
 				}
 			}
 			val := ins.Args[1]
 			if resolve != nil {
 				val = resolve(val)
 			}
-			out[key] = memCell{state: memConcrete, value: val, typ: val.Type}
+			if val == nil || val.Type == nil {
+				delete(out, key)
+				continue
+			}
+			out[key] = memCell{value: val, typ: val.Type}
 		}
 	}
 	return out, changed
 }
 
+func memBlockInState(b *Block, entry *Block, cfg *CFG, bidx map[*Block]int,
+	outState []map[string]memCell, valid []bool) map[string]memCell {
+	if b == entry {
+		return nil
+	}
+	var in map[string]memCell
+	have := false
+	for _, p := range cfg.Preds[b] {
+		pi, ok := bidx[p]
+		if !ok || !valid[pi] {
+			continue
+		}
+		if !have {
+			in = outState[pi]
+			have = true
+		} else {
+			in = meetMemStates(in, outState[pi])
+		}
+	}
+	if !have {
+		return nil
+	}
+	return in
+}
+
 // runCFGMemoryOpt forwards scalar load results across basic blocks when a
 // single stored value is must-available on every incoming path.
 func runCFGMemoryOpt(fn *Function, repl map[*Value]*Value, resolve func(*Value) *Value) bool {
-	if fn == nil || len(fn.Blocks) < 2 {
+	if fn == nil || len(fn.Blocks) < 2 || fn.Entry == nil {
 		return false
 	}
 	meta := map[string]memKeyMeta{}
 	storeKey := map[*Instr]string{}
-	var keys []string
 	keySet := map[string]bool{}
 	for _, b := range fn.Blocks {
 		if b == nil {
@@ -190,106 +202,60 @@ func runCFGMemoryOpt(fn *Function, repl map[*Value]*Value, resolve func(*Value) 
 			root, ok := memoryRoot(ptr, resolve, map[*Value]bool{})
 			storeKey[ins] = key
 			meta[key] = memKeyMeta{root: root, rootOK: ok}
-			if !keySet[key] {
-				keySet[key] = true
-				keys = append(keys, key)
-			}
+			keySet[key] = true
 		}
 	}
-	if len(keys) == 0 {
-		return false
-	}
-	// The cross-block dataflow allocates per-block state maps and can become
-	// quadratic on the large functions pulled in from goclib; forwarding is a
-	// pure optimisation, so skip it for functions beyond this size.
-	if len(fn.Blocks) > 48 || len(keys) > 24 {
+	if len(keySet) == 0 {
 		return false
 	}
 	cfg := BuildCFG(fn)
 	n := len(fn.Blocks)
-	bidx := map[*Block]int{}
+	bidx := make(map[*Block]int, n)
 	for i, b := range fn.Blocks {
-		bidx[b] = i
-	}
-	topState := make(map[string]memCell, len(keys))
-	for _, k := range keys {
-		topState[k] = memCell{state: memTop}
-	}
-	outState := make([]map[string]memCell, n)
-	for i := range outState {
-		outState[i] = cloneMemState(topState, keys)
-	}
-	converged := false
-	maxIter := len(fn.Blocks)*len(keys) + 64
-	if maxIter > 512 {
-		maxIter = 512
-	}
-	for iter := 0; iter < maxIter; iter++ {
-		changed := false
-		for bi, b := range fn.Blocks {
-			var in map[string]memCell
-			if b == fn.Entry || b == nil {
-				in = map[string]memCell{}
-			} else {
-				preds := cfg.Preds[b]
-				if len(preds) == 0 {
-					in = map[string]memCell{}
-				} else {
-					first := preds[0]
-					pi, ok := bidx[first]
-					if !ok {
-						in = map[string]memCell{}
-					} else {
-						in = outState[pi]
-						for _, p := range preds[1:] {
-							if pj, ok := bidx[p]; ok {
-								in = meetMemStates(in, outState[pj], keys)
-							}
-						}
-					}
-				}
-			}
-			out, _ := transferMemState(in, b, keys, meta, storeKey, false, nil, resolve)
-			if !memStatesEqual(out, outState[bi], keys) {
-				outState[bi] = out
-				changed = true
-			}
-		}
-		if !changed {
-			converged = true
-			break
+		if b != nil {
+			bidx[b] = i
 		}
 	}
-	if !converged {
+	entryIdx, ok := bidx[fn.Entry]
+	if !ok {
 		return false
 	}
-	changed := false
-	for _, b := range fn.Blocks {
+	outState := make([]map[string]memCell, n)
+	valid := make([]bool, n)
+	inQueue := make([]bool, n)
+	queue := make([]int, 0, n)
+	queue = append(queue, entryIdx)
+	inQueue[entryIdx] = true
+	for head := 0; head < len(queue); head++ {
+		bi := queue[head]
+		inQueue[bi] = false
+		b := fn.Blocks[bi]
 		if b == nil {
 			continue
 		}
-		var in map[string]memCell
-		if b == fn.Entry {
-			in = map[string]memCell{}
-		} else {
-			preds := cfg.Preds[b]
-			if len(preds) == 0 {
-				in = map[string]memCell{}
-			} else {
-				first, ok := bidx[preds[0]]
-				if !ok {
-					in = map[string]memCell{}
-				} else {
-					in = outState[first]
-					for _, p := range preds[1:] {
-						if pj, ok := bidx[p]; ok {
-							in = meetMemStates(in, outState[pj], keys)
-						}
-					}
-				}
-			}
+		in := memBlockInState(b, fn.Entry, cfg, bidx, outState, valid)
+		out, _ := transferMemState(in, b, meta, storeKey, false, nil, resolve)
+		if valid[bi] && memStatesEqual(out, outState[bi]) {
+			continue
 		}
-		_, bchanged := transferMemState(in, b, keys, meta, storeKey, true, repl, resolve)
+		valid[bi] = true
+		outState[bi] = out
+		for _, s := range cfg.Succs[b] {
+			si, ok := bidx[s]
+			if !ok || inQueue[si] {
+				continue
+			}
+			inQueue[si] = true
+			queue = append(queue, si)
+		}
+	}
+	changed := false
+	for bi, b := range fn.Blocks {
+		if b == nil || !valid[bi] {
+			continue
+		}
+		in := memBlockInState(b, fn.Entry, cfg, bidx, outState, valid)
+		_, bchanged := transferMemState(in, b, meta, storeKey, true, repl, resolve)
 		if bchanged {
 			changed = true
 		}

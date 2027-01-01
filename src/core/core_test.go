@@ -1,6 +1,7 @@
 package core
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -920,6 +921,109 @@ func TestSimplifyCFGMemoryCallBarrier(t *testing.T) {
 	}
 	if err := m.Verify(); err != nil {
 		t.Fatalf("post-verify: %v", err)
+	}
+}
+
+func TestSimplifyCFGMemoryLoopStoreNotForwarded(t *testing.T) {
+	m := NewModule("cfgmemloop", X86_64Windows())
+	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{PtrTo(I32), PtrTo(I1)}, false), []string{"p", "q"})
+	p, q := fn.Params[0], fn.Params[1]
+	header := fn.NewBlock("header")
+	body := fn.NewBlock("body")
+	exit := fn.NewBlock("exit")
+	b := NewBuilder(fn)
+	b.Store(p, b.ConstInt(1, I32), 0, false)
+	b.Store(q, b.ConstInt(1, I1), 0, false)
+	b.Br(header)
+	b.SetBlock(header)
+	cond := b.Load(q, 0, false)
+	b.CondBr(cond, body, exit)
+	b.SetBlock(body)
+	b.Store(p, b.ConstInt(2, I32), 0, false)
+	b.Store(q, b.ConstInt(0, I1), 0, false)
+	b.Br(header)
+	b.SetBlock(exit)
+	v := b.Load(p, 0, false)
+	b.Ret(v)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	if n := countOps(fn, OpLoad); n != 2 {
+		t.Fatalf("loop store load was incorrectly forwarded, loads=%d\n%s", n, fn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
+func TestSimplifyCFGMemoryBranchDifferentStoreNotForwarded(t *testing.T) {
+	m := NewModule("cfgmembranchkill", X86_64Windows())
+	fn, _ := m.NewFunction("f", FuncOf(I32, []*Type{PtrTo(I32), I1}, false), []string{"p", "c"})
+	p, c := fn.Params[0], fn.Params[1]
+	left := fn.NewBlock("left")
+	right := fn.NewBlock("right")
+	merge := fn.NewBlock("merge")
+	b := NewBuilder(fn)
+	b.CondBr(c, left, right)
+	b.SetBlock(left)
+	b.Store(p, b.ConstInt(1, I32), 0, false)
+	b.Br(merge)
+	b.SetBlock(right)
+	b.Store(p, b.ConstInt(2, I32), 0, false)
+	b.Br(merge)
+	b.SetBlock(merge)
+	v := b.Load(p, 0, false)
+	b.Ret(v)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if err := Simplify(m); err != nil {
+		t.Fatalf("simplify: %v", err)
+	}
+	if n := countOps(fn, OpLoad); n != 1 {
+		t.Fatalf("differing branch store load was incorrectly forwarded: %d\n%s", n, fn.Dump())
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("post-verify: %v", err)
+	}
+}
+
+func TestCFGMemoryLargeFunctionForwarding(t *testing.T) {
+	m := NewModule("cfgmemlarge", X86_64Windows())
+	const nkeys = 26
+	fn, _ := m.NewFunction("f", FuncOf(I32, nil, false), nil)
+	b := NewBuilder(fn)
+	slots := make([]*Value, nkeys)
+	for i := 0; i < nkeys; i++ {
+		slots[i] = b.Alloca(I32, 4)
+		b.Store(slots[i], b.ConstInt(int64(i+1), I32), 0, false)
+	}
+	prev := fn.Entry
+	for i := 0; i < 60; i++ {
+		nb := fn.NewBlock(fmt.Sprintf("chain%d", i))
+		b.SetBlock(prev)
+		b.Br(nb)
+		prev = nb
+	}
+	b.SetBlock(prev)
+	v := b.Load(slots[0], 0, false)
+	b.Ret(v)
+	if err := m.Verify(); err != nil {
+		t.Fatalf("pre-verify: %v", err)
+	}
+	if len(fn.Blocks) <= 48 || nkeys <= 24 {
+		t.Fatalf("test function not large enough: blocks=%d keys=%d", len(fn.Blocks), nkeys)
+	}
+	repl := map[*Value]*Value{}
+	if !runCFGMemoryOpt(fn, repl, func(v *Value) *Value { return v }) {
+		t.Fatalf("large function load not forwarded:\n%s", fn.Dump())
+	}
+	got := repl[v]
+	if got == nil || got.Kind != VConstInt || got.Int != 1 {
+		t.Fatalf("large function forwarded value = %v, want 1\n%s", got, fn.Dump())
 	}
 }
 
