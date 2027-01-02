@@ -67,8 +67,14 @@ func TestX64LegalizerAndSignatureLocations(t *testing.T) {
 	if err != nil || !ptr.Ptr || ptr.Bits != 64 {
 		t.Fatalf("ptr legalize = %+v, %v", ptr, err)
 	}
-	if _, err := tl.LegalizeType(core.F32); err == nil || !strings.Contains(err.Error(), "x64 MIR") {
-		t.Fatalf("f32 error = %v", err)
+	if f32, err := tl.LegalizeType(core.F32); err != nil || f32.Kind != core.LegalScalar || f32.Bits != 32 {
+		t.Fatalf("f32 legalize = %+v, %v", f32, err)
+	}
+	if f64, err := tl.LegalizeType(core.F64); err != nil || f64.Kind != core.LegalScalar || f64.Bits != 64 {
+		t.Fatalf("f64 legalize = %+v, %v", f64, err)
+	}
+	if _, err := tl.LegalizeType(core.F128); err == nil || !strings.Contains(err.Error(), "x64 MIR") {
+		t.Fatalf("f128 error = %v", err)
 	}
 
 	ft := core.FuncOf(core.I64, []*core.Type{core.I32, core.I64, core.I32, core.I32, core.I64}, false)

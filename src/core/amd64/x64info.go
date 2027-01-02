@@ -21,6 +21,31 @@ const (
 	// OpX64Lea computes an effective address (base + index*scale + disp or
 	// RIP-relative) into a GPR.
 	OpX64Lea
+	// SSE2 scalar floating-point arithmetic (Width/result class select f32/f64).
+	OpX64FAdd
+	OpX64FSub
+	OpX64FMul
+	OpX64FDiv
+	// OpX64FCmp compares two FPR operands and writes an i1 condition vreg;
+	// Cond uses the x64 floating predicates below (NaN-aware).
+	OpX64FCmp
+	OpX64FExt
+	OpX64FTrunc
+	OpX64IntToFP
+	OpX64FPToInt
+	OpX64FConst
+)
+
+// Target-private floating compare predicates for OpX64FCmp. They are kept
+// outside machine.Cond's integer set so shared integer compare folding never
+// mistakes a floating predicate for an integer condition.
+const (
+	X64CondOeq machine.Cond = machine.CondGeu + 1 + iota
+	X64CondOne
+	X64CondOlt
+	X64CondOle
+	X64CondOgt
+	X64CondOge
 )
 
 // X64RegClass identifies a target register class used by constraints.
@@ -92,11 +117,16 @@ type X64OpConstraints struct {
 	IsCall       bool          // clobbers target call-clobber set
 	AddressModes []X64AddrMode // addressing forms for memory operands
 	MaxImmBits   int           // widest direct immediate accepted
+	ResultClass  X64RegClass   // register class of Dst (default GPR)
 }
 
 // X64PrivateOps returns the x64-private opcodes in registration order.
 func X64PrivateOps() []machine.Op {
-	return []machine.Op{OpX64CmpJcc, OpX64Cmp, OpX64Jcc, OpX64Lea}
+	return []machine.Op{
+		OpX64CmpJcc, OpX64Cmp, OpX64Jcc, OpX64Lea,
+		OpX64FAdd, OpX64FSub, OpX64FMul, OpX64FDiv, OpX64FCmp,
+		OpX64FExt, OpX64FTrunc, OpX64IntToFP, OpX64FPToInt, OpX64FConst,
+	}
 }
 
 var x64Constraints = map[machine.Op]X64OpConstraints{}
@@ -219,6 +249,49 @@ func init() {
 		Operands:     []X64OperandConstraint{{Kind: "addr", RegClass: X64ClassGPR, AddModes: x64LeaModes}},
 		AddressModes: x64LeaModes,
 	}
+	xmm := func(name string) X64OperandConstraint {
+		return X64OperandConstraint{Kind: name, RegClass: X64ClassXMM}
+	}
+	for op, name := range map[machine.Op]string{
+		OpX64FAdd: "x64fadd", OpX64FSub: "x64fsub", OpX64FMul: "x64fmul", OpX64FDiv: "x64fdiv",
+	} {
+		x64Constraints[op] = X64OpConstraints{
+			Op: op, Name: name,
+			Operands:    []X64OperandConstraint{xmm("lhs"), xmm("rhs")},
+			ResultClass: X64ClassXMM,
+		}
+	}
+	x64Constraints[OpX64FCmp] = X64OpConstraints{
+		Op: OpX64FCmp, Name: "x64fcmp",
+		Operands:    []X64OperandConstraint{xmm("lhs"), xmm("rhs")},
+		ResultClass: X64ClassGPR,
+	}
+	x64Constraints[OpX64FExt] = X64OpConstraints{
+		Op: OpX64FExt, Name: "x64fext",
+		Operands:    []X64OperandConstraint{xmm("src")},
+		ResultClass: X64ClassXMM,
+	}
+	x64Constraints[OpX64FTrunc] = X64OpConstraints{
+		Op: OpX64FTrunc, Name: "x64ftrunc",
+		Operands:    []X64OperandConstraint{xmm("src")},
+		ResultClass: X64ClassXMM,
+	}
+	x64Constraints[OpX64IntToFP] = X64OpConstraints{
+		Op: OpX64IntToFP, Name: "x64inttofp",
+		Operands:    []X64OperandConstraint{regConstraint("src")},
+		ResultClass: X64ClassXMM,
+	}
+	x64Constraints[OpX64FPToInt] = X64OpConstraints{
+		Op: OpX64FPToInt, Name: "x64fptoint",
+		Operands:    []X64OperandConstraint{xmm("src")},
+		ResultClass: X64ClassGPR,
+	}
+	x64Constraints[OpX64FConst] = X64OpConstraints{
+		Op: OpX64FConst, Name: "x64fconst",
+		Operands:    []X64OperandConstraint{{Kind: "bits", ImmBits: 64}},
+		ResultClass: X64ClassXMM,
+		MaxImmBits:  64,
+	}
 }
 
 // X64ConstraintsFor returns the x64 operand/flags/fixed-register contract for
@@ -250,4 +323,16 @@ func registerX64PrivateOps(ti *machine.TargetInfo) {
 	ti.Ops.Register(OpX64Cmp, machine.OpInfo{Name: "x64cmp", NArgs: 2})
 	ti.Ops.Register(OpX64Jcc, machine.OpInfo{Name: "x64jcc", NArgs: 0, Terminator: true})
 	ti.Ops.Register(OpX64Lea, machine.OpInfo{Name: "x64lea", NArgs: 1, HasResult: true, Pure: true, Movable: true})
+	for op, name := range map[machine.Op]string{
+		OpX64FAdd: "x64fadd", OpX64FSub: "x64fsub", OpX64FMul: "x64fmul", OpX64FDiv: "x64fdiv",
+	} {
+		ti.Ops.Register(op, machine.OpInfo{Name: name, NArgs: 2, HasResult: true, Pure: true, Movable: true})
+	}
+	ti.Ops.Register(OpX64FCmp, machine.OpInfo{Name: "x64fcmp", NArgs: 2, HasResult: true, Pure: true, Movable: true})
+	for op, name := range map[machine.Op]string{
+		OpX64FExt: "x64fext", OpX64FTrunc: "x64ftrunc",
+		OpX64IntToFP: "x64inttofp", OpX64FPToInt: "x64fptoint", OpX64FConst: "x64fconst",
+	} {
+		ti.Ops.Register(op, machine.OpInfo{Name: name, NArgs: 1, HasResult: true, Pure: true, Movable: true})
+	}
 }

@@ -5,6 +5,7 @@ package amd64
 
 import (
 	"fmt"
+	"math"
 	"math/bits"
 
 	"goc/core"
@@ -126,7 +127,7 @@ func lowerFunction(fn *core.Function, tl core.TargetLowering) (*machine.Function
 		if lt.Kind != core.LegalScalar {
 			return nil, fmt.Errorf("param type: %s requires scalar lowering", p.Type)
 		}
-		v := l.mir.NewVReg(machine.GPR64, lt.Bits, lt.Signed, lt.Ptr, p.Name)
+		v := l.mir.NewVReg(regClassForType(p.Type), lt.Bits, lt.Signed, lt.Ptr, p.Name)
 		l.vreg[p] = v.ID
 		l.mir.Params = append(l.mir.Params, v.ID)
 		l.mir.ParamBits = append(l.mir.ParamBits, lt.Bits)
@@ -146,7 +147,7 @@ func lowerFunction(fn *core.Function, tl core.TargetLowering) (*machine.Function
 		if lt.Kind != core.LegalScalar {
 			return nil, fmt.Errorf("value %s: %s requires scalar lowering", v, v.Type)
 		}
-		r := l.mir.NewVReg(machine.GPR64, lt.Bits, lt.Signed, lt.Ptr, v.Name)
+		r := l.mir.NewVReg(regClassForType(v.Type), lt.Bits, lt.Signed, lt.Ptr, v.Name)
 		l.vreg[v] = r.ID
 	}
 	for _, b := range fn.Blocks {
@@ -212,9 +213,34 @@ func (l *lowerer) operand(v *core.Value) (machine.Operand, error) {
 	case core.VConstNull:
 		return machine.Imm(0), nil
 	case core.VConstFloat:
-		return machine.Operand{}, fmt.Errorf("floating constants are not supported in x64 MIR yet")
+		cls := regClassForType(v.Type)
+		width := 64
+		var raw uint64
+		if v.Type != nil && v.Type.IsFloat() && v.Type.Bits == 32 {
+			width = 32
+			raw = uint64(math.Float32bits(float32(v.Float)))
+		} else {
+			raw = math.Float64bits(v.Float)
+		}
+		r := l.mir.NewVReg(cls, width, false, false, "")
+		in := newInstr(OpX64FConst)
+		in.Dst = r.ID
+		in.Width = width
+		in.Args = []machine.Operand{machine.Imm(int64(raw))}
+		l.emit(in)
+		return machine.Reg(r.ID), nil
 	}
 	return machine.Operand{}, fmt.Errorf("unsupported operand kind %d", v.Kind)
+}
+
+func regClassForType(t *core.Type) machine.RegClass {
+	if t != nil && t.IsFloat() {
+		if t.Bits == 32 {
+			return machine.FPR32
+		}
+		return machine.FPR64
+	}
+	return machine.GPR64
 }
 
 func (l *lowerer) bitsOfType(t *core.Type) (int, bool, bool) {
@@ -223,6 +249,9 @@ func (l *lowerer) bitsOfType(t *core.Type) (int, bool, bool) {
 	}
 	if t.IsPtr() {
 		return 64, false, true
+	}
+	if t.IsFloat() {
+		return t.Bits, false, false
 	}
 	if t.IsInt() {
 		return t.Bits, t.Signed, false
@@ -612,6 +641,9 @@ func (l *lowerer) lowerLoad(in *core.Instr) error {
 	switch {
 	case t.IsPtr() || (t.IsInt() && t.Bits == 64):
 		width, signed = 64, false
+	case t.IsFloat():
+		width = t.Bits
+		signed = false
 	case t.IsInt() && t.Bits == 32:
 		width = 32
 	case t.IsInt() && t.Bits == 16:
@@ -654,6 +686,8 @@ func (l *lowerer) lowerStore(in *core.Instr) error {
 	switch {
 	case t.IsPtr() || (t.IsInt() && t.Bits == 64):
 		width = 64
+	case t.IsFloat():
+		width = t.Bits
 	case t.IsInt() && t.Bits == 32:
 		width = 32
 	case t.IsInt() && t.Bits == 16:
@@ -715,7 +749,8 @@ func (l *lowerer) lowerCast(in *core.Instr) error {
 		if err != nil {
 			return err
 		}
-		if srcBits == dstBits || in.Op == core.OpPtrToInt || in.Op == core.OpIntToPtr {
+		sameClass := regClassForType(in.Args[0].Type) == regClassForType(in.Result.Type)
+		if (srcBits == dstBits && sameClass) || in.Op == core.OpPtrToInt || in.Op == core.OpIntToPtr {
 			l.emitMv(dst, machine.Reg(r))
 			return nil
 		}
@@ -726,6 +761,151 @@ func (l *lowerer) lowerCast(in *core.Instr) error {
 		return nil
 	}
 	return fmt.Errorf("unsupported cast %s", in.Op)
+}
+
+func (l *lowerer) lowerFloatBinary(in *core.Instr) error {
+	dst, ok := l.vreg[in.Result]
+	if !ok {
+		return fmt.Errorf("float binary result has no vreg")
+	}
+	a, err := l.regOperand(in.Args[0])
+	if err != nil {
+		return err
+	}
+	b, err := l.regOperand(in.Args[1])
+	if err != nil {
+		return err
+	}
+	var op machine.Op
+	switch in.Op {
+	case core.OpFAdd:
+		op = OpX64FAdd
+	case core.OpFSub:
+		op = OpX64FSub
+	case core.OpFMul:
+		op = OpX64FMul
+	case core.OpFDiv:
+		op = OpX64FDiv
+	default:
+		return fmt.Errorf("unsupported float binary op %s", in.Op)
+	}
+	fi := newInstr(op)
+	fi.Dst = dst
+	fi.Args = []machine.Operand{machine.Reg(a), machine.Reg(b)}
+	if in.Result != nil && in.Result.Type != nil {
+		fi.Width = in.Result.Type.Bits
+	}
+	l.emit(fi)
+	return nil
+}
+
+func x64FloatPred(p core.CmpPred) (machine.Cond, bool) {
+	switch p {
+	case core.CmpOeq, core.CmpEq:
+		return X64CondOeq, true
+	case core.CmpOne, core.CmpNe:
+		return X64CondOne, true
+	case core.CmpOlt, core.CmpSlt:
+		return X64CondOlt, true
+	case core.CmpOle, core.CmpSle:
+		return X64CondOle, true
+	case core.CmpOgt, core.CmpSgt:
+		return X64CondOgt, true
+	case core.CmpOge, core.CmpSge:
+		return X64CondOge, true
+	}
+	return 0, false
+}
+
+func (l *lowerer) lowerFCmp(in *core.Instr) error {
+	dst, ok := l.vreg[in.Result]
+	if !ok {
+		return fmt.Errorf("fcmp result has no vreg")
+	}
+	cond, ok := x64FloatPred(in.Pred)
+	if !ok {
+		return fmt.Errorf("unsupported fcmp predicate %s", in.Pred)
+	}
+	a, err := l.regOperand(in.Args[0])
+	if err != nil {
+		return err
+	}
+	b, err := l.regOperand(in.Args[1])
+	if err != nil {
+		return err
+	}
+	fi := newInstr(OpX64FCmp)
+	fi.Dst = dst
+	fi.Cond = cond
+	fi.Args = []machine.Operand{machine.Reg(a), machine.Reg(b)}
+	if len(in.Args) > 0 && in.Args[0] != nil && in.Args[0].Type != nil {
+		fi.Width = in.Args[0].Type.Bits
+	}
+	l.emit(fi)
+	return nil
+}
+
+func (l *lowerer) lowerFloatCast(in *core.Instr) error {
+	dst, ok := l.vreg[in.Result]
+	if !ok {
+		return fmt.Errorf("float cast result has no vreg")
+	}
+	src, err := l.regOperand(in.Args[0])
+	if err != nil {
+		return err
+	}
+	op := OpX64FExt
+	if in.Op == core.OpFPTrunc {
+		op = OpX64FTrunc
+	}
+	fi := newInstr(op)
+	fi.Dst = dst
+	fi.Args = []machine.Operand{machine.Reg(src)}
+	if in.Result != nil && in.Result.Type != nil {
+		fi.Width = in.Result.Type.Bits
+	}
+	l.emit(fi)
+	return nil
+}
+
+func (l *lowerer) lowerIntToFloat(in *core.Instr) error {
+	dst, ok := l.vreg[in.Result]
+	if !ok {
+		return fmt.Errorf("int->float result has no vreg")
+	}
+	src, err := l.regOperand(in.Args[0])
+	if err != nil {
+		return err
+	}
+	ci := newInstr(OpX64IntToFP)
+	ci.Dst = dst
+	ci.Args = []machine.Operand{machine.Reg(src)}
+	ci.Unsigned = in.Op == core.OpUIToFP
+	if in.Result != nil && in.Result.Type != nil {
+		ci.Width = in.Result.Type.Bits
+	}
+	l.emit(ci)
+	return nil
+}
+
+func (l *lowerer) lowerFloatToInt(in *core.Instr) error {
+	dst, ok := l.vreg[in.Result]
+	if !ok {
+		return fmt.Errorf("float->int result has no vreg")
+	}
+	src, err := l.regOperand(in.Args[0])
+	if err != nil {
+		return err
+	}
+	ci := newInstr(OpX64FPToInt)
+	ci.Dst = dst
+	ci.Args = []machine.Operand{machine.Reg(src)}
+	ci.Unsigned = in.Op == core.OpFPToUI
+	if in.Result != nil && in.Result.Type != nil {
+		ci.Width = in.Result.Type.Bits
+	}
+	l.emit(ci)
+	return nil
 }
 
 func (l *lowerer) lowerBlock(b *core.Block) error {
@@ -899,10 +1079,26 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 			}
 		case core.OpUnreachable:
 			l.emit(newInstr(machine.OpUnreachable))
-		case core.OpFCmp, core.OpFAdd, core.OpFSub, core.OpFMul, core.OpFDiv,
-			core.OpSIToFP, core.OpUIToFP, core.OpFPToSI, core.OpFPToUI,
-			core.OpFPExt, core.OpFPTrunc:
-			return fmt.Errorf("floating-point op %s is not implemented in x64 MIR yet", in.Op)
+		case core.OpFAdd, core.OpFSub, core.OpFMul, core.OpFDiv:
+			if err := l.lowerFloatBinary(in); err != nil {
+				return err
+			}
+		case core.OpFCmp:
+			if err := l.lowerFCmp(in); err != nil {
+				return err
+			}
+		case core.OpFPExt, core.OpFPTrunc:
+			if err := l.lowerFloatCast(in); err != nil {
+				return err
+			}
+		case core.OpSIToFP, core.OpUIToFP:
+			if err := l.lowerIntToFloat(in); err != nil {
+				return err
+			}
+		case core.OpFPToSI, core.OpFPToUI:
+			if err := l.lowerFloatToInt(in); err != nil {
+				return err
+			}
 		case core.OpVaStart, core.OpInlineAsm:
 			return fmt.Errorf("op %s is not implemented in x64 MIR yet", in.Op)
 		default:

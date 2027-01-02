@@ -26,7 +26,7 @@ func TestX64OpInfoAndConstraints(t *testing.T) {
 	if _, ok := ti.Ops.LookupName("x64lea"); !ok {
 		t.Fatalf("x64lea not registered")
 	}
-	if got := X64PrivateOps(); len(got) != 4 || got[0] != OpX64CmpJcc {
+	if got := X64PrivateOps(); len(got) < 10 || got[0] != OpX64CmpJcc {
 		t.Fatalf("private ops = %v", got)
 	}
 
@@ -83,6 +83,23 @@ func TestX64OpInfoAndConstraints(t *testing.T) {
 	call, ok := X64ConstraintsFor(machine.OpCall)
 	if !ok || !call.IsCall {
 		t.Fatalf("call constraints = %+v", call)
+	}
+	fadd, ok := X64ConstraintsFor(OpX64FAdd)
+	if !ok || fadd.ResultClass != X64ClassXMM || len(fadd.Operands) != 2 ||
+		fadd.Operands[0].RegClass != X64ClassXMM || fadd.Operands[1].RegClass != X64ClassXMM {
+		t.Fatalf("fadd constraints = %+v", fadd)
+	}
+	fcmp, ok := X64ConstraintsFor(OpX64FCmp)
+	if !ok || fcmp.ResultClass != X64ClassGPR || fcmp.Operands[0].RegClass != X64ClassXMM {
+		t.Fatalf("fcmp constraints = %+v", fcmp)
+	}
+	i2f, ok := X64ConstraintsFor(OpX64IntToFP)
+	if !ok || i2f.ResultClass != X64ClassXMM || i2f.Operands[0].RegClass != X64ClassGPR {
+		t.Fatalf("inttofp constraints = %+v", i2f)
+	}
+	f2i, ok := X64ConstraintsFor(OpX64FPToInt)
+	if !ok || f2i.ResultClass != X64ClassGPR || f2i.Operands[0].RegClass != X64ClassXMM {
+		t.Fatalf("fptoint constraints = %+v", f2i)
 	}
 
 	winClobber := X64CallClobberRegs(core.X86_64Windows())

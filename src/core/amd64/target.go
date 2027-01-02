@@ -1,6 +1,7 @@
 package amd64
 
 import (
+	"fmt"
 	"strings"
 
 	"goc/core"
@@ -84,11 +85,26 @@ func newTargetLowering(layout *core.TargetInfo) core.TargetLowering {
 		layout = core.X86_64Windows()
 	}
 	return core.NewLowering(core.LoweringConfig{
-		TargetName: TargetName,
-		DiagName:   "x64 MIR",
-		Layout:     layout,
-		ABI:        newX64ABI(layout),
+		TargetName:   TargetName,
+		DiagName:     "x64 MIR",
+		Layout:       layout,
+		ABI:          newX64ABI(layout),
+		LegalizeHook: legalizeX64Type,
 	})
+}
+
+// legalizeX64Type accepts scalar f32/f64 values as one-register values (they
+// live in XMM registers in the x64 MIR lowering). Aggregates and f128 remain
+// explicit diagnostics.
+func legalizeX64Type(t *core.Type) (core.LegalType, bool, error) {
+	if t == nil || t.Kind != core.FloatKind {
+		return core.LegalType{}, false, nil
+	}
+	switch t.Bits {
+	case 32, 64:
+		return core.LegalType{Kind: core.LegalScalar, Bits: t.Bits}, true, nil
+	}
+	return core.LegalType{}, true, fmt.Errorf("x64 MIR: floating type %s is not supported (only f32/f64 SSE2)", t)
 }
 
 func newTargetInfoFor(layout *core.TargetInfo) *machine.TargetInfo {

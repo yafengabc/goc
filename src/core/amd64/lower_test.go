@@ -206,15 +206,15 @@ func TestLowerX64GlobalsAndExternalCall(t *testing.T) {
 	}
 }
 
-func TestLowerX64RejectsFloat(t *testing.T) {
-	m := core.NewModule("float", core.X86_64Windows())
-	fn, err := m.NewFunction("f", core.FuncOf(core.F32, nil, false), nil)
+func TestLowerX64RejectsF128(t *testing.T) {
+	m := core.NewModule("f128", core.X86_64Windows())
+	fn, err := m.NewFunction("f", core.FuncOf(core.F128, nil, false), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	b := core.NewBuilder(fn)
 	b.Ret(b.ConstInt(0, core.I32))
-	if _, err := LowerModule(m); err == nil {
-		t.Fatalf("expected float rejection")
+	if _, err := LowerModule(m); err == nil || !strings.Contains(err.Error(), "f128") {
+		t.Fatalf("expected f128 rejection, got %v", err)
 	}
 }
