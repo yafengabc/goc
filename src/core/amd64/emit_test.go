@@ -417,8 +417,8 @@ func TestEmitX64BranchlessSelect(t *testing.T) {
 		t.Fatal(err)
 	}
 	asm := emitX64(t, m)
-	mustContain(t, asm, "cmp ", "cmovl ")
-	if strings.Contains(asm, "sel_else") || strings.Contains(asm, "sel_end") {
+	mustContain(t, asm, "cmp ", "cmovge ")
+	if strings.Contains(asm, "mov r11") || strings.Contains(asm, "sel_else") || strings.Contains(asm, "sel_end") {
 		t.Fatalf("select still emitted a branch:\n%s", asm)
 	}
 }

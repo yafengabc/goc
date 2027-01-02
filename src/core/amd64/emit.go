@@ -1549,6 +1549,33 @@ func (e *asmEmitter) emitBitTestBranch(in *machine.Instr) error {
 // emitCmpSelect emits cmp + mov/mov/cmovcc for a fused compare-select. The
 // compare sets flags, the two operand loads do not touch flags, and the cmov
 // chooses the true value when the original comparison condition holds.
+// x64InvertCond returns the negation of an integer condition.
+func x64InvertCond(c machine.Cond) (machine.Cond, bool) {
+	switch c {
+	case machine.CondEq:
+		return machine.CondNe, true
+	case machine.CondNe:
+		return machine.CondEq, true
+	case machine.CondLt:
+		return machine.CondGe, true
+	case machine.CondLe:
+		return machine.CondGt, true
+	case machine.CondGt:
+		return machine.CondLe, true
+	case machine.CondGe:
+		return machine.CondLt, true
+	case machine.CondLtu:
+		return machine.CondGeu, true
+	case machine.CondLeu:
+		return machine.CondGtu, true
+	case machine.CondGtu:
+		return machine.CondLeu, true
+	case machine.CondGeu:
+		return machine.CondLtu, true
+	}
+	return 0, false
+}
+
 func (e *asmEmitter) emitCmpSelect(in *machine.Instr) error {
 	if len(in.Args) != 4 {
 		return fmt.Errorf("x64cmpsel needs 4 operands")
@@ -1568,10 +1595,40 @@ func (e *asmEmitter) emitCmpSelect(in *machine.Instr) error {
 	if d == scratch0 || d == scratch1 {
 		return fmt.Errorf("x64cmpsel destination cannot be a scratch register")
 	}
-	if err := e.emitLoadOperandClass(scratch0, in.Args[2]); err != nil {
+	trueOp, falseOp := in.Args[2], in.Args[3]
+	// If one arm is already a register distinct from dst, use it directly as
+	// the cmov source and materialize only the other arm into dst. If the
+	// direct source is the false arm, invert the condition because dst starts
+	// with the true arm.
+	if trueOp.Kind == machine.OpndReg || trueOp.Kind == machine.OpndPhys {
+		if tr, err := e.regOf(trueOp); err == nil && tr != d && tr != scratch0 && tr != scratch1 {
+			if err := e.emitLoadOperandClass(d, falseOp); err != nil {
+				return err
+			}
+			cmov := "cmov" + strings.TrimPrefix(cc.jcc, "j")
+			e.emitf("%s %s, %s", cmov, regName(d), regName(tr))
+			return nil
+		}
+	}
+	if falseOp.Kind == machine.OpndReg || falseOp.Kind == machine.OpndPhys {
+		if fr, err := e.regOf(falseOp); err == nil && fr != d && fr != scratch0 && fr != scratch1 {
+			if err := e.emitLoadOperandClass(d, trueOp); err != nil {
+				return err
+			}
+			inv, ok := x64InvertCond(in.Cond)
+			if !ok {
+				return fmt.Errorf("unsupported condition %s", in.Cond)
+			}
+			icc := condCC[inv]
+			cmov := "cmov" + strings.TrimPrefix(icc.jcc, "j")
+			e.emitf("%s %s, %s", cmov, regName(d), regName(fr))
+			return nil
+		}
+	}
+	if err := e.emitLoadOperandClass(scratch0, trueOp); err != nil {
 		return err
 	}
-	if err := e.emitLoadOperandClass(d, in.Args[3]); err != nil {
+	if err := e.emitLoadOperandClass(d, falseOp); err != nil {
 		return err
 	}
 	cmov := "cmov" + strings.TrimPrefix(cc.jcc, "j")
