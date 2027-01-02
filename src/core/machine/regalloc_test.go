@@ -149,6 +149,61 @@ func TestMachineRegAllocCallLiveRestriction(t *testing.T) {
 	}
 }
 
+func TestMachineRegAllocSpillWidth64(t *testing.T) {
+	m := NewModule("ra-spill64", "test")
+	m.Info = NewTargetInfo("test", 64, 64)
+	fn := &Function{Name: "f", Entry: 0, RetBits: 64}
+	m.Functions = append(m.Functions, fn)
+	var params, pIDs []int
+	for i := 0; i < 5; i++ {
+		v := fn.NewVReg(GPR64, 64, true, false, "")
+		params = append(params, v.ID)
+		pIDs = append(pIDs, v.ID)
+	}
+	fn.Params = params
+	fn.ParamBits = []int{64, 64, 64, 64, 64}
+	fn.ParamPtr = []bool{false, false, false, false, false}
+	acc := pIDs[0]
+	blk := fn.NewBlock("entry")
+	var instrs []*Instr
+	for i := 1; i < len(pIDs); i++ {
+		nv := fn.NewVReg(GPR64, 64, true, false, "")
+		instrs = append(instrs, &Instr{Op: OpAdd, Dst: nv.ID, Args: []Operand{Reg(acc), Reg(pIDs[i])}})
+		acc = nv.ID
+	}
+	instrs = append(instrs, &Instr{Op: OpRet, Dst: -1, Args: []Operand{Reg(acc)}})
+	blk.Instrs = instrs
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	spec := RegAllocSpec{Class: GPR64, Palette: []int{5, 6}}
+	res, err := AllocateRegisters(fn, spec)
+	if err != nil {
+		t.Fatalf("alloc with spills: %v", err)
+	}
+	if res.Spills == 0 {
+		t.Fatalf("expected 64-bit spills, got %+v", res)
+	}
+	spillOps := 0
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in == nil || (in.Op != OpLoad && in.Op != OpStore) || in.Width != 64 {
+				continue
+			}
+			spillOps++
+		}
+	}
+	if spillOps == 0 {
+		t.Fatalf("expected 64-bit spill load/store instructions\n%s", fn)
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("function not verifier-valid after 64-bit spilling: %v", err)
+	}
+}
+
 func TestMachineRegAllocSpillsAndKeepsSSA(t *testing.T) {
 	m := NewModule("ra-spill", "test")
 	m.Info = NewTargetInfo("test", 32, 32)

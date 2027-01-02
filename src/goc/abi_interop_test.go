@@ -537,12 +537,29 @@ int mir_args(int a, int b, int c, int d, int e, int f) {
 int mir_through(int x) {
     return ext_mix(x, x + 1, x + 2, x + 3, x + 4) + g;
 }
+
+long long mir_spill(long long *p) {
+    long long v0 = p[0];
+    long long v1 = p[1];
+    long long v2 = p[2];
+    long long v3 = p[3];
+    long long v4 = p[4];
+    long long v5 = p[5];
+    long long v6 = p[6];
+    long long v7 = p[7];
+    long long v8 = p[8];
+    long long v9 = p[9];
+    long long v10 = p[10];
+    long long v11 = p[11];
+    return v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11;
+}
 `
 
 const abiX64MIRMainC = `
 extern int g;
 int mir_args(int a, int b, int c, int d, int e, int f);
 int mir_through(int x);
+long long mir_spill(long long *p);
 
 int ext_mix(int a, int b, int c, int d, int e) {
     return a + 2 * b + 3 * c + 4 * d + 5 * e;
@@ -552,6 +569,13 @@ int main(void) {
     g = 7;
     int a = mir_args(1, 2, 3, 4, 5, 6);
     int b = mir_through(2);
+    long long arr[12];
+    long long want = 0;
+    for (int i = 0; i < 12; i++) {
+        arr[i] = 10000000000LL * (i + 1) + i * 7 + 1;
+        want += arr[i];
+    }
+    if (mir_spill(arr) != want) return 7;
     return (a + b) & 0xff;
 }
 `

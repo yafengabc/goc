@@ -476,13 +476,20 @@ func spillVReg(fn *Function, old, slot int) {
 	if fn == nil || old < 0 || old >= len(fn.VRegs) {
 		return
 	}
+	// Keep the spilled value's width: 64-bit GPR64/FPR64 values must not be
+	// truncated to 32 bits when stored to and reloaded from the spill slot.
+	// Widths below 32 stay 32 to preserve the RV32 GPR32 convention.
+	width := 32
+	if ov := fn.VRegs[old]; ov != nil && ov.Bits > 32 {
+		width = ov.Bits
+	}
 	slotOp := StackOperand(slot)
 	store := func(valReg int) *Instr {
-		return &Instr{Op: OpStore, Width: 32, Dst: -1, Target: -1, True: -1, False: -1, Default: -1,
+		return &Instr{Op: OpStore, Width: width, Dst: -1, Target: -1, True: -1, False: -1, Default: -1,
 			Args: []Operand{slotOp, Reg(valReg)}}
 	}
 	load := func(dst int) *Instr {
-		return &Instr{Op: OpLoad, Width: 32, Signed: true, Dst: dst, Target: -1, True: -1, False: -1, Default: -1,
+		return &Instr{Op: OpLoad, Width: width, Signed: true, Dst: dst, Target: -1, True: -1, False: -1, Default: -1,
 			Args: []Operand{slotOp}}
 	}
 	// Parameters: record that the incoming argument is stored directly to the
