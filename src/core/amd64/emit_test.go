@@ -106,7 +106,7 @@ func TestEmitX64CallAndShadowSpace(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := core.NewBuilder(fn)
-	b.Ret(b.Call(g))
+	b.Ret(b.Add(b.Call(g), b.ConstInt(1, core.I64)))
 	if err := m.Verify(); err != nil {
 		t.Fatal(err)
 	}
@@ -963,6 +963,48 @@ func TestEmitX64SysVVariadic(t *testing.T) {
 	}
 	mustContain(t, intel, "movzx r10d, al", "test r10d, r10d", "movdqu [rsp+", "mov dword [",
 		"mov eax, 1", "call ext")
+}
+
+func TestEmitX64FoldsWrapperTailCall(t *testing.T) {
+	m := core.NewModule("tailcall", core.X86_64Windows())
+	ext, err := m.NewDeclaration("ext", core.FuncOf(core.I32, nil, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bm, err := m.NewFunction("bench_main", core.FuncOf(core.I32, nil, false), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bb := core.NewBuilder(bm)
+	bb.Ret(bb.ConstInt(7, core.I32))
+	main, err := m.NewFunction("main", core.FuncOf(core.I32, nil, false), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mb := core.NewBuilder(main)
+	mb.Ret(mb.Call(bm))
+	w, err := m.NewFunction("w", core.FuncOf(core.I32, nil, false), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wb := core.NewBuilder(w)
+	wb.Ret(wb.Call(ext))
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	asm := emitX64(t, m)
+	if !strings.Contains(asm, "\tjmp bench_main\n") {
+		t.Fatalf("internal wrapper was not tail-called:\n%s", asm)
+	}
+	if strings.Contains(asm, "call bench_main") {
+		t.Fatalf("internal wrapper still emits a call:\n%s", asm)
+	}
+	if !strings.Contains(asm, "call ext") {
+		t.Fatalf("external wrapper must keep its call:\n%s", asm)
+	}
+	if !strings.Contains(asm, "main:") || !strings.Contains(asm, "w:") {
+		t.Fatalf("wrapper symbols missing:\n%s", asm)
+	}
 }
 
 func TestEmitX64UnsupportedOpIsExplicit(t *testing.T) {

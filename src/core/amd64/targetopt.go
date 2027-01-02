@@ -35,6 +35,51 @@ func x64TargetOpt(fn *machine.Function) int {
 	return total
 }
 
+// x64FoldTailCalls turns a zero-argument wrapper function whose entire body is
+// `result = call callee(); ret result` into OpX64TailCall (a direct jmp to the
+// internal callee). The callee inherits the caller's return address and stack
+// alignment, so the wrapper needs no frame, call, or epilogue. Only internal
+// callees known in the module are considered.
+func x64FoldTailCalls(fn *machine.Function, internal map[string]bool) int {
+	if fn == nil || fn.External || fn.Variadic || fn.RetWords > 1 || len(fn.Params) != 0 {
+		return 0
+	}
+	var only *machine.Block
+	onlyIdx := -1
+	for i, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		if only != nil {
+			return 0
+		}
+		only, onlyIdx = b, i
+	}
+	if only == nil || len(only.Instrs) != 2 {
+		return 0
+	}
+	call, ret := only.Instrs[0], only.Instrs[1]
+	if call == nil || ret == nil || call.Op != machine.OpCall || call.Indirect || call.Callee == "" ||
+		call.Dst < 0 || call.HasPhysDst || call.HasDstHi || len(call.Args) != 0 {
+		return 0
+	}
+	if call.Callee == fn.Name || !internal[call.Callee] {
+		return 0
+	}
+	if ret.Op != machine.OpRet || len(ret.Args) != 1 || ret.Args[0].Kind != machine.OpndReg ||
+		ret.Args[0].Reg != call.Dst || ret.Args[0].Offset != 0 {
+		return 0
+	}
+	// Target-specific terminators use Target >= 0 to carry the terminator
+	// shape required by the shared verifier/CFG; point it at the block itself
+	// (the emitter's tailcall always jumps to the external callee symbol).
+	only.Instrs = []*machine.Instr{{
+		Op: OpX64TailCall, Dst: -1, Slot: -1, Target: onlyIdx, True: -1, False: -1, Default: -1,
+		Callee: call.Callee, Loc: call.Loc,
+	}}
+	return 1
+}
+
 // x64SignExtendProducer reports whether the emitter canonicalizes this op's
 // 32-bit result by consulting its destination vreg's Signed flag. Only these
 // producers can drop the trailing movsxd by marking the result unsigned when

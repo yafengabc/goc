@@ -194,6 +194,12 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 	// The shared return block receives a phi for differing return values, so
 	// the function stays in valid SSA form.
 	transformed := false
+	internal := map[string]bool{}
+	for _, f := range m.Functions {
+		if f != nil && !f.External {
+			internal[f.Name] = true
+		}
+	}
 	for _, fn := range m.Functions {
 		if fn == nil || fn.External {
 			continue
@@ -202,6 +208,9 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 			transformed = true
 		}
 		if x64TargetOpt(fn) > 0 {
+			transformed = true
+		}
+		if x64FoldTailCalls(fn, internal) > 0 {
 			transformed = true
 		}
 		if FuseCompareBranches(fn) > 0 {
@@ -2126,6 +2135,12 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		return e.emitCmpSelect(in)
 	case OpX64MulMem:
 		return e.emitMulMem(in)
+	case OpX64TailCall:
+		if in.Callee == "" {
+			return fmt.Errorf("x64tailcall missing callee")
+		}
+		e.emitf("jmp %s", x64Sym(in.Callee))
+		return nil
 	case OpX64CmpJcc:
 		return e.emitCmpJcc(in)
 	case OpX64Cmp:
