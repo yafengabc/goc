@@ -191,9 +191,11 @@ func TestX64MIRObjCLI(t *testing.T) {
 	src := filepath.Join(dir, "t.c")
 	const source = `
 static int sg = 9;
+char c0 = 1;
 int g = 7;
+long long big = 2;
 int add(int a, int b) { return a + b + sg; }
-int main(void) { return add(g, 1); }`
+int main(void) { return add(g, 1) + c0 + (int)big; }`
 	if err := os.WriteFile(src, []byte(source), 0644); err != nil {
 		t.Fatal(err)
 	}
@@ -223,12 +225,20 @@ int main(void) { return add(g, 1); }`
 		t.Fatalf("read ELF symbols: %v", err)
 	}
 	found := map[string]bool{}
+	var bigOff uint64
 	for _, s := range syms {
 		found[s.Name] = true
+		if s.Name == "big" {
+			bigOff = s.Value
+		}
 	}
-	if !found["main"] || !found["g"] {
+	if !found["main"] || !found["g"] || !found["big"] {
 		f.Close()
 		t.Fatalf("missing expected symbols in ELF object: %v", found)
+	}
+	if bigOff == 0 || bigOff%8 != 0 {
+		f.Close()
+		t.Fatalf("64-bit global big offset = %d, want non-zero 8-byte aligned", bigOff)
 	}
 	staticSym := ""
 	for name := range found {

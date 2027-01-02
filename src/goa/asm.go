@@ -189,8 +189,8 @@ type Assembler struct {
 	// curLine/lineJumpIdx identify the jump occurrence currently being encoded.
 	curLine     int
 	lineJumpIdx int
-	// relaxCands records every long jmp/jcc emitted in this pass so Assemble
-	// can decide which ones can be shortened and re-run.
+	// relaxCands records every auto-relaxable jmp/jcc (long or already short)
+	// emitted in this pass so Assemble can shorten, promote, and re-run.
 	relaxCands []relaxCand
 	// Unwind metadata collection (ELF target only). For every function whose
 	// prolog is the canonical `push rbp; mov rbp, rsp; push <callee-saves>;
@@ -667,19 +667,39 @@ func (a *Assembler) runRelaxLoop(src string, pass func(*Assembler, map[relaxKey]
 		return pass(a, nil)
 	}
 	short := map[relaxKey]bool{}
+	deny := map[relaxKey]bool{}
 	var last *Assembler
-	for iter := 0; iter < 32; iter++ {
+	converged := false
+	for iter := 0; iter < 64; iter++ {
 		b := a.newRelaxPass(short)
 		if err := pass(b, short); err != nil {
 			return err
 		}
-		added := false
+		changed := false
 		for _, c := range b.relaxCands {
-			if short[c.key] || !c.local {
+			loc, ok := b.syms[c.sym]
+			sameSect := ok && loc.sect == c.sect
+			if short[c.key] {
+				// A short branch chosen on an earlier pass can fall out of
+				// range once padding/alignment or other branch decisions
+				// shift the layout. Promote it back to rel32 and keep it long:
+				// re-shortening can restore the layout that made it fail, so
+				// attempting it again would oscillate.
+				if !sameSect {
+					delete(short, c.key)
+					deny[c.key] = true
+					changed = true
+					continue
+				}
+				disp := loc.off - (c.start + c.shortLen)
+				if disp < -128 || disp > 127 {
+					delete(short, c.key)
+					deny[c.key] = true
+					changed = true
+				}
 				continue
 			}
-			loc, ok := b.syms[c.sym]
-			if !ok || loc.sect != c.sect {
+			if deny[c.key] || !c.local || !sameSect {
 				continue
 			}
 			// Current displacement is measured from the end of the rel32
@@ -695,15 +715,19 @@ func (a *Assembler) runRelaxLoop(src string, pass func(*Assembler, map[relaxKey]
 				continue
 			}
 			short[c.key] = true
-			added = true
+			changed = true
 		}
 		last = b
-		if !added {
+		if !changed {
+			converged = true
 			break
 		}
 	}
 	if last == nil {
 		return fmt.Errorf("assembler: jump relaxation produced no pass")
+	}
+	if !converged {
+		return fmt.Errorf("assembler: short-branch relaxation did not converge")
 	}
 	*a = *last
 	return nil
@@ -1637,6 +1661,12 @@ func (a *Assembler) emitInstr(ln string) error {
 	if mnem == "du" {
 		return a.emitDU(rest)
 	}
+	// `align N` pads the current section to an N-byte boundary. It is the
+	// native-syntax equivalent of GAS `.balign N`, and is emitted before
+	// globals by the x64 MachineIR backend.
+	if mnem == "align" {
+		return a.emitAlign(rest)
+	}
 	// `jmp short label` / `jne short label` ask for the two-byte rel8 form.
 	// `short` is not an operand, so it is stripped here and handed to encode
 	// via a one-shot flag rather than reaching the operand parser.
@@ -2221,6 +2251,49 @@ func (a *Assembler) emitDQ(rest string) error {
 	return nil
 }
 
+// emitAlign pads the current section to a byte boundary. Code sections pad
+// with 0x90 (a single-byte NOP); data sections pad with zero, or with an
+// explicit fill byte after a comma. A .bss section only advances its virtual
+// offset, matching resb/resq.
+func (a *Assembler) emitAlign(rest string) error {
+	fields := strings.Fields(strings.ReplaceAll(rest, ",", " "))
+	if len(fields) == 0 {
+		return fmt.Errorf("align needs a byte boundary")
+	}
+	n, err := strconv.ParseInt(fields[0], 0, 64)
+	if err != nil || n <= 0 || n > 1<<24 {
+		return fmt.Errorf("bad align boundary %q", rest)
+	}
+	fill := int64(-1)
+	if len(fields) > 1 {
+		f, err := strconv.ParseInt(fields[1], 0, 64)
+		if err != nil || f < -128 || f > 255 {
+			return fmt.Errorf("bad align fill %q", rest)
+		}
+		fill = f
+	}
+	off := int64(a.curOff())
+	pad := (n - off%n) % n
+	if pad == 0 {
+		return nil
+	}
+	s := a.curSection()
+	if s.Bss {
+		a.reserve(int(pad))
+		return nil
+	}
+	b := byte(0)
+	if fill >= 0 {
+		b = byte(fill)
+	} else if s.Code {
+		b = 0x90
+	}
+	for i := int64(0); i < pad; i++ {
+		a.emitByte(b)
+	}
+	return nil
+}
+
 // emitRes reserves count*unit bytes of uninitialised space (the resb/resw/resd/
 // resq directives). No file bytes are written; only the section's virtual offset
 // advances, so a .bss section shrinks the on-disk image while keeping
@@ -2440,6 +2513,9 @@ func (a *Assembler) encodeJmp(ops []Operand, ln string) error {
 			off := a.curOff()
 			a.emitByte(0)
 			a.fixupShort(off, o.sym)
+			if !a.shortNext {
+				a.recordRelaxCand(relaxKey{a.curLine, jidx}, start, 5, 2, o.sym, o.symLocal)
+			}
 			return nil
 		}
 		a.emitByte(0xE9) // jmp rel32
@@ -2472,6 +2548,9 @@ func (a *Assembler) encodeCond(cc int, ops []Operand, ln string) error {
 		off := a.curOff()
 		a.emitByte(0)
 		a.fixupShort(off, ops[0].sym)
+		if !a.shortNext {
+			a.recordRelaxCand(relaxKey{a.curLine, jidx}, start, 6, 2, ops[0].sym, ops[0].symLocal)
+		}
 		return nil
 	}
 	a.emitByte(0x0F)

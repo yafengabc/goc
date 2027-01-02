@@ -392,12 +392,11 @@ func (s *attState) directive(a *Assembler, name, rest, ln string) error {
 	case ".rodata":
 		return attSection(a, ".rdata", true, false)
 	case ".p2align", ".align", ".balign":
-		// Alignment is a promise about where the *next* item lands. goa's
-		// sections are byte arrays with no alignment attribute, and the
-		// encoder's disp32 rip-relative accesses do not require it, so the
-		// padding is not reproduced. It is recorded for diagnostics only.
-		_, _ = a, rest
-		return nil
+		// GAS aligns the *next* item. On x86 `.p2align N` aligns to 2^N
+		// bytes, while `.align N` and `.balign N` take a byte boundary (GNU
+		// as follows the x86 convention for `.align`). Emit the padding so
+		// symbol offsets and data layout stay aligned in the object.
+		return attAlign(a, name, rest)
 	case ".p2fi", ".loc", ".cv_loc":
 		return nil
 
@@ -516,6 +515,56 @@ func attSection(a *Assembler, name string, writable, bss bool) error {
 		if ss == s {
 			a.cur = i
 		}
+	}
+	return nil
+}
+
+// attAlign implements `.p2align`/`.align`/`.balign` by padding the current
+// section to the requested boundary. The optional second operand is a fill
+// byte; the optional third (maximum padding) is accepted only for `.p2align`
+// and has no effect because the assembler emits the canonical full padding.
+func attAlign(a *Assembler, name, rest string) error {
+	parts := strings.Split(rest, ",")
+	arg := strings.TrimSpace(parts[0])
+	v, err := strconv.ParseInt(arg, 0, 64)
+	if err != nil || v <= 0 || v > 1<<24 {
+		return fmt.Errorf("bad %s %q", name, rest)
+	}
+	var boundary int64
+	if name == ".p2align" {
+		if v > 30 {
+			return fmt.Errorf("%s exponent %d too large", name, v)
+		}
+		boundary = int64(1) << uint(v)
+	} else {
+		boundary = v
+	}
+	fill := int64(-1)
+	if len(parts) > 1 && strings.TrimSpace(parts[1]) != "" {
+		f, err := strconv.ParseInt(strings.TrimSpace(parts[1]), 0, 64)
+		if err != nil || f < -128 || f > 255 {
+			return fmt.Errorf("bad %s fill %q", name, rest)
+		}
+		fill = f
+	}
+	off := int64(a.curOff())
+	pad := (boundary - off%boundary) % boundary
+	if pad == 0 {
+		return nil
+	}
+	s := a.curSection()
+	if s.Bss {
+		a.reserve(int(pad))
+		return nil
+	}
+	b := byte(0)
+	if fill >= 0 {
+		b = byte(fill)
+	} else if s.Code {
+		b = 0x90
+	}
+	for i := int64(0); i < pad; i++ {
+		a.emitByte(b)
 	}
 	return nil
 }

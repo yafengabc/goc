@@ -21,6 +21,49 @@ func emitX64ATT(t *testing.T, m *core.Module) string {
 	return asm
 }
 
+func TestEmitX64ATTGlobalAlignment(t *testing.T) {
+	m := core.NewModule("align_att", core.X86_64Linux())
+	c := m.NewGlobal("c", core.I8, 1)
+	c.Init = &core.Value{Kind: core.VConstInt, Type: core.I8, Int: 1}
+	d := m.NewGlobal("d", core.I64, 8)
+	d.Init = &core.Value{Kind: core.VConstInt, Type: core.I64, Int: 2}
+	fn, err := m.NewFunction("main", core.FuncOf(core.I64, nil, false), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	b.Ret(b.ConstInt(0, core.I64))
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	mir, err := LowerModule(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intel, err := EmitModuleWithOptions(mir, EmitOptions{Verify: machine.VerifyFull, Syntax: SyntaxIntel})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(intel, "\talign 8\n") {
+		t.Fatalf("Intel emission missing global alignment:\n%s", intel)
+	}
+	// Re-lower because EmitModule mutates the module (RA/frame side effects).
+	mir2, err := LowerModule(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	att, err := EmitModuleWithOptions(mir2, EmitOptions{Verify: machine.VerifyFull, Syntax: SyntaxATT})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(att, "\t.balign 8\n") {
+		t.Fatalf("AT&T emission missing .balign:\n%s", att)
+	}
+	if strings.Contains(att, "\talign 8\n") {
+		t.Fatalf("AT&T emission kept native align directive:\n%s", att)
+	}
+}
+
 func TestIntelToATTSSEForms(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"movsd xmm0, qword [rsp+8]", "movsd 8(%rsp), %xmm0"},

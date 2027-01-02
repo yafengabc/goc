@@ -1096,6 +1096,9 @@ func emitGlobals(out *strings.Builder, m *machine.Module) {
 				data.WriteString("section .data\n")
 				hasData = true
 			}
+			if g.Align > 1 {
+				fmt.Fprintf(&data, "\talign %d\n", g.Align)
+			}
 			fmt.Fprintf(&data, "%s:\n", name)
 			if len(g.Relocs) > 0 {
 				for _, r := range g.Relocs {
@@ -1114,6 +1117,9 @@ func emitGlobals(out *strings.Builder, m *machine.Module) {
 		if !hasBss {
 			bss.WriteString("section .bss\n")
 			hasBss = true
+		}
+		if g.Align > 1 {
+			fmt.Fprintf(&bss, "\talign %d\n", g.Align)
 		}
 		fmt.Fprintf(&bss, "%s resb %d\n", name, g.Size)
 	}

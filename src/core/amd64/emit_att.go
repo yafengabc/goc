@@ -46,6 +46,10 @@ func intelToATT(text string, m *machine.Module) (string, error) {
 			out.WriteString(".section " + sec + "\n")
 			continue
 		}
+		if strings.HasPrefix(line, "align ") {
+			out.WriteString("\t.balign " + strings.TrimSpace(strings.TrimPrefix(line, "align ")) + "\n")
+			continue
+		}
 		// Label: name:
 		if strings.HasSuffix(line, ":") && !strings.ContainsAny(line, " \t") {
 			label := strings.TrimSuffix(line, ":")

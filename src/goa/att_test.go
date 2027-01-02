@@ -421,6 +421,94 @@ func TestATTBssSection(t *testing.T) {
 	}
 }
 
+// TestATTAlignPadding checks that alignment directives really move the next
+// label: goa's AT&T front end used to ignore them, which left adjacent globals
+// at unaligned offsets in COFF/ELF objects.
+func TestATTAlignPadding(t *testing.T) {
+	attSrc := "\t.data\n" +
+		"\t.byte\t1\n" +
+		"\t.p2align\t3\n" +
+		"A:\n" +
+		"\t.byte\t2\n" +
+		"\t.balign\t16\n" +
+		"B:\n" +
+		"\t.byte\t3\n" +
+		"\t.bss\n" +
+		"\t.zero\t1\n" +
+		"\t.balign\t8\n" +
+		"C:\n" +
+		"\t.zero\t4\n"
+	a := NewAssembler()
+	if err := attAssemble(a, attSrc); err != nil {
+		t.Fatalf("AT&T assemble: %v", err)
+	}
+	data := a.sectionByName(".data")
+	if data == nil || len(data.Data) != 17 {
+		t.Fatalf(".data length = %v, want 17", dataLen(data))
+	}
+	if data.Data[0] != 1 || data.Data[8] != 2 || data.Data[16] != 3 {
+		t.Errorf(".data not aligned: %s", hex(data.Data))
+	}
+	for i := 1; i < 8; i++ {
+		if data.Data[i] != 0 {
+			t.Errorf(".data pad[%d] = %d, want 0", i, data.Data[i])
+		}
+	}
+	if a.syms["A"].off != 8 || a.syms["B"].off != 16 {
+		t.Errorf("data symbol offsets A=%d B=%d, want 8/16", a.syms["A"].off, a.syms["B"].off)
+	}
+	bss := a.sectionByName(".bss")
+	if bss == nil || len(bss.Data) != 0 || bss.cur != 12 || a.syms["C"].off != 8 {
+		t.Errorf(".bss layout data=%d cur=%d C=%d, want 0/12/8", dataLen(bss), bss.cur, a.syms["C"].off)
+	}
+
+	// The native `align N` directive and AT&T `.balign N` must produce the
+	// same section bytes and symbol offsets.
+	goaSrc := "section .data\n\tdb 1\n\talign 8\nA:\n\tdb 2\n\talign 16\nB:\n\tdb 3\n" +
+		"section .bss\n\tresb 1\n\talign 8\nC:\n\tresb 4\n"
+	g := NewAssembler()
+	if err := g.Assemble(goaSrc); err != nil {
+		t.Fatalf("goa assemble: %v", err)
+	}
+	gd := g.sectionByName(".data")
+	if gd == nil || hex(gd.Data) != hex(data.Data) {
+		t.Errorf("native align differs:\n goa %s\n att %s", hex(gd.Data), hex(data.Data))
+	}
+	if g.syms["A"].off != 8 || g.syms["B"].off != 16 || g.syms["C"].off != 8 {
+		t.Errorf("native align symbol offsets A=%d B=%d C=%d", g.syms["A"].off, g.syms["B"].off, g.syms["C"].off)
+	}
+
+	// Code padding is a single-byte NOP, not a zero byte that would decode as
+	// an instruction when execution falls through.
+	txt := NewAssembler()
+	if err := attAssemble(txt, "\t.text\n\tnop\n\t.p2align\t2\nT:\n\tretq\n"); err != nil {
+		t.Fatalf("text align assemble: %v", err)
+	}
+	text := txt.sectionByName(".text")
+	if text == nil || txt.syms["T"].off != 4 || len(text.Data) != 5 {
+		t.Fatalf("text align T=%d len=%d", symOff(txt, "T"), dataLen(text))
+	}
+	for i := 1; i <= 3; i++ {
+		if text.Data[i] != 0x90 {
+			t.Errorf("text pad[%d] = %02x, want 90", i, text.Data[i])
+		}
+	}
+}
+
+func dataLen(s *Section) int {
+	if s == nil {
+		return -1
+	}
+	return len(s.Data)
+}
+
+func symOff(a *Assembler, name string) int {
+	if loc, ok := a.syms[name]; ok {
+		return loc.off
+	}
+	return -1
+}
+
 // TestATTSSEForms checks the scalar/packed SSE translations used by the x64
 // MachineIR AT&T emitter. Each AT&T spelling is paired with its hand-written
 // Intel form so a wrong operand order or conversion suffix shows up as a byte

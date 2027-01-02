@@ -44,6 +44,35 @@ func TestAutoRelaxLocalJumps(t *testing.T) {
 	}
 }
 
+func TestAutoRelaxPromotesAfterAlignmentPaddingShifts(t *testing.T) {
+	// In the all-long layout the jump is 127 bytes from its target, so the
+	// first relaxation pass picks rel8. That shortens the instruction by 3
+	// bytes, which changes the padding inserted by .p2align 2 and pushes the
+	// target to 130 bytes away. The relaxation loop must notice that the
+	// chosen short branch no longer reaches and promote it back to rel32.
+	src := "\t.text\n\t.globl f\nf:\n\tjmp\t.Lfar\n"
+	for i := 0; i < 127; i++ {
+		src += "\tnop\n"
+	}
+	src += "\t.p2align\t2\n.Lfar:\n\tretq\n"
+	a := NewAssembler()
+	a.autoRelax = true
+	if err := a.AssembleATT(src); err != nil {
+		t.Fatalf("assemble: %v", err)
+	}
+	if len(a.fixups) != 1 || a.fixups[0].short {
+		t.Fatalf("fixups = %+v, want one long rel32 jump after promotion", a.fixups)
+	}
+	f := a.fixups[0]
+	loc, ok := a.syms[f.sym]
+	if !ok {
+		t.Fatalf("symbol %q missing", f.sym)
+	}
+	if err := applyFixup(a.sections[f.sect], f, loc.off, 0, 0); err != nil {
+		t.Fatalf("applyFixup: %v", err)
+	}
+}
+
 func TestAutoRelaxLeavesFarAndGlobalJumpsLong(t *testing.T) {
 	far := "section .text\njmp .Lfar\n"
 	for i := 0; i < 200; i++ {
