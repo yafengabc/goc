@@ -225,6 +225,9 @@ func init() {
 	x64Constraints[machine.OpCall] = X64OpConstraints{
 		Op: machine.OpCall, Name: "call", IsCall: true,
 	}
+	x64Constraints[machine.OpVaStart] = X64OpConstraints{
+		Op: machine.OpVaStart, Name: "va_start", ResultClass: X64ClassGPR,
+	}
 	x64Constraints[machine.OpRet] = X64OpConstraints{Op: machine.OpRet, Name: "ret"}
 
 	// EFLAGS implicit def/use contracts.

@@ -99,9 +99,6 @@ func lowerFunction(fn *core.Function, tl core.TargetLowering) (*machine.Function
 	if fn.Type == nil || fn.Type.Kind != core.FuncKind {
 		return nil, fmt.Errorf("function has no function type")
 	}
-	if fn.Type.Variadic {
-		return nil, fmt.Errorf("variadic functions are not implemented")
-	}
 	sig, err := tl.LowerFunctionSignature(fn)
 	if err != nil {
 		return nil, err
@@ -113,7 +110,8 @@ func lowerFunction(fn *core.Function, tl core.TargetLowering) (*machine.Function
 	l := &lowerer{
 		fn: fn, ti: tl.DataLayout(), tl: tl,
 		mir: &machine.Function{
-			Name: fn.Name, Entry: 0, Internal: fn.Internal, RetBits: retBits, RetPtr: retPtr,
+			Name: fn.Name, Entry: 0, Internal: fn.Internal, Variadic: fn.Type.Variadic,
+			RetBits: retBits, RetPtr: retPtr,
 			Loc: machine.SourceLoc{Line: fn.Line},
 		},
 		vreg:     map[*core.Value]int{},
@@ -1010,9 +1008,6 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 				ci.Dst = l.vreg[in.Result]
 			}
 			if in.Callee != nil {
-				if in.Callee.Type != nil && in.Callee.Type.Variadic {
-					return fmt.Errorf("variadic call to %s is not implemented", in.Callee.Name)
-				}
 				ci.Callee = in.Callee.Name
 			} else if in.Indirect != nil {
 				ci.Indirect = true
@@ -1099,7 +1094,23 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 			if err := l.lowerFloatToInt(in); err != nil {
 				return err
 			}
-		case core.OpVaStart, core.OpInlineAsm:
+		case core.OpVaStart:
+			dst, ok := l.vreg[in.Result]
+			if !ok {
+				return fmt.Errorf("va_start result has no vreg")
+			}
+			if !l.fn.Type.Variadic {
+				return fmt.Errorf("va_start is only valid in a variadic function")
+			}
+			vi := newInstr(machine.OpVaStart)
+			vi.Dst = dst
+			// Size carries the number of fixed core parameters (including a
+			// hidden sret pointer) preceding the first variadic slot in the
+			// contiguous home-space/stack argument area.
+			vi.Size = int64(len(l.fn.Params))
+			vi.Loc = machine.SourceLoc{Line: in.Line}
+			l.emit(vi)
+		case core.OpInlineAsm:
 			return fmt.Errorf("op %s is not implemented in x64 MIR yet", in.Op)
 		default:
 			return fmt.Errorf("unsupported core op %s", in.Op)
