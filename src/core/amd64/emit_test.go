@@ -404,6 +404,34 @@ func TestEmitX64SharesReturnEpilogue(t *testing.T) {
 	mustContain(t, asm, "add rsp,", "jmp ")
 }
 
+func TestEmitX64GEBPointerTypeBoundary(t *testing.T) {
+	// Dynamic GEP arithmetic goes through untyped address temporaries; the
+	// final pointer value must stay a pointer-typed vreg so shared copy
+	// propagation cannot feed an integer temp to a pointer call argument.
+	m := core.NewModule("gepptr", core.X86_64Windows())
+	if _, err := m.NewDeclaration("use", core.FuncOf(core.I32, []*core.Type{core.PtrTo(core.I32)}, false)); err != nil {
+		t.Fatal(err)
+	}
+	var use *core.Function
+	for _, f := range m.Functions {
+		if f != nil && f.Name == "use" {
+			use = f
+		}
+	}
+	fn, err := m.NewFunction("f", core.FuncOf(core.I32, []*core.Type{core.PtrTo(core.I32), core.I32}, false), []string{"p", "i"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	ptr := b.GEP(fn.Params[0], fn.Params[1])
+	b.Ret(b.Call(use, ptr))
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	asm := emitX64(t, m)
+	mustContain(t, asm, "call use", "ret")
+}
+
 func TestEmitX64Casts(t *testing.T) {
 	m := core.NewModule("casts", core.X86_64Windows())
 	fn, err := m.NewFunction("f", core.FuncOf(core.I64, []*core.Type{core.I32}, false), []string{"x"})

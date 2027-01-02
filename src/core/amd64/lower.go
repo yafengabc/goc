@@ -675,7 +675,28 @@ func (l *lowerer) lowerGEP(in *core.Instr) error {
 		l.emitRegBin(machine.OpAdd, dst, resReg, c, false)
 		return nil
 	}
-	l.emitMv(dst, machine.Reg(resReg))
+	if resReg == dst {
+		return nil
+	}
+	srcPtr := false
+	if resReg >= 0 && resReg < len(l.mir.VRegs) && l.mir.VRegs[resReg] != nil {
+		srcPtr = l.mir.VRegs[resReg].Ptr
+	}
+	dstPtr := false
+	if dst >= 0 && dst < len(l.mir.VRegs) && l.mir.VRegs[dst] != nil {
+		dstPtr = l.mir.VRegs[dst].Ptr
+	}
+	if srcPtr == dstPtr {
+		l.emitMv(dst, machine.Reg(resReg))
+		return nil
+	}
+	// Address arithmetic intermediates are untyped 64-bit temps; the GEP
+	// result is a pointer. Keep the pointer/int boundary as a BitCast so
+	// shared copy propagation cannot replace typed uses with the temp.
+	ci := newInstr(machine.OpBitCast)
+	ci.Dst = dst
+	ci.Args = []machine.Operand{machine.Reg(resReg)}
+	l.emit(ci)
 	return nil
 }
 
@@ -799,7 +820,20 @@ func (l *lowerer) lowerCast(in *core.Instr) error {
 			return err
 		}
 		sameClass := regClassForType(in.Args[0].Type) == regClassForType(in.Result.Type)
-		if (srcBits == dstBits && sameClass) || in.Op == core.OpPtrToInt || in.Op == core.OpIntToPtr {
+		srcIsPtr := false
+		if r >= 0 && r < len(l.mir.VRegs) && l.mir.VRegs[r] != nil {
+			srcIsPtr = l.mir.VRegs[r].Ptr
+		}
+		dstPtr := false
+		if dst >= 0 && dst < len(l.mir.VRegs) && l.mir.VRegs[dst] != nil {
+			dstPtr = l.mir.VRegs[dst].Ptr
+		}
+		// Plain same-representation bitcasts may become Mov so copy propagation
+		// can remove them. Pointer<->integer casts stay BitCast: their vreg
+		// metadata differs (Ptr flag) and propagating the source into typed
+		// uses such as calls/returns would make the MIR ill-typed.
+		if srcBits == dstBits && sameClass && srcIsPtr == dstPtr &&
+			in.Op != core.OpPtrToInt && in.Op != core.OpIntToPtr {
 			l.emitMv(dst, machine.Reg(r))
 			return nil
 		}

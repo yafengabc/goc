@@ -184,17 +184,22 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 		return "", fmt.Errorf("x64 emission pre-verify: %w", err)
 	}
 
-	// x64 target selection: fuse a single-use compare with its immediately
-	// following conditional branch into OpX64CmpJcc (target-private EFLAGS
-	// form), then share one epilogue for multiple return blocks when the
-	// target's epilogue is costlier than a jump (frame setup/restore,
-	// callee-saved restores, or Win64 XMM save slots). The shared return block
-	// receives a phi for differing return values, so the function stays in
-	// valid SSA form.
+	// x64 emission pipeline: run the shared pre-RA MIR cleanup by default
+	// (copy propagation, local CSE, trivial-phi folding, branch simplification,
+	// jump threading and DCE), then x64 target selection fuses a single-use
+	// compare with its immediately following conditional branch into
+	// OpX64CmpJcc (target-private EFLAGS form), then shares one epilogue for
+	// multiple return blocks when the target's epilogue is costlier than a jump
+	// (frame setup/restore, callee-saved restores, or Win64 XMM save slots).
+	// The shared return block receives a phi for differing return values, so
+	// the function stays in valid SSA form.
 	transformed := false
 	for _, fn := range m.Functions {
 		if fn == nil || fn.External {
 			continue
+		}
+		if machine.Optimize(fn) > 0 {
+			transformed = true
 		}
 		if FuseCompareBranches(fn) > 0 {
 			transformed = true
