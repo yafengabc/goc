@@ -128,6 +128,15 @@ type TargetABI interface {
 	ShadowBytes() int64
 	IntArgRegs() []int
 	ReturnRegs() []int
+	// FloatArgRegs/FloatReturnRegs list floating-point argument/return
+	// registers. Empty means the target passes floats in integer registers
+	// (for example RV32 soft-float).
+	FloatArgRegs() []int
+	FloatReturnRegs() []int
+	// FloatArgRegsIndependent reports whether floating-point argument registers
+	// form a separate sequence from integer argument registers (SysV64) rather
+	// than sharing positional slots (Win64).
+	FloatArgRegsIndependent() bool
 	CallerSaved() []int
 	CalleeSaved() []int
 	CallClobber() []int
@@ -139,34 +148,40 @@ type TargetABI interface {
 // register sets and stack conventions; a hook may override classification for
 // target-private rules.
 type ABIConfig struct {
-	Name         string
-	Layout       *TargetInfo
-	IntArgRegs   []int
-	ReturnRegs   []int
-	CallerSaved  []int
-	CalleeSaved  []int
-	CallClobber  []int
-	StackAlign   int
-	WordBytes    int
-	ShadowBytes  int64
-	Addressing   AddressingModel
-	ClassifyHook func(*Type) (ABIClass, error)
+	Name                    string
+	Layout                  *TargetInfo
+	IntArgRegs              []int
+	ReturnRegs              []int
+	FloatArgRegs            []int
+	FloatReturnRegs         []int
+	FloatArgRegsIndependent bool
+	CallerSaved             []int
+	CalleeSaved             []int
+	CallClobber             []int
+	StackAlign              int
+	WordBytes               int
+	ShadowBytes             int64
+	Addressing              AddressingModel
+	ClassifyHook            func(*Type) (ABIClass, error)
 }
 
 // ABIInfo is the standard TargetABI implementation backed by ABIConfig.
 type ABIInfo struct {
-	name         string
-	layout       *TargetInfo
-	intArgRegs   []int
-	returnRegs   []int
-	callerSaved  []int
-	calleeSaved  []int
-	callClobber  []int
-	stackAlign   int
-	wordBytes    int
-	shadowBytes  int64
-	addressing   AddressingModel
-	classifyHook func(*Type) (ABIClass, error)
+	name                    string
+	layout                  *TargetInfo
+	intArgRegs              []int
+	returnRegs              []int
+	floatArgRegs            []int
+	floatReturnRegs         []int
+	floatArgRegsIndependent bool
+	callerSaved             []int
+	calleeSaved             []int
+	callClobber             []int
+	stackAlign              int
+	wordBytes               int
+	shadowBytes             int64
+	addressing              AddressingModel
+	classifyHook            func(*Type) (ABIClass, error)
 }
 
 // NewABIInfo creates an immutable ABI descriptor.
@@ -193,18 +208,21 @@ func NewABIInfo(cfg ABIConfig) *ABIInfo {
 		cfg.Addressing.Endian = cfg.Layout.Endian
 	}
 	return &ABIInfo{
-		name:         cfg.Name,
-		layout:       cfg.Layout,
-		intArgRegs:   cloneInts(cfg.IntArgRegs),
-		returnRegs:   cloneInts(cfg.ReturnRegs),
-		callerSaved:  cloneInts(cfg.CallerSaved),
-		calleeSaved:  cloneInts(cfg.CalleeSaved),
-		callClobber:  cloneInts(cfg.CallClobber),
-		stackAlign:   cfg.StackAlign,
-		wordBytes:    cfg.WordBytes,
-		shadowBytes:  cfg.ShadowBytes,
-		addressing:   cfg.Addressing,
-		classifyHook: cfg.ClassifyHook,
+		name:                    cfg.Name,
+		layout:                  cfg.Layout,
+		intArgRegs:              cloneInts(cfg.IntArgRegs),
+		returnRegs:              cloneInts(cfg.ReturnRegs),
+		floatArgRegs:            cloneInts(cfg.FloatArgRegs),
+		floatReturnRegs:         cloneInts(cfg.FloatReturnRegs),
+		floatArgRegsIndependent: cfg.FloatArgRegsIndependent,
+		callerSaved:             cloneInts(cfg.CallerSaved),
+		calleeSaved:             cloneInts(cfg.CalleeSaved),
+		callClobber:             cloneInts(cfg.CallClobber),
+		stackAlign:              cfg.StackAlign,
+		wordBytes:               cfg.WordBytes,
+		shadowBytes:             cfg.ShadowBytes,
+		addressing:              cfg.Addressing,
+		classifyHook:            cfg.ClassifyHook,
 	}
 }
 
@@ -217,17 +235,20 @@ func cloneInts(in []int) []int {
 	return out
 }
 
-func (a *ABIInfo) Name() string                { return a.name }
-func (a *ABIInfo) Layout() *TargetInfo         { return a.layout }
-func (a *ABIInfo) StackAlign() int             { return a.stackAlign }
-func (a *ABIInfo) WordBytes() int              { return a.wordBytes }
-func (a *ABIInfo) ShadowBytes() int64          { return a.shadowBytes }
-func (a *ABIInfo) IntArgRegs() []int           { return cloneInts(a.intArgRegs) }
-func (a *ABIInfo) ReturnRegs() []int           { return cloneInts(a.returnRegs) }
-func (a *ABIInfo) CallerSaved() []int          { return cloneInts(a.callerSaved) }
-func (a *ABIInfo) CalleeSaved() []int          { return cloneInts(a.calleeSaved) }
-func (a *ABIInfo) CallClobber() []int          { return cloneInts(a.callClobber) }
-func (a *ABIInfo) Addressing() AddressingModel { return a.addressing }
+func (a *ABIInfo) Name() string                  { return a.name }
+func (a *ABIInfo) Layout() *TargetInfo           { return a.layout }
+func (a *ABIInfo) StackAlign() int               { return a.stackAlign }
+func (a *ABIInfo) WordBytes() int                { return a.wordBytes }
+func (a *ABIInfo) ShadowBytes() int64            { return a.shadowBytes }
+func (a *ABIInfo) IntArgRegs() []int             { return cloneInts(a.intArgRegs) }
+func (a *ABIInfo) ReturnRegs() []int             { return cloneInts(a.returnRegs) }
+func (a *ABIInfo) FloatArgRegs() []int           { return cloneInts(a.floatArgRegs) }
+func (a *ABIInfo) FloatReturnRegs() []int        { return cloneInts(a.floatReturnRegs) }
+func (a *ABIInfo) FloatArgRegsIndependent() bool { return a.floatArgRegsIndependent }
+func (a *ABIInfo) CallerSaved() []int            { return cloneInts(a.callerSaved) }
+func (a *ABIInfo) CalleeSaved() []int            { return cloneInts(a.calleeSaved) }
+func (a *ABIInfo) CallClobber() []int            { return cloneInts(a.callClobber) }
+func (a *ABIInfo) Addressing() AddressingModel   { return a.addressing }
 
 // ClassifyType maps a core type to a coarse ABI class. Aggregates are reported
 // as ABIClassAggregate so callers can either apply layout-based classification
@@ -443,6 +464,11 @@ func (l *Lowering) lowerSignature(ret *Type, paramTypes []*Type, variadic bool) 
 		}
 		sig.Result = lt
 		retRegs := abi.ReturnRegs()
+		if cls == ABIClassFloat {
+			if fregs := abi.FloatReturnRegs(); len(fregs) > 0 {
+				retRegs = fregs
+			}
+		}
 		words := lt.WordWidths()
 		if len(words) > len(retRegs) {
 			return nil, fmt.Errorf("%s: return type %s needs %d result registers, ABI provides %d (sret lowering not implemented yet)",
@@ -470,7 +496,12 @@ func (l *Lowering) lowerSignature(ret *Type, paramTypes []*Type, variadic bool) 
 	// the flat machine parameter word stream stays consistent with the
 	// emitter's register/stack slot mapping.
 	argRegs := abi.IntArgRegs()
+	floatArgRegs := abi.FloatArgRegs()
+	useFloatRegs := len(floatArgRegs) > 0
+	floatIndependent := abi.FloatArgRegsIndependent()
 	regIdx := 0
+	floatIdx := 0
+	slotIdx := 0
 	wordIndex := 0
 	stackOff := abi.ShadowBytes()
 	for i, pt := range paramTypes {
@@ -493,6 +524,76 @@ func (l *Lowering) lowerSignature(ret *Type, paramTypes []*Type, variadic bool) 
 		}
 		param := LoweredParam{Type: pt, Legal: lt, Class: cls}
 		words := lt.WordWidths()
+		if useFloatRegs {
+			// Targets with distinct floating-point argument registers (x64
+			// Win64/SysV): scalar values occupy one argument slot. Win64 shares
+			// positional slots between GP and XMM registers; SysV keeps
+			// independent GP/SSE sequences.
+			if len(words) != 1 {
+				return nil, fmt.Errorf("%s: param %d (%s) has %d ABI words; float-register targets expect scalar arguments", diag, i, pt, len(words))
+			}
+			if cls == ABIClassFloat {
+				if floatIndependent {
+					if floatIdx < len(floatArgRegs) {
+						param.Locations = append(param.Locations, ABILocation{
+							Kind: ABILocationRegister, Reg: floatArgRegs[floatIdx], Width: wordBits,
+						})
+						floatIdx++
+					} else {
+						stackOff = roundUp(stackOff, wordBytes)
+						param.Locations = append(param.Locations, ABILocation{
+							Kind: ABILocationStack, StackOffset: stackOff, Width: wordBits,
+						})
+						stackOff += wordBytes
+					}
+				} else {
+					slot := slotIdx
+					if slot < len(floatArgRegs) {
+						param.Locations = append(param.Locations, ABILocation{
+							Kind: ABILocationRegister, Reg: floatArgRegs[slot], Width: wordBits,
+						})
+					} else {
+						stackOff = roundUp(stackOff, wordBytes)
+						param.Locations = append(param.Locations, ABILocation{
+							Kind: ABILocationStack, StackOffset: stackOff, Width: wordBits,
+						})
+						stackOff += wordBytes
+					}
+				}
+			} else if floatIndependent {
+				if regIdx < len(argRegs) {
+					param.Locations = append(param.Locations, ABILocation{
+						Kind: ABILocationRegister, Reg: argRegs[regIdx], Width: wordBits,
+					})
+					regIdx++
+				} else {
+					stackOff = roundUp(stackOff, wordBytes)
+					param.Locations = append(param.Locations, ABILocation{
+						Kind: ABILocationStack, StackOffset: stackOff, Width: wordBits,
+					})
+					stackOff += wordBytes
+				}
+			} else {
+				slot := slotIdx
+				if slot < len(argRegs) {
+					param.Locations = append(param.Locations, ABILocation{
+						Kind: ABILocationRegister, Reg: argRegs[slot], Width: wordBits,
+					})
+				} else {
+					stackOff = roundUp(stackOff, wordBytes)
+					param.Locations = append(param.Locations, ABILocation{
+						Kind: ABILocationStack, StackOffset: stackOff, Width: wordBits,
+					})
+					stackOff += wordBytes
+				}
+			}
+			if !floatIndependent {
+				slotIdx++
+			}
+			wordIndex++
+			sig.Params = append(sig.Params, param)
+			continue
+		}
 		if len(words) == 2 {
 			switch {
 			case regIdx+2 <= len(argRegs):

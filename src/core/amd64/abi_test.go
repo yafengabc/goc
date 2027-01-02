@@ -22,6 +22,15 @@ func TestX64ABIWindowsAndLinuxQueries(t *testing.T) {
 	if got := win.ReturnRegs(); len(got) != 1 || got[0] != RegRAX {
 		t.Fatalf("win return regs = %v", got)
 	}
+	if got := win.FloatArgRegs(); len(got) != 4 || got[0] != RegXMM0 || got[3] != RegXMM3 {
+		t.Fatalf("win float arg regs = %v", got)
+	}
+	if got := win.FloatReturnRegs(); len(got) != 1 || got[0] != RegXMM0 {
+		t.Fatalf("win float return regs = %v", got)
+	}
+	if win.FloatArgRegsIndependent() {
+		t.Fatalf("win float args should share positional slots")
+	}
 	has := func(regs []int, r int) bool {
 		for _, x := range regs {
 			if x == r {
@@ -35,6 +44,10 @@ func TestX64ABIWindowsAndLinuxQueries(t *testing.T) {
 	}
 	if !has(win.CallerSaved(), RegRAX) || !has(win.CallerSaved(), RegR11) {
 		t.Fatalf("win caller saved = %v", win.CallerSaved())
+	}
+	if !has(win.CallerSaved(), RegXMM0) || !has(win.CallerSaved(), RegXMM5) ||
+		has(win.CallerSaved(), RegXMM6) || !has(win.CalleeSaved(), RegXMM6) || !has(win.CalleeSaved(), RegXMM15) {
+		t.Fatalf("win xmm caller/callee = %v / %v", win.CallerSaved(), win.CalleeSaved())
 	}
 	addr := win.Addressing()
 	if addr.PointerBits != 64 || !addr.SymbolAbsolute || addr.MaxImmBits != 32 {
@@ -54,6 +67,18 @@ func TestX64ABIWindowsAndLinuxQueries(t *testing.T) {
 	}
 	if got := sysv.ReturnRegs(); len(got) != 2 || got[0] != RegRAX || got[1] != RegRDX {
 		t.Fatalf("sysv return regs = %v", got)
+	}
+	if got := sysv.FloatArgRegs(); len(got) != 8 || got[0] != RegXMM0 || got[7] != RegXMM7 {
+		t.Fatalf("sysv float arg regs = %v", got)
+	}
+	if got := sysv.FloatReturnRegs(); len(got) != 2 || got[0] != RegXMM0 || got[1] != RegXMM1 {
+		t.Fatalf("sysv float return regs = %v", got)
+	}
+	if !sysv.FloatArgRegsIndependent() {
+		t.Fatalf("sysv float args should be independent from gp regs")
+	}
+	if !has(sysv.CallerSaved(), RegXMM15) || has(sysv.CalleeSaved(), RegXMM0) {
+		t.Fatalf("sysv xmm caller saved = %v", sysv.CallerSaved())
 	}
 }
 
@@ -101,6 +126,66 @@ func TestX64LegalizerAndSignatureLocations(t *testing.T) {
 	}
 	if len(sig.ResultLocations) != 1 || sig.ResultLocations[0].Reg != RegRAX {
 		t.Fatalf("win result loc = %+v", sig.ResultLocations)
+	}
+
+	// Win64 float arguments share positional slots with GP registers:
+	// (int, double, int, double, double) -> RCX, XMM1, R8, XMM3, stack+32.
+	winFloatSig, err := tl.LowerSignature(core.FuncOf(core.F64, []*core.Type{core.I32, core.F64, core.I32, core.F64, core.F64}, false))
+	if err != nil {
+		t.Fatalf("win float signature: %v", err)
+	}
+	wantFloatRegs := []int{RegRCX, RegXMM1, RegR8, RegXMM3}
+	for i, want := range wantFloatRegs {
+		loc := winFloatSig.Params[i].Locations
+		if len(loc) != 1 || loc[0].Kind != core.ABILocationRegister || loc[0].Reg != want {
+			t.Fatalf("win float param %d loc = %+v, want reg %d", i, loc, want)
+		}
+	}
+	if loc := winFloatSig.Params[4].Locations; len(loc) != 1 || loc[0].Kind != core.ABILocationStack || loc[0].StackOffset != 32 {
+		t.Fatalf("win float stack param = %+v", loc)
+	}
+	if len(winFloatSig.ResultLocations) != 1 || winFloatSig.ResultLocations[0].Reg != RegXMM0 {
+		t.Fatalf("win float result = %+v", winFloatSig.ResultLocations)
+	}
+
+	// SysV64 keeps independent GP/SSE sequences; the 9th/10th floats spill to
+	// the stack while a trailing integer still uses the third GP register.
+	sysvTypes := []*core.Type{
+		core.F64, core.I32, core.F64, core.I32,
+		core.F64, core.F64, core.F64, core.F64, core.F64, core.F64,
+		core.F64, core.F64, core.I32,
+	}
+	sysvFloatSig, err := newTargetLowering(core.X86_64Linux()).LowerSignature(core.FuncOf(core.F64, sysvTypes, false))
+	if err != nil {
+		t.Fatalf("sysv float signature: %v", err)
+	}
+	checkLoc := func(i int, wantKind core.ABILocationKind, wantReg int, wantOff int64) {
+		t.Helper()
+		loc := sysvFloatSig.Params[i].Locations
+		if len(loc) != 1 || loc[0].Kind != wantKind {
+			t.Fatalf("sysv param %d loc = %+v", i, loc)
+		}
+		if wantKind == core.ABILocationRegister && loc[0].Reg != wantReg {
+			t.Fatalf("sysv param %d reg = %d, want %d", i, loc[0].Reg, wantReg)
+		}
+		if wantKind == core.ABILocationStack && loc[0].StackOffset != wantOff {
+			t.Fatalf("sysv param %d stack offset = %d, want %d", i, loc[0].StackOffset, wantOff)
+		}
+	}
+	checkLoc(0, core.ABILocationRegister, RegXMM0, 0)
+	checkLoc(1, core.ABILocationRegister, RegRDI, 0)
+	checkLoc(2, core.ABILocationRegister, RegXMM1, 0)
+	checkLoc(3, core.ABILocationRegister, RegRSI, 0)
+	checkLoc(4, core.ABILocationRegister, RegXMM2, 0)
+	checkLoc(9, core.ABILocationRegister, RegXMM7, 0)
+	checkLoc(10, core.ABILocationStack, 0, 0)
+	checkLoc(11, core.ABILocationStack, 0, 8)
+	checkLoc(12, core.ABILocationRegister, RegRDX, 0)
+	if len(sysvFloatSig.ResultLocations) != 1 || sysvFloatSig.ResultLocations[0].Reg != RegXMM0 {
+		t.Fatalf("sysv float result = %+v", sysvFloatSig.ResultLocations)
+	}
+	if sysvFloatSig.StackBytes != 16 || winFloatSig.StackBytes != 48 {
+		t.Fatalf("float stack bytes sysv=%d win=%d", sysvFloatSig.StackBytes, winFloatSig.StackBytes)
 	}
 
 	linuxSig, err := newTargetLowering(core.X86_64Linux()).LowerSignature(ft)

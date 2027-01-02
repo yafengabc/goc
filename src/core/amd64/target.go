@@ -26,6 +26,23 @@ const (
 	RegR13
 	RegR14
 	RegR15
+	// XMM0..XMM15 physical register numbers (16..31) for the FPR classes.
+	RegXMM0
+	RegXMM1
+	RegXMM2
+	RegXMM3
+	RegXMM4
+	RegXMM5
+	RegXMM6
+	RegXMM7
+	RegXMM8
+	RegXMM9
+	RegXMM10
+	RegXMM11
+	RegXMM12
+	RegXMM13
+	RegXMM14
+	RegXMM15
 )
 
 // NewTargetABI returns the shared ABI descriptor for an x86-64 System V or
@@ -41,28 +58,41 @@ func newX64ABI(layout *core.TargetInfo) core.TargetABI {
 	name := "sysv64"
 	intArgRegs := []int{RegRDI, RegRSI, RegRDX, RegRCX, RegR8, RegR9}
 	retRegs := []int{RegRAX, RegRDX}
-	callerSaved := []int{RegRAX, RegRCX, RegRDX, RegRSI, RegRDI, RegR8, RegR9, RegR10, RegR11}
+	floatArgRegs := []int{RegXMM0, RegXMM1, RegXMM2, RegXMM3, RegXMM4, RegXMM5, RegXMM6, RegXMM7}
+	floatRetRegs := []int{RegXMM0, RegXMM1}
+	floatIndependent := true
+	callerSaved := []int{RegRAX, RegRCX, RegRDX, RegRSI, RegRDI, RegR8, RegR9, RegR10, RegR11,
+		RegXMM0, RegXMM1, RegXMM2, RegXMM3, RegXMM4, RegXMM5, RegXMM6, RegXMM7,
+		RegXMM8, RegXMM9, RegXMM10, RegXMM11, RegXMM12, RegXMM13, RegXMM14, RegXMM15}
 	calleeSaved := []int{RegRBX, RegRBP, RegR12, RegR13, RegR14, RegR15, RegRSP}
 	var shadow int64
 	if strings.Contains(layout.Name, "windows") {
 		name = "win64"
 		intArgRegs = []int{RegRCX, RegRDX, RegR8, RegR9}
 		retRegs = []int{RegRAX}
-		callerSaved = []int{RegRAX, RegRCX, RegRDX, RegR8, RegR9, RegR10, RegR11}
-		calleeSaved = []int{RegRBX, RegRBP, RegRDI, RegRSI, RegR12, RegR13, RegR14, RegR15, RegRSP}
+		floatArgRegs = []int{RegXMM0, RegXMM1, RegXMM2, RegXMM3}
+		floatRetRegs = []int{RegXMM0}
+		floatIndependent = false
+		callerSaved = []int{RegRAX, RegRCX, RegRDX, RegR8, RegR9, RegR10, RegR11,
+			RegXMM0, RegXMM1, RegXMM2, RegXMM3, RegXMM4, RegXMM5}
+		calleeSaved = []int{RegRBX, RegRBP, RegRDI, RegRSI, RegR12, RegR13, RegR14, RegR15, RegRSP,
+			RegXMM6, RegXMM7, RegXMM8, RegXMM9, RegXMM10, RegXMM11, RegXMM12, RegXMM13, RegXMM14, RegXMM15}
 		shadow = 32
 	}
 	return core.NewABIInfo(core.ABIConfig{
-		Name:        name,
-		Layout:      layout,
-		IntArgRegs:  intArgRegs,
-		ReturnRegs:  retRegs,
-		CallerSaved: callerSaved,
-		CalleeSaved: calleeSaved,
-		CallClobber: callerSaved,
-		StackAlign:  layout.StackAlign,
-		WordBytes:   8,
-		ShadowBytes: shadow,
+		Name:                    name,
+		Layout:                  layout,
+		IntArgRegs:              intArgRegs,
+		ReturnRegs:              retRegs,
+		FloatArgRegs:            floatArgRegs,
+		FloatReturnRegs:         floatRetRegs,
+		FloatArgRegsIndependent: floatIndependent,
+		CallerSaved:             callerSaved,
+		CalleeSaved:             calleeSaved,
+		CallClobber:             callerSaved,
+		StackAlign:              layout.StackAlign,
+		WordBytes:               8,
+		ShadowBytes:             shadow,
 		Addressing: core.AddressingModel{
 			PointerBits:      layout.PointerBits,
 			Endian:           layout.Endian,
