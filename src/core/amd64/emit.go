@@ -577,6 +577,54 @@ func (e *asmEmitter) emitLeaIdx(in *machine.Instr) error {
 	return nil
 }
 
+// emitMulImm selects x86 three-operand imul dst, src, imm32 for an OpMul with
+// one immediate operand. The destination does not need to alias the source.
+func (e *asmEmitter) emitMulImm(in *machine.Instr) (bool, error) {
+	if len(in.Args) != 2 {
+		return false, nil
+	}
+	var src machine.Operand
+	var imm int64
+	found := false
+	for i := 0; i < 2; i++ {
+		a, b := in.Args[i], in.Args[1-i]
+		if a.Kind == machine.OpndImm && (b.Kind == machine.OpndReg || b.Kind == machine.OpndPhys) {
+			src, imm, found = b, a.Imm, true
+			break
+		}
+	}
+	if !found {
+		return false, nil
+	}
+	d, err := e.dstOf(in)
+	if err != nil {
+		return false, err
+	}
+	ar, err := e.regOf(src)
+	if err != nil {
+		return false, err
+	}
+	bits, signed := e.dstWidthSigned(in)
+	if bits <= 32 {
+		e.emitf("imul %s, %s, %d", reg32Name(d), reg32Name(ar), int32(imm))
+		if signed {
+			e.emitf("movsxd %s, %s", regName(d), reg32Name(d))
+		}
+		return true, nil
+	}
+	if !fitsImm32(imm) {
+		// Materialize an out-of-range constant and fall back to two-address imul.
+		e.emitf("mov %s, %d", regName(scratch0), imm)
+		tmp := &machine.Instr{
+			Op: machine.OpMul, Dst: in.Dst, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+			Args: []machine.Operand{src, machine.Reg(scratch0)},
+		}
+		return true, e.emitBinary(tmp, src, machine.Reg(scratch0), "imul")
+	}
+	e.emitf("imul %s, %s, %d", regName(d), regName(ar), imm)
+	return true, nil
+}
+
 // emitAddLea selects x64 LEA for a three-address integer/pointer add. LEA
 // computes dst = a + b without requiring a two-address copy and without
 // touching EFLAGS (the MIR does not read flags from OpAdd). Returns false when
@@ -1704,6 +1752,13 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		}
 		if in.Op == machine.OpAdd {
 			if done, err := e.emitAddLea(in); err != nil {
+				return err
+			} else if done {
+				return nil
+			}
+		}
+		if in.Op == machine.OpMul {
+			if done, err := e.emitMulImm(in); err != nil {
 				return err
 			} else if done {
 				return nil

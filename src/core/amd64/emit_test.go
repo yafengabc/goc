@@ -404,6 +404,21 @@ func TestEmitX64SharesReturnEpilogue(t *testing.T) {
 	mustContain(t, asm, "add rsp,", "jmp ")
 }
 
+func TestEmitX64FoldsMultiplyImmediate(t *testing.T) {
+	m := core.NewModule("mulimm", core.X86_64Windows())
+	fn, err := m.NewFunction("f", core.FuncOf(core.I32, []*core.Type{core.I32}, false), []string{"x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	b.Ret(b.Mul(fn.Params[0], b.ConstInt(37, core.I32)))
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	asm := emitX64(t, m)
+	mustContain(t, asm, "imul ", ", 37")
+}
+
 func TestEmitX64FoldsCompareChainToBitTest(t *testing.T) {
 	m := core.NewModule("cmpchain", core.X86_64Windows())
 	fn, err := m.NewFunction("f", core.FuncOf(core.I32, []*core.Type{core.I32}, false), []string{"x"})

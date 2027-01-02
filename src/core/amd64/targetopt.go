@@ -18,6 +18,7 @@ func x64TargetOpt(fn *machine.Function) int {
 		changed += x64FoldAddressSym(fn)
 		changed += x64FoldLeaIntoMem(fn)
 		changed += x64FoldCompareImm(fn)
+		changed += x64FoldMulImm(fn)
 		changed += x64FoldStoreImm(fn)
 		changed += x64FoldRedundantExtend(fn)
 		changed += x64FoldShlAdd(fn)
@@ -240,6 +241,68 @@ func x64FoldLeaIntoMem(fn *machine.Function) int {
 			}
 			addr.Offset = off
 			use.Args[0] = addr
+			removed[in] = true
+			changes++
+		}
+	}
+	x64RemoveInstrs(fn, removed)
+	return changes
+}
+
+// x64FoldMulImm folds a single-use `li reg, imm` into an OpMul operand so the
+// emitter can use x86 three-operand imul dst, src, imm32. 32-bit results accept
+// the low imm32 bits; 64-bit results require the immediate to fit signed imm32
+// (x86 sign-extends it).
+func x64FoldMulImm(fn *machine.Function) int {
+	uses, single := x64UseInfo(fn)
+	removed := map[*machine.Instr]bool{}
+	changes := 0
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in == nil || in.Op != machine.OpLi || in.Dst < 0 || len(in.Args) != 1 ||
+				in.Args[0].Kind != machine.OpndImm {
+				continue
+			}
+			dst := in.Dst
+			if uses[dst] != 1 {
+				continue
+			}
+			site, ok := single[dst]
+			if !ok || site.phi || (site.arg != 0 && site.arg != 1) ||
+				site.bi < 0 || site.bi >= len(fn.Blocks) {
+				continue
+			}
+			ub := fn.Blocks[site.bi]
+			if ub == nil || site.ii < 0 || site.ii >= len(ub.Instrs) {
+				continue
+			}
+			use := ub.Instrs[site.ii]
+			if use == nil || removed[use] || use.Op != machine.OpMul || len(use.Args) != 2 || use.Dst < 0 {
+				continue
+			}
+			arg := use.Args[site.arg]
+			if arg.Kind != machine.OpndReg || arg.Reg != dst || arg.Offset != 0 {
+				continue
+			}
+			other := use.Args[1-site.arg]
+			if other.Kind != machine.OpndReg && other.Kind != machine.OpndPhys {
+				continue
+			}
+			imm := in.Args[0].Imm
+			bits := 64
+			if use.Dst >= 0 && use.Dst < len(fn.VRegs) && fn.VRegs[use.Dst] != nil &&
+				fn.VRegs[use.Dst].Bits > 0 {
+				bits = fn.VRegs[use.Dst].Bits
+			}
+			if bits <= 32 {
+				imm = int64(int32(imm))
+			} else if !fitsImm32(imm) {
+				continue
+			}
+			use.Args[site.arg] = machine.Imm(imm)
 			removed[in] = true
 			changes++
 		}

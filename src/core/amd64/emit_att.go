@@ -432,6 +432,21 @@ func intelInstrToATT(line string) (string, error) {
 		}
 		return fmt.Sprintf("lea%s %s, %s", suf, src.text, dst.text), nil
 	case "add", "sub", "imul", "and", "or", "xor":
+		if mnem == "imul" && len(ops) == 3 {
+			if err := need(3); err != nil {
+				return "", err
+			}
+			dst, src, imm := ops[0], ops[1], ops[2]
+			bits := dst.bits
+			if bits == 0 {
+				bits = src.bits
+			}
+			suf, err := attSizeSuffix(bits)
+			if err != nil {
+				return "", fmt.Errorf("AT&T conversion %q: %w", line, err)
+			}
+			return fmt.Sprintf("imul%s %s, %s, %s", suf, imm.text, src.text, dst.text), nil
+		}
 		if err := need(2); err != nil {
 			return "", err
 		}
