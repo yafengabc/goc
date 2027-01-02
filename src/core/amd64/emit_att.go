@@ -191,24 +191,104 @@ func attMemoryOperand(inner string) (string, error) {
 	if strings.HasPrefix(inner, "rip+") {
 		return strings.TrimPrefix(inner, "rip+") + "(%rip)", nil
 	}
-	// Base register with optional +disp/-disp: [rsp+16], [rax-8], [rbp].
-	idx := strings.IndexAny(inner, "+-")
-	base := inner
-	disp := ""
-	if idx > 0 {
-		base = inner[:idx]
-		disp = inner[idx:]
+	type memTerm struct {
+		sign byte
+		text string
 	}
-	if _, ok := attRegBits[base]; !ok {
-		return "", fmt.Errorf("unsupported Intel memory operand [%s] (SIB/complex addressing not lowered yet)", inner)
+	var terms []memTerm
+	sign := byte('+')
+	start := 0
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		if c != '+' && c != '-' {
+			continue
+		}
+		if i > start {
+			terms = append(terms, memTerm{sign: sign, text: strings.TrimSpace(inner[start:i])})
+			start = i + 1
+			sign = c
+		} else if i == 0 {
+			sign = c
+			start = 1
+		}
 	}
-	if disp == "" {
-		return "(%" + base + ")", nil
+	if start < len(inner) {
+		terms = append(terms, memTerm{sign: sign, text: strings.TrimSpace(inner[start:])})
 	}
-	if strings.HasPrefix(disp, "+") {
-		disp = disp[1:]
+	base, index, scale, disp := "", "", "", ""
+	for _, t := range terms {
+		if t.text == "" {
+			continue
+		}
+		if strings.Contains(t.text, "*") {
+			if t.sign == '-' {
+				return "", fmt.Errorf("unsupported negative index in [%s]", inner)
+			}
+			parts := strings.SplitN(t.text, "*", 2)
+			reg := strings.TrimSpace(parts[0])
+			sc := strings.TrimSpace(parts[1])
+			if _, ok := attRegBits[reg]; !ok {
+				return "", fmt.Errorf("unsupported Intel memory operand [%s] (bad index %q)", inner, reg)
+			}
+			switch sc {
+			case "1", "2", "4", "8":
+			default:
+				return "", fmt.Errorf("unsupported Intel memory operand [%s] (bad scale %q)", inner, sc)
+			}
+			if index != "" {
+				return "", fmt.Errorf("unsupported Intel memory operand [%s] (multiple index registers)", inner)
+			}
+			index, scale = reg, sc
+			continue
+		}
+		if _, ok := attRegBits[t.text]; ok {
+			if t.sign == '-' {
+				return "", fmt.Errorf("unsupported negative register in [%s]", inner)
+			}
+			if base == "" {
+				base = t.text
+			} else if index == "" {
+				index, scale = t.text, "1"
+			} else {
+				return "", fmt.Errorf("unsupported Intel memory operand [%s] (too many registers)", inner)
+			}
+			continue
+		}
+		if _, err := strconv.ParseInt(t.text, 0, 64); err != nil {
+			return "", fmt.Errorf("unsupported Intel memory operand [%s] (term %q)", inner, t.text)
+		}
+		if disp != "" {
+			return "", fmt.Errorf("unsupported Intel memory operand [%s] (multiple displacements)", inner)
+		}
+		if t.sign == '-' {
+			disp = "-" + t.text
+		} else {
+			disp = t.text
+		}
 	}
-	return disp + "(%" + base + ")", nil
+	if base == "" && index == "" {
+		return "", fmt.Errorf("unsupported Intel memory operand [%s]", inner)
+	}
+	var b strings.Builder
+	if disp != "" {
+		b.WriteString(disp)
+	}
+	b.WriteByte('(')
+	if base != "" {
+		b.WriteByte('%')
+		b.WriteString(base)
+	}
+	if index != "" {
+		b.WriteByte(',')
+		b.WriteByte('%')
+		b.WriteString(index)
+		if scale != "" && scale != "1" {
+			b.WriteByte(',')
+			b.WriteString(scale)
+		}
+	}
+	b.WriteByte(')')
+	return b.String(), nil
 }
 
 func intelOpnds(rest string) ([]attOpnd, error) {

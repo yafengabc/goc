@@ -43,7 +43,7 @@ func TestEmitX64WinArithmetic(t *testing.T) {
 	}
 	asm := emitX64(t, m)
 	// Win64 args arrive in rcx/rdx; the result leaves in rax.
-	mustContain(t, asm, "add:", "ret", "add ", "mov ", "rcx", "rdx")
+	mustContain(t, asm, "add:", "ret", "lea ", "mov ", "rcx", "rdx")
 	if strings.Contains(asm, "phi") {
 		t.Fatalf("phi survived emission:\n%s", asm)
 	}
@@ -402,6 +402,24 @@ func TestEmitX64SharesReturnEpilogue(t *testing.T) {
 		t.Fatalf("phi survived emission:\n%s", asm)
 	}
 	mustContain(t, asm, "add rsp,", "jmp ")
+}
+
+func TestEmitX64UsesLeaForAddImmediate(t *testing.T) {
+	m := core.NewModule("leaaddimm", core.X86_64Windows())
+	fn, err := m.NewFunction("inc", core.FuncOf(core.I64, []*core.Type{core.I64}, false), []string{"x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	b.Ret(b.Add(fn.Params[0], b.ConstInt(9, core.I64)))
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	asm := emitX64(t, m)
+	mustContain(t, asm, "lea ", "+9]")
+	if strings.Contains(asm, "\tadd ") {
+		t.Fatalf("addimm was not selected as LEA:\n%s", asm)
+	}
 }
 
 func TestEmitX64GEBPointerTypeBoundary(t *testing.T) {

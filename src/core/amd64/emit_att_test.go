@@ -129,6 +129,8 @@ func TestEmitX64GlobalsMixedRelocs(t *testing.T) {
 
 func TestIntelToATTSSEForms(t *testing.T) {
 	cases := []struct{ in, want string }{
+		{"lea r8, [r9+r10*4+8]", "leaq 8(%r9,%r10,4), %r8"},
+		{"lea r8d, [r9+r10]", "leal (%r9,%r10), %r8d"},
 		{"movsd xmm0, qword [rsp+8]", "movsd 8(%rsp), %xmm0"},
 		{"movsd qword [rsp+8], xmm0", "movsd %xmm0, 8(%rsp)"},
 		{"movss xmm0, dword [rdi]", "movss (%rdi), %xmm0"},
@@ -187,7 +189,7 @@ func TestEmitX64ATTArithmeticAndATSyntax(t *testing.T) {
 	}
 	asm := emitX64ATT(t, m)
 	for _, want := range []string{
-		".section .text", ".globl add", "add:", "%rcx", "%rdx", "addq ", "ret",
+		".section .text", ".globl add", "add:", "%rcx", "%rdx", "leaq ", "ret",
 	} {
 		if !strings.Contains(asm, want) {
 			t.Fatalf("ATT assembly missing %q:\n%s", want, asm)

@@ -525,6 +525,91 @@ func (e *asmEmitter) emitBinary(in *machine.Instr, a, b machine.Operand, mnem st
 	return nil
 }
 
+// emitAddLea selects x64 LEA for a three-address integer/pointer add. LEA
+// computes dst = a + b without requiring a two-address copy and without
+// touching EFLAGS (the MIR does not read flags from OpAdd). Returns false when
+// the operands cannot be encoded as a LEA address, falling back to add.
+func (e *asmEmitter) emitAddLea(in *machine.Instr) (bool, error) {
+	if len(in.Args) != 2 {
+		return false, nil
+	}
+	ka, kb := in.Args[0].Kind, in.Args[1].Kind
+	if (ka != machine.OpndReg && ka != machine.OpndPhys) ||
+		(kb != machine.OpndReg && kb != machine.OpndPhys) {
+		return false, nil
+	}
+	d, err := e.dstOf(in)
+	if err != nil {
+		return false, err
+	}
+	ar, err := e.regOf(in.Args[0])
+	if err != nil {
+		return false, err
+	}
+	br, err := e.regOf(in.Args[1])
+	if err != nil {
+		return false, err
+	}
+	base, index := ar, br
+	if index == RegRSP && base != RegRSP {
+		base, index = index, base
+	}
+	if index == RegRSP {
+		return false, nil
+	}
+	bits, signed := e.dstWidthSigned(in)
+	if bits <= 32 {
+		e.emitf("lea %s, [%s+%s]", reg32Name(d), regName(base), regName(index))
+		if signed {
+			e.emitf("movsxd %s, %s", regName(d), reg32Name(d))
+		}
+		return true, nil
+	}
+	e.emitf("lea %s, [%s+%s]", regName(d), regName(base), regName(index))
+	return true, nil
+}
+
+// emitAddImmLea selects LEA for dst = a + imm32, avoiding a two-address copy
+// and flags write.
+func (e *asmEmitter) emitAddImmLea(in *machine.Instr) (bool, error) {
+	if len(in.Args) != 2 || in.Args[1].Kind != machine.OpndImm {
+		return false, nil
+	}
+	ka := in.Args[0].Kind
+	if ka != machine.OpndReg && ka != machine.OpndPhys {
+		return false, nil
+	}
+	imm := in.Args[1].Imm
+	if !fitsImm32(imm) {
+		return false, nil
+	}
+	d, err := e.dstOf(in)
+	if err != nil {
+		return false, err
+	}
+	ar, err := e.regOf(in.Args[0])
+	if err != nil {
+		return false, err
+	}
+	bits, signed := e.dstWidthSigned(in)
+	if imm == 0 && ar == d && bits > 32 {
+		return true, nil
+	}
+	mem := "[" + regName(ar) + "]"
+	if imm != 0 {
+		mem = fmt.Sprintf("[%s%+d]", regName(ar), imm)
+	}
+	if bits <= 32 {
+		e.emitf("lea %s, %s", reg32Name(d), mem)
+		if signed {
+			e.emitf("movsxd %s, %s", regName(d), reg32Name(d))
+		}
+		return true, nil
+	}
+	e.emitf("lea %s, %s", regName(d), mem)
+	return true, nil
+}
+
 func (e *asmEmitter) emitImmBin(in *machine.Instr, a machine.Operand, imm int64, mnem string) error {
 	d, err := e.dstOf(in)
 	if err != nil {
@@ -1520,6 +1605,13 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		if len(in.Args) != 2 {
 			return fmt.Errorf("%s needs 2 operands", in.Op)
 		}
+		if in.Op == machine.OpAdd {
+			if done, err := e.emitAddLea(in); err != nil {
+				return err
+			} else if done {
+				return nil
+			}
+		}
 		return e.emitBinary(in, in.Args[0], in.Args[1], mn)
 	case machine.OpAddImm, machine.OpAndImm, machine.OpOrImm, machine.OpXorImm:
 		mn, ok := immMnemonic[in.Op]
@@ -1528,6 +1620,13 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		}
 		if len(in.Args) != 2 || in.Args[1].Kind != machine.OpndImm {
 			return fmt.Errorf("%s needs immediate second operand", in.Op)
+		}
+		if in.Op == machine.OpAddImm {
+			if done, err := e.emitAddImmLea(in); err != nil {
+				return err
+			} else if done {
+				return nil
+			}
 		}
 		return e.emitImmBin(in, in.Args[0], in.Args[1].Imm, mn)
 	case machine.OpShl, machine.OpShr, machine.OpSar:
