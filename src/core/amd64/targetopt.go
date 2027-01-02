@@ -18,6 +18,7 @@ func x64TargetOpt(fn *machine.Function) int {
 		changed += x64FoldAddressSym(fn)
 		changed += x64FoldLeaIntoMem(fn)
 		changed += x64FoldCompareImm(fn)
+		changed += x64FoldRedundantExtend(fn)
 		changed += x64FoldShlAdd(fn)
 		total += changed
 		if changed == 0 {
@@ -242,6 +243,149 @@ func x64FoldLeaIntoMem(fn *machine.Function) int {
 		}
 	}
 	x64RemoveInstrs(fn, removed)
+	return changes
+}
+
+// x64Canonical32 marks 32-bit GPR vregs whose physical register already holds
+// the canonical 64-bit sign/zero extension required by the emitter's 32-bit
+// value invariant (signed values sign-extended, unsigned values zero-extended).
+func x64Canonical32(fn *machine.Function) []bool {
+	canon := make([]bool, len(fn.VRegs))
+	v32 := func(id int) (*machine.VReg, bool) {
+		if id < 0 || id >= len(fn.VRegs) || fn.VRegs[id] == nil {
+			return nil, false
+		}
+		v := fn.VRegs[id]
+		return v, v.Class == machine.GPR64 && v.Bits == 32
+	}
+	for _, p := range fn.Params {
+		if _, ok := v32(p); ok {
+			canon[p] = true
+		}
+	}
+	mark := func(id int) bool {
+		if _, ok := v32(id); !ok || canon[id] {
+			return false
+		}
+		canon[id] = true
+		return true
+	}
+	for round := 0; round < 16; round++ {
+		changed := false
+		for _, b := range fn.Blocks {
+			if b == nil {
+				continue
+			}
+			for _, in := range b.Instrs {
+				if in == nil || in.Dst < 0 {
+					continue
+				}
+				switch in.Op {
+				case machine.OpAdd, machine.OpSub, machine.OpMul,
+					machine.OpAnd, machine.OpOr, machine.OpXor,
+					machine.OpShl, machine.OpShr, machine.OpSar,
+					machine.OpAddImm, machine.OpAndImm, machine.OpOrImm, machine.OpXorImm,
+					machine.OpShlImm, machine.OpShrImm, machine.OpSarImm,
+					machine.OpTrunc, machine.OpLoad, OpX64LeaIdx:
+					if mark(in.Dst) {
+						changed = true
+					}
+				case machine.OpLi:
+					v, ok := v32(in.Dst)
+					if !ok || canon[in.Dst] || len(in.Args) != 1 || in.Args[0].Kind != machine.OpndImm {
+						continue
+					}
+					imm := in.Args[0].Imm
+					good := false
+					if v.Signed {
+						good = int64(int32(imm)) == imm
+					} else {
+						good = imm >= 0 && imm <= 0xffffffff
+					}
+					if good && mark(in.Dst) {
+						changed = true
+					}
+				case machine.OpMv:
+					if _, ok := v32(in.Dst); !ok || len(in.Args) != 1 || in.Args[0].Kind != machine.OpndReg {
+						continue
+					}
+					src := in.Args[0].Reg
+					if src >= 0 && src < len(fn.VRegs) && fn.VRegs[src] != nil &&
+						fn.VRegs[src].Bits == 32 && canon[src] && mark(in.Dst) {
+						changed = true
+					}
+				case machine.OpSelect:
+					if _, ok := v32(in.Dst); !ok || len(in.Args) != 3 {
+						continue
+					}
+					if in.Args[1].Kind == machine.OpndReg && in.Args[2].Kind == machine.OpndReg &&
+						canon[in.Args[1].Reg] && canon[in.Args[2].Reg] && mark(in.Dst) {
+						changed = true
+					}
+				case machine.OpPhi:
+					if _, ok := v32(in.Dst); !ok || len(in.Phi) == 0 {
+						continue
+					}
+					all := true
+					for _, inc := range in.Phi {
+						if inc.Value.Kind != machine.OpndReg || !canon[inc.Value.Reg] {
+							all = false
+							break
+						}
+					}
+					if all && mark(in.Dst) {
+						changed = true
+					}
+				}
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	return canon
+}
+
+// x64FoldRedundantExtend rewrites SExt/ZExt to a plain register copy when the
+// source already holds the canonical 64-bit value at its 32-bit type (or is
+// already 64-bit). This removes duplicate movsxd emitted after an arithmetic
+// producer that already normalized its 32-bit result, and lets RA coalesce the
+// copy when the source dies at the extension.
+func x64FoldRedundantExtend(fn *machine.Function) int {
+	canon := x64Canonical32(fn)
+	changes := 0
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in == nil || (in.Op != machine.OpSExt && in.Op != machine.OpZExt) || in.Dst < 0 ||
+				len(in.Args) != 1 || in.Args[0].Kind != machine.OpndReg || in.Args[0].Offset != 0 {
+				continue
+			}
+			src := in.Args[0].Reg
+			if src < 0 || src >= len(fn.VRegs) || fn.VRegs[src] == nil {
+				continue
+			}
+			sv := fn.VRegs[src]
+			ok := false
+			switch sv.Bits {
+			case 64:
+				ok = true
+			case 32:
+				if sv.Signed {
+					ok = in.Op == machine.OpSExt && canon[src]
+				} else {
+					ok = in.Op == machine.OpZExt && canon[src]
+				}
+			}
+			if !ok || in.Dst >= len(fn.VRegs) || fn.VRegs[in.Dst] == nil || fn.VRegs[in.Dst].Bits != 64 {
+				continue
+			}
+			in.Op = machine.OpMv
+			changes++
+		}
+	}
 	return changes
 }
 
