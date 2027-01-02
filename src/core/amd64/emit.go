@@ -363,7 +363,7 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 		if err := fn.Unwind.Validate(); err != nil {
 			return "", fmt.Errorf("x64 unwind metadata @%s: %w", fn.Name, err)
 		}
-		e := &asmEmitter{m: m, fn: fn, color: res.Color, frame: fr, abi: abi}
+		e := &asmEmitter{m: m, fn: fn, color: res.Color, frame: fr, abi: abi, preserveFlags: x64UsesStandaloneFlags(fn)}
 		for _, alias := range aliasLabels[fn.Name] {
 			fmt.Fprintf(&e.b, "%s:\n", x64Sym(alias))
 		}
@@ -405,14 +405,32 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 }
 
 type asmEmitter struct {
-	b         strings.Builder
-	m         *machine.Module
-	fn        *machine.Function
-	color     map[int]int
-	frame     *x64Frame
-	abi       core.TargetABI
-	labelSeq  int
-	nextBlock int
+	b             strings.Builder
+	m             *machine.Module
+	fn            *machine.Function
+	color         map[int]int
+	frame         *x64Frame
+	abi           core.TargetABI
+	labelSeq      int
+	nextBlock     int
+	preserveFlags bool // function uses standalone OpX64Cmp/OpX64Jcc
+}
+
+func x64UsesStandaloneFlags(fn *machine.Function) bool {
+	if fn == nil {
+		return false
+	}
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in != nil && (in.Op == OpX64Cmp || in.Op == OpX64Jcc) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func blockLabel(fnName string, idx int) string {
@@ -795,6 +813,24 @@ func (e *asmEmitter) emitAddLea(in *machine.Instr) (bool, error) {
 		return false, nil
 	}
 	bits, signed := e.dstWidthSigned(in)
+	// When one source already lives in dst, a two-address add is shorter than
+	// LEA. This is safe unless a standalone flag producer/consumer sequence
+	// needs EFLAGS preserved across the instruction.
+	if !e.preserveFlags && (ar == d || br == d) {
+		src := ar
+		if ar == d {
+			src = br
+		}
+		if bits <= 32 {
+			e.emitf("add %s, %s", reg32Name(d), reg32Name(src))
+			if signed {
+				e.emitf("movsxd %s, %s", regName(d), reg32Name(d))
+			}
+			return true, nil
+		}
+		e.emitf("add %s, %s", regName(d), regName(src))
+		return true, nil
+	}
 	if bits <= 32 {
 		e.emitf("lea %s, [%s+%s]", reg32Name(d), regName(base), regName(index))
 		if signed {
@@ -830,6 +866,31 @@ func (e *asmEmitter) emitAddImmLea(in *machine.Instr) (bool, error) {
 	}
 	bits, signed := e.dstWidthSigned(in)
 	if imm == 0 && ar == d && bits > 32 {
+		return true, nil
+	}
+	if !e.preserveFlags && ar == d && imm != 0 {
+		if bits <= 32 {
+			switch imm {
+			case 1:
+				e.emitf("inc %s", reg32Name(d))
+			case -1:
+				e.emitf("dec %s", reg32Name(d))
+			default:
+				e.emitf("add %s, %d", reg32Name(d), imm)
+			}
+			if signed {
+				e.emitf("movsxd %s, %s", regName(d), reg32Name(d))
+			}
+			return true, nil
+		}
+		switch imm {
+		case 1:
+			e.emitf("inc %s", regName(d))
+		case -1:
+			e.emitf("dec %s", regName(d))
+		default:
+			e.emitf("add %s, %d", regName(d), imm)
+		}
 		return true, nil
 	}
 	mem := "[" + regName(ar) + "]"
@@ -945,7 +1006,7 @@ func (e *asmEmitter) emitAddImmMask8(in *machine.Instr) error {
 		return err
 	}
 	imm := int8(in.Args[1].Imm)
-	if d == ar {
+	if d == ar && !e.preserveFlags {
 		e.emitf("add %s, %d", reg8Name(d), imm)
 	} else {
 		e.emitf("lea %s, %s", reg32Name(d), regMem(ar, int64(imm)))
