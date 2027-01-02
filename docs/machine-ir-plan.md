@@ -1,7 +1,7 @@
 # MachineIR 与多后端实现计划
 
 > 基线：`c0f35be`（已实现 x64 / RV32 两个 MachineIR lowering，共享 MachineIR pass 可双目标对照）
-> 当前状态（`f2e666c`）：P2 x64 MachineIR 主体已收口，`-core-mir-x64` 通过 82/82 core golden，当前主线核心是 **P2 第 4 项 pass 迁移与 peephole 分层**；其余 P2 项（x64 MIR 表达/parity 边界/ABI/对象输出/A/B 基线）均服务于第 4 项。RIR8/V2 首轮实现已提前落库（`f2e666c`），但在 P2.4 与 P2 收尾完成前冻结为旁路，不作为当前主线。x64 默认路径仍走旧 core-x64 oracle。
+> 当前状态（`f2e666c`）：P2 x64 MachineIR 主体已收口，`-core-mir-x64` 通过 82/82 core golden，当前主线核心是 **P2 第 4 项 pass 迁移与 peephole 分层**；其余 P2 项（x64 MIR 表达/parity 边界/ABI/对象输出/A/B 基线）均服务于第 4 项。RIR8/V2 首轮实现已提前落库（`f2e666c`），但在 P0–P2 全部完成前冻结为旁路，不作为当前主线。x64 默认路径仍走旧 core-x64 oracle。
 
 ## 1. 目标与边界
 
@@ -34,7 +34,7 @@ Core SSA IR → RIR8/V2 lowering/合法化 → RIR8/V2 bytecode IR（CFG/虚拟�
            → 字节码 verifier/目标局部优化 → bytecode image
 ```
 
-当前主线是先把 **x64 MIR 的 pass 迁移与 peephole 分层（P2.4）**做完，其他原生 MIR 功能与 parity 项都服务于这个核心；在 P2.4 验收完成前，不把 RIR8/V2 作为当前主线推进：
+当前主线是先把 **x64 MIR 的 pass 迁移与 peephole 分层（P2.4）**做完，其他原生 MIR 功能与 parity 项都服务于这个核心；在 P0–P2 全部完成前，不把 RIR8/V2 作为当前主线推进：
 
 1. `x64`（必选；当前核心是 P2.4 pass 迁移）
 2. `rv32`（已落地，作为第二目标）
@@ -273,11 +273,11 @@ Core SSA IR → RIR8/V2 lowering/合法化 → RIR8/V2 bytecode IR（CFG/虚拟�
    - P2.4 完成并通过 §5.1 归因验收、且第 2 项 parity 清单中阻塞默认切换的项全部通过后，才允许评估把 `-core-mir-x64` 设为默认路径；旧路径移除前至少稳定一轮。
 6. **验收**：x64 MIR 路径通过全部黄金/运行测试；`.text`/PE 体积和速度不劣于旧路径验收门槛（允许阶段性指标但不得大幅回退）；旧路径移除前完成 parity 清单签字。
 
-### P3 — RIR8/V2 字节码后端（第三后端，P2.4 与 P2 收尾完成后启动；当前冻结/旁路）
+### P3 — RIR8/V2 字节码后端（第三后端，P0–P2 全部完成后启动；当前冻结/旁路）
 
 接入位置：在 **Core SSA IR 之后**与原生 MachineIR 链路并列，直接进入 RIR8/V2 自己的 lowering 和 bytecode IR；不走 `core/machine` 的物理寄存器分配/帧布局/原生 ABI 和 COFF/ELF 汇编对象链路。RIR8/V2 不作为 goc 共享 IL。
 
-> **当前排期（冻结/旁路）**：RIR8/V2 首轮实现已提前落库（`f2e666c`），但当前主线仍是 P2.4；在 P2.4 完成并通过 P2 收尾验收前，P3 只保留已有实现与回归测试，不继续扩展功能、不默认接入；任何 RIR8 后续改动必须在独立 worktree/分支进行，不占用 P2.4 的 `main` 工作区。P3 正式续做以 P2.4 验收通过为前提。
+> **当前排期（冻结/旁路）**：RIR8/V2 首轮实现已提前落库（`f2e666c`），但当前主线仍是 P2.4；在 P0–P2 全部完成前，P3 只保留已有实现与回归测试，不继续扩展功能、不默认接入；不需要单独 worktree 隔离，直接保留在 `main`。P3 正式续做以 P0–P2 全部完成为前提。
 
 1. **目标边界与复用**
    - 建立 `src/core/rir8`：RIR8/V2 opcode/OpInfo/TargetInfo、bytecode IR（基本块/CFG、虚拟槽/寄存器、常量池、符号引用）、verifier、目标局部 pass 和字节码编码器。
