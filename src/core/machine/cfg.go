@@ -53,6 +53,24 @@ func BuildCFG(fn *Function) *CFG {
 			for _, c := range term.Cases {
 				add(i, c.Dest)
 			}
+		default:
+			if term.Op.IsTargetSpecific() {
+				// Target-private terminators use the same successor field
+				// convention: Target for unconditional, True/False for
+				// conditional, Default/Cases for switch-like forms.
+				sw, cond, uncond := targetTerminatorShape(term)
+				if sw {
+					add(i, term.Default)
+					for _, c := range term.Cases {
+						add(i, c.Dest)
+					}
+				} else if cond {
+					add(i, term.True)
+					add(i, term.False)
+				} else if uncond {
+					add(i, term.Target)
+				}
+			}
 		}
 	}
 	return cfg
@@ -405,6 +423,38 @@ func verifyFunctionStrong(m *Module, f *Function, ops *OpTable) error {
 						return fmt.Errorf("func @%s: b%d:%d: %w", f.Name, bi, ii, err)
 					}
 				}
+			default:
+				if in.Op.IsTargetSpecific() {
+					sw, cond, uncond := targetTerminatorShape(in)
+					switch {
+					case sw:
+						if in.Default >= 0 {
+							if err := checkTarget(in.Default); err != nil {
+								return fmt.Errorf("func @%s: b%d:%d: %w", f.Name, bi, ii, err)
+							}
+						}
+						for _, c := range in.Cases {
+							if err := checkTarget(c.Dest); err != nil {
+								return fmt.Errorf("func @%s: b%d:%d: %w", f.Name, bi, ii, err)
+							}
+						}
+					case cond:
+						if in.True >= 0 {
+							if err := checkTarget(in.True); err != nil {
+								return fmt.Errorf("func @%s: b%d:%d: %w", f.Name, bi, ii, err)
+							}
+						}
+						if in.False >= 0 {
+							if err := checkTarget(in.False); err != nil {
+								return fmt.Errorf("func @%s: b%d:%d: %w", f.Name, bi, ii, err)
+							}
+						}
+					case uncond:
+						if err := checkTarget(in.Target); err != nil {
+							return fmt.Errorf("func @%s: b%d:%d: %w", f.Name, bi, ii, err)
+						}
+					}
+				}
 			case OpLa:
 				if len(in.Args) == 1 && in.Args[0].Kind == OpndSym {
 					if _, ok := m.LookupSymbol(in.Args[0].Sym); !ok {
@@ -516,7 +566,7 @@ func verifyFunctionStrong(m *Module, f *Function, ops *OpTable) error {
 					}
 				}
 			}
-			if !in.Op.IsTerminator() && in.Op != OpPhi && ii == len(b.Instrs)-1 {
+			if !in.IsTerminator() && in.Op != OpPhi && ii == len(b.Instrs)-1 {
 				return fmt.Errorf("func @%s: b%d:%d last instruction is not a terminator", f.Name, bi, ii)
 			}
 		}
@@ -562,6 +612,36 @@ func PruneUnreachable(fn *Function) int {
 				for i := range in.Cases {
 					in.Cases[i].Dest = oldToNew[in.Cases[i].Dest]
 				}
+			default:
+				if in.Op.IsTargetSpecific() {
+					sw, cond, uncond := targetTerminatorShape(in)
+					remap := func(old int) int {
+						if old < 0 {
+							return old
+						}
+						if ni, ok := oldToNew[old]; ok {
+							return ni
+						}
+						return -1
+					}
+					switch {
+					case sw:
+						in.Default = remap(in.Default)
+						for i := range in.Cases {
+							in.Cases[i].Dest = remap(in.Cases[i].Dest)
+						}
+					case cond:
+						in.True = remap(in.True)
+						in.False = remap(in.False)
+					case uncond:
+						in.Target = remap(in.Target)
+					}
+					continue
+				}
+				if in.Op != OpPhi {
+					continue
+				}
+				fallthrough
 			case OpPhi:
 				keptIn := in.Phi[:0]
 				for _, inc := range in.Phi {

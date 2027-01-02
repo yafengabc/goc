@@ -95,5 +95,7 @@ func newTargetInfoFor(layout *core.TargetInfo) *machine.TargetInfo {
 	if layout == nil {
 		layout = core.X86_64Windows()
 	}
-	return machine.NewTargetInfoFromLayout(TargetName, layout)
+	ti := machine.NewTargetInfoFromLayout(TargetName, layout)
+	registerX64PrivateOps(ti)
+	return ti
 }

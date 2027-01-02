@@ -246,6 +246,8 @@ Core SSA IR → RIR8/V2 lowering/合法化 → RIR8/V2 bytecode IR（CFG/虚拟�
 
 ### P2 — x64 MachineIR 与 win64/linux64 统一（P1.5/P1.6 基础设施收口后启动）
 
+> **实现状态（P2 已启动，第 1 项基础落地）**：`src/core/amd64/x64info.go` 新增 x64 目标私有 opcode（`OpX64CmpJcc` 融合 cmp+jcc 终结符、`OpX64Cmp`/`OpX64Jcc` 隐式 EFLAGS def/use、`OpX64Lea`），仅在 `amd64.newTargetInfoFor` 的 OpTable 注册（泛型表隔离）；`X64ConstraintsFor` 定义二地址、固定寄存器（div/rem→RAX/RDX 隐式 def/use、变量移位 count→RCX）、立即数宽度、`base+index*scale+disp`/RIP 相对/栈槽寻址、GPR/XMM 类、call 标记及 EFLAGS def/use 约束；`X64CallClobberRegs`/`X64StackFrameContract` 复用共享 ABI 提供 Win64/SysV64 call-clobber、16 字节栈对齐与 Win64 32 字节 shadow space。`src/core/amd64/select.go` 的 `FuseCompareBranches` 仅将同块紧邻且 cmp 结果单用的 `OpCmp+OpCondBr` 融合为 `OpX64CmpJcc`（共享 `OpCmp/OpCondBr` 条件值语义保持；未在 lowering 默认启用）；`machine` 的 CFG/verifier/liveness/CFG cleanup/prune 支持目标私有终结符的统一后继字段约定（Target/True+False/Default+Cases）。测试见 `amd64/x64info_test.go`。后续 P2 工作继续：XMM/f32/f64、varargs、聚合、全局/重定位/导入库与 COFF/ELF parity，x64 MIR 发射（-> goa）与 `-core-mir-x64` A/B。
+
 1. **x64 MachineIR 表达**
    - 在 `core/amd64` 定义 x64 OpInfo 与操作数约束：EFLAGS 隐式 def-use、`cmp+jcc` 融合为目标私有形态、二地址/固定寄存器（div/shift/call）、`base+index*scale+disp`/RIP 相对寻址、立即数宽度、GPR/XMM/栈槽寄存器类、call-clobber、Win64 shadow space/16 字节对齐。
    - 共享层继续遵守 P0 的“条件值”语义；EFLAGS 只在 x64 isel/peephole 内部出现，不反向污染 `OpCondBr`/`OpSelect`。

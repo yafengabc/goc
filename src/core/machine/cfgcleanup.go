@@ -20,6 +20,24 @@ func terminatorHasTarget(in *Instr, t int) bool {
 				return true
 			}
 		}
+	default:
+		if in.Op.IsTargetSpecific() {
+			sw, cond, uncond := targetTerminatorShape(in)
+			if sw {
+				if in.Default == t {
+					return true
+				}
+				for _, c := range in.Cases {
+					if c.Dest == t {
+						return true
+					}
+				}
+			} else if cond {
+				return in.True == t || in.False == t
+			} else if uncond {
+				return in.Target == t
+			}
+		}
 	}
 	return false
 }
@@ -45,6 +63,21 @@ func redirectBlockTargets(in *Instr, from, to int) bool {
 		rep(&in.Default)
 		for i := range in.Cases {
 			rep(&in.Cases[i].Dest)
+		}
+	default:
+		if in.Op.IsTargetSpecific() {
+			sw, cond, uncond := targetTerminatorShape(in)
+			if sw {
+				rep(&in.Default)
+				for i := range in.Cases {
+					rep(&in.Cases[i].Dest)
+				}
+			} else if cond {
+				rep(&in.True)
+				rep(&in.False)
+			} else if uncond {
+				rep(&in.Target)
+			}
 		}
 	}
 	return changed

@@ -416,7 +416,17 @@ func (f *Function) NewStackSlot(size, align int64) *StackSlot {
 }
 
 func (in *Instr) IsTerminator() bool {
-	return in != nil && in.Op.IsTerminator()
+	if in == nil {
+		return false
+	}
+	if in.Op.IsTerminator() {
+		return true
+	}
+	if in.Op.IsTargetSpecific() {
+		sw, cond, uncond := targetTerminatorShape(in)
+		return sw || cond || uncond
+	}
+	return false
 }
 
 func (in *Instr) String() string { return in.stringWithOps(nil) }
@@ -774,6 +784,30 @@ func (m *Module) verifyLight() error {
 					for _, c := range in.Cases {
 						if c.Dest < 0 || c.Dest >= len(f.Blocks) {
 							return fmt.Errorf("%s: bad switch case target %d", where(), c.Dest)
+						}
+					}
+				default:
+					if in.Op.IsTargetSpecific() {
+						sw, cond, uncond := targetTerminatorShape(in)
+						badTarget := func(t int) bool { return t < 0 || t >= len(f.Blocks) }
+						switch {
+						case sw:
+							if badTarget(in.Default) {
+								return fmt.Errorf("%s: bad target-private default target %d", where(), in.Default)
+							}
+							for _, c := range in.Cases {
+								if badTarget(c.Dest) {
+									return fmt.Errorf("%s: bad target-private case target %d", where(), c.Dest)
+								}
+							}
+						case cond:
+							if badTarget(in.True) || badTarget(in.False) {
+								return fmt.Errorf("%s: bad target-private cond targets", where())
+							}
+						case uncond:
+							if badTarget(in.Target) {
+								return fmt.Errorf("%s: bad target-private branch target %d", where(), in.Target)
+							}
 						}
 					}
 				}

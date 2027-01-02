@@ -1,0 +1,253 @@
+package amd64
+
+import (
+	"goc/core"
+	"goc/core/machine"
+)
+
+// x64 target-private opcodes live above machine.OpTargetBase. They are
+// described only by this package's OpTable and refine the shared condition
+// value model inside x64 selection/peephole: EFLAGS is implicit and never
+// leaks back into OpCmp/OpCondBr/OpSelect.
+const (
+	// OpX64CmpJcc is the fused x64 compare-and-branch terminator. Args are
+	// [lhs, rhs], Cond selects the condition, Width is 8/16/32/64, and
+	// True/False are the branch targets. It implicitly defines and uses EFLAGS.
+	OpX64CmpJcc machine.Op = machine.OpTargetBase + iota
+	// OpX64Cmp defines EFLAGS from two operands without a condition vreg.
+	OpX64Cmp
+	// OpX64Jcc is a target-private conditional branch consuming EFLAGS.
+	OpX64Jcc
+	// OpX64Lea computes an effective address (base + index*scale + disp or
+	// RIP-relative) into a GPR.
+	OpX64Lea
+)
+
+// X64RegClass identifies a target register class used by constraints.
+type X64RegClass uint8
+
+const (
+	X64ClassGPR X64RegClass = iota
+	X64ClassXMM
+)
+
+func (c X64RegClass) String() string {
+	if c == X64ClassXMM {
+		return "xmm"
+	}
+	return "gpr"
+}
+
+// X64AddrMode identifies an addressing form accepted by an operand.
+type X64AddrMode uint8
+
+const (
+	X64AddrReg X64AddrMode = iota
+	X64AddrBaseDisp
+	X64AddrBaseIndexScaleDisp
+	X64AddrRIPRel
+	X64AddrStackSlot
+)
+
+func (m X64AddrMode) String() string {
+	switch m {
+	case X64AddrReg:
+		return "reg"
+	case X64AddrBaseDisp:
+		return "base+disp"
+	case X64AddrBaseIndexScaleDisp:
+		return "base+index*scale+disp"
+	case X64AddrRIPRel:
+		return "rip-rel"
+	case X64AddrStackSlot:
+		return "stack-slot"
+	}
+	return "addr?"
+}
+
+// X64OperandConstraint describes the legal forms of one explicit operand.
+// ImmBits>0 permits an immediate up to that signed/unsigned width; RegClass
+// selects GPR vs XMM when a register is used.
+type X64OperandConstraint struct {
+	Kind     string
+	RegClass X64RegClass
+	ImmBits  int
+	AddModes []X64AddrMode
+	ReadOnly bool
+}
+
+// X64OpConstraints is the target-specific operand/flags/fixed-register contract
+// layered on top of machine.OpInfo.
+type X64OpConstraints struct {
+	Op           machine.Op
+	Name         string
+	Operands     []X64OperandConstraint
+	TwoAddress   bool          // destination must alias Args[0]
+	FlagsDef     bool          // writes EFLAGS
+	FlagsUse     bool          // reads EFLAGS
+	FixedDst     int           // physical reg required for Dst, -1 if none
+	FixedSrcs    map[int]int   // operand index -> fixed physical reg
+	ImplicitUses []int         // implicit physical register reads (e.g. div RDX)
+	ImplicitDefs []int         // implicit physical register writes
+	IsCall       bool          // clobbers target call-clobber set
+	AddressModes []X64AddrMode // addressing forms for memory operands
+	MaxImmBits   int           // widest direct immediate accepted
+}
+
+// X64PrivateOps returns the x64-private opcodes in registration order.
+func X64PrivateOps() []machine.Op {
+	return []machine.Op{OpX64CmpJcc, OpX64Cmp, OpX64Jcc, OpX64Lea}
+}
+
+var x64Constraints = map[machine.Op]X64OpConstraints{}
+
+func regConstraint(name string) X64OperandConstraint {
+	return X64OperandConstraint{Kind: name, RegClass: X64ClassGPR}
+}
+
+func gprOrImm(name string, immBits int) X64OperandConstraint {
+	return X64OperandConstraint{Kind: name, RegClass: X64ClassGPR, ImmBits: immBits}
+}
+
+func gprMemConstraint(name string) X64OperandConstraint {
+	return X64OperandConstraint{
+		Kind: name, RegClass: X64ClassGPR, AddModes: x64MemModes,
+	}
+}
+
+var (
+	x64MemModes = []X64AddrMode{
+		X64AddrReg, X64AddrBaseDisp, X64AddrBaseIndexScaleDisp,
+		X64AddrRIPRel, X64AddrStackSlot,
+	}
+	x64LeaModes = []X64AddrMode{
+		X64AddrBaseDisp, X64AddrBaseIndexScaleDisp, X64AddrRIPRel,
+	}
+)
+
+func init() {
+	reg := func(op machine.Op, name string, twoAddr bool, immBits int) {
+		x64Constraints[op] = X64OpConstraints{
+			Op: op, Name: name,
+			Operands:   []X64OperandConstraint{gprOrImm("lhs", immBits), gprOrImm("rhs", immBits)},
+			TwoAddress: twoAddr,
+			MaxImmBits: immBits,
+		}
+	}
+	reg(machine.OpAdd, "add", true, 32)
+	reg(machine.OpSub, "sub", true, 32)
+	reg(machine.OpMul, "imul", true, 32)
+	reg(machine.OpAnd, "and", true, 32)
+	reg(machine.OpOr, "or", true, 32)
+	reg(machine.OpXor, "xor", true, 32)
+	reg(machine.OpSlt, "cmp", false, 32)
+	reg(machine.OpSltu, "cmp", false, 32)
+	reg(machine.OpCmp, "cmp+setcc", false, 32)
+
+	// Division/remainder are fixed to RAX/RDX and both define/read them.
+	for _, op := range []machine.Op{machine.OpDiv, machine.OpRem} {
+		x64Constraints[op] = X64OpConstraints{
+			Op: op, Name: "div",
+			Operands:     []X64OperandConstraint{regConstraint("dividend"), gprOrImm("divisor", 32)},
+			FixedDst:     RegRAX,
+			ImplicitUses: []int{RegRAX, RegRDX},
+			ImplicitDefs: []int{RegRAX, RegRDX},
+			MaxImmBits:   32,
+		}
+	}
+	// Variable shifts use CL; immediate shifts use imm8.
+	for _, op := range []machine.Op{machine.OpShl, machine.OpShr, machine.OpSar} {
+		x64Constraints[op] = X64OpConstraints{
+			Op: op, Name: "shift",
+			Operands:   []X64OperandConstraint{regConstraint("value"), gprOrImm("count", 8)},
+			TwoAddress: true,
+			FixedSrcs:  map[int]int{1: RegRCX},
+			MaxImmBits: 8,
+		}
+	}
+	for _, op := range []machine.Op{machine.OpShlImm, machine.OpShrImm, machine.OpSarImm} {
+		x64Constraints[op] = X64OpConstraints{
+			Op: op, Name: "shift-imm",
+			Operands:   []X64OperandConstraint{regConstraint("value"), gprOrImm("count", 8)},
+			TwoAddress: true,
+			MaxImmBits: 8,
+		}
+	}
+	for _, op := range []machine.Op{machine.OpAddImm, machine.OpAndImm, machine.OpOrImm, machine.OpXorImm, machine.OpSltImm, machine.OpSltuImm} {
+		x64Constraints[op] = X64OpConstraints{
+			Op: op, Name: "alu-imm",
+			Operands:   []X64OperandConstraint{regConstraint("lhs"), {Kind: "rhs", ImmBits: 32}},
+			TwoAddress: true,
+			MaxImmBits: 32,
+		}
+	}
+
+	x64Constraints[machine.OpLoad] = X64OpConstraints{
+		Op: machine.OpLoad, Name: "load",
+		Operands:     []X64OperandConstraint{gprMemConstraint("addr")},
+		AddressModes: x64MemModes,
+	}
+	x64Constraints[machine.OpStore] = X64OpConstraints{
+		Op: machine.OpStore, Name: "store",
+		Operands:     []X64OperandConstraint{gprMemConstraint("addr"), regConstraint("value")},
+		AddressModes: x64MemModes,
+	}
+	x64Constraints[machine.OpCall] = X64OpConstraints{
+		Op: machine.OpCall, Name: "call", IsCall: true,
+	}
+	x64Constraints[machine.OpRet] = X64OpConstraints{Op: machine.OpRet, Name: "ret"}
+
+	// EFLAGS implicit def/use contracts.
+	x64Constraints[OpX64Cmp] = X64OpConstraints{
+		Op: OpX64Cmp, Name: "x64cmp",
+		Operands:   []X64OperandConstraint{gprOrImm("lhs", 32), gprOrImm("rhs", 32)},
+		FlagsDef:   true,
+		MaxImmBits: 32,
+	}
+	x64Constraints[OpX64Jcc] = X64OpConstraints{
+		Op: OpX64Jcc, Name: "x64jcc", FlagsUse: true,
+	}
+	x64Constraints[OpX64CmpJcc] = X64OpConstraints{
+		Op: OpX64CmpJcc, Name: "x64cmpjcc",
+		Operands:   []X64OperandConstraint{gprOrImm("lhs", 32), gprOrImm("rhs", 32)},
+		FlagsDef:   true,
+		FlagsUse:   true,
+		MaxImmBits: 32,
+	}
+	x64Constraints[OpX64Lea] = X64OpConstraints{
+		Op: OpX64Lea, Name: "x64lea",
+		Operands:     []X64OperandConstraint{{Kind: "addr", RegClass: X64ClassGPR, AddModes: x64LeaModes}},
+		AddressModes: x64LeaModes,
+	}
+}
+
+// X64ConstraintsFor returns the x64 operand/flags/fixed-register contract for
+// op, if it participates in the x64 selection model.
+func X64ConstraintsFor(op machine.Op) (X64OpConstraints, bool) {
+	c, ok := x64Constraints[op]
+	return c, ok
+}
+
+// X64CallClobberRegs returns the target call-clobber physical register set for
+// layout (Win64 or SysV64), using the shared TargetABI descriptor.
+func X64CallClobberRegs(layout *core.TargetInfo) []int {
+	abi := newX64ABI(layout)
+	return abi.CallClobber()
+}
+
+// X64StackFrameContract reports the target stack alignment and Win64 shadow
+// space bytes required at call sites.
+func X64StackFrameContract(layout *core.TargetInfo) (stackAlign int, shadowBytes int64) {
+	abi := newX64ABI(layout)
+	return abi.StackAlign(), abi.ShadowBytes()
+}
+
+func registerX64PrivateOps(ti *machine.TargetInfo) {
+	if ti == nil || ti.Ops == nil {
+		return
+	}
+	ti.Ops.Register(OpX64CmpJcc, machine.OpInfo{Name: "x64cmpjcc", NArgs: 2, Terminator: true})
+	ti.Ops.Register(OpX64Cmp, machine.OpInfo{Name: "x64cmp", NArgs: 2})
+	ti.Ops.Register(OpX64Jcc, machine.OpInfo{Name: "x64jcc", NArgs: 0, Terminator: true})
+	ti.Ops.Register(OpX64Lea, machine.OpInfo{Name: "x64lea", NArgs: 1, HasResult: true, Pure: true, Movable: true})
+}
