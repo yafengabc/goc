@@ -288,6 +288,13 @@ func intelInstrToATT(line string) (string, error) {
 			return "", err
 		}
 		return fmt.Sprintf("movslq %s, %s", ops[1].text, ops[0].text), nil
+	case "movq", "movd":
+		if err := need(2); err != nil {
+			return "", err
+		}
+		// The 64/32-bit GP<->XMM moves keep their mnemonic in GAS; only the
+		// operand order flips.
+		return fmt.Sprintf("%s %s, %s", mnem, ops[1].text, ops[0].text), nil
 	case "movsx", "movzx":
 		if err := need(2); err != nil {
 			return "", err
@@ -401,6 +408,49 @@ func intelInstrToATT(line string) (string, error) {
 			return mnem + " *" + op.text, nil
 		}
 		return mnem + " " + op.text, nil
+	case "movsd", "movss", "movaps", "movapd", "movdqa", "movdqu",
+		"addsd", "addss", "subsd", "subss", "mulsd", "mulss", "divsd", "divss",
+		"sqrtsd", "sqrtss", "minsd", "minss", "maxsd", "maxss",
+		"ucomisd", "ucomiss", "comisd", "comiss",
+		"cvtss2sd", "cvtsd2ss", "cvtdq2ps", "cvtdq2pd", "cvttpd2dq", "cvtpd2dq",
+		"andpd", "andps", "orpd", "orps", "xorpd", "xorps", "andnpd", "andnps",
+		"pxor", "pand", "pandn", "por", "movmskpd", "movmskps":
+		if err := need(2); err != nil {
+			return "", err
+		}
+		// Scalar/packed SSE instructions use the same mnemonic in GAS; AT&T
+		// only reverses the source/destination operand order.
+		return fmt.Sprintf("%s %s, %s", mnem, ops[1].text, ops[0].text), nil
+	case "cvtsi2sd", "cvtsi2ss":
+		if err := need(2); err != nil {
+			return "", err
+		}
+		src := ops[1]
+		var suf string
+		switch src.bits {
+		case 32:
+			suf = "l"
+		case 64:
+			suf = "q"
+		default:
+			return "", fmt.Errorf("AT&T conversion %q: %s needs 32/64-bit integer source, got %s", line, mnem, src.text)
+		}
+		return fmt.Sprintf("%s%s %s, %s", mnem, suf, src.text, ops[0].text), nil
+	case "cvttsd2si", "cvttss2si", "cvtsd2si", "cvtss2si":
+		if err := need(2); err != nil {
+			return "", err
+		}
+		dst := ops[0]
+		var suf string
+		switch dst.bits {
+		case 32:
+			suf = "l"
+		case 64:
+			suf = "q"
+		default:
+			return "", fmt.Errorf("AT&T conversion %q: %s needs 32/64-bit register destination, got %s", line, mnem, dst.text)
+		}
+		return fmt.Sprintf("%s%s %s, %s", mnem, suf, ops[1].text, dst.text), nil
 	case "push", "pop":
 		if err := need(1); err != nil {
 			return "", err

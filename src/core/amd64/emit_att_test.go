@@ -21,6 +21,53 @@ func emitX64ATT(t *testing.T, m *core.Module) string {
 	return asm
 }
 
+func TestIntelToATTSSEForms(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"movsd xmm0, qword [rsp+8]", "movsd 8(%rsp), %xmm0"},
+		{"movsd qword [rsp+8], xmm0", "movsd %xmm0, 8(%rsp)"},
+		{"movss xmm0, dword [rdi]", "movss (%rdi), %xmm0"},
+		{"addsd xmm0, xmm1", "addsd %xmm1, %xmm0"},
+		{"subss xmm2, dword [rsp]", "subss (%rsp), %xmm2"},
+		{"mulsd xmm0, xmm1", "mulsd %xmm1, %xmm0"},
+		{"divsd xmm0, xmm1", "divsd %xmm1, %xmm0"},
+		{"sqrtsd xmm0, xmm1", "sqrtsd %xmm1, %xmm0"},
+		{"ucomisd xmm0, xmm1", "ucomisd %xmm1, %xmm0"},
+		{"cvtss2sd xmm0, xmm1", "cvtss2sd %xmm1, %xmm0"},
+		{"cvtsd2ss xmm4, xmm5", "cvtsd2ss %xmm5, %xmm4"},
+		{"xorpd xmm0, xmm0", "xorpd %xmm0, %xmm0"},
+		{"pxor xmm0, xmm1", "pxor %xmm1, %xmm0"},
+		{"cvtsi2sd xmm0, rax", "cvtsi2sdq %rax, %xmm0"},
+		{"cvtsi2sd xmm0, eax", "cvtsi2sdl %eax, %xmm0"},
+		{"cvtsi2ss xmm1, qword [rsp+16]", "cvtsi2ssq 16(%rsp), %xmm1"},
+		{"cvttsd2si rax, xmm0", "cvttsd2siq %xmm0, %rax"},
+		{"cvttss2si eax, xmm1", "cvttss2sil %xmm1, %eax"},
+		{"cvtsd2si rcx, xmm2", "cvtsd2siq %xmm2, %rcx"},
+		{"movq xmm0, rax", "movq %rax, %xmm0"},
+		{"movq rax, xmm0", "movq %xmm0, %rax"},
+		{"movd xmm0, eax", "movd %eax, %xmm0"},
+		{"movd eax, xmm0", "movd %xmm0, %eax"},
+	}
+	for _, tc := range cases {
+		got, err := intelInstrToATT(tc.in)
+		if err != nil {
+			t.Errorf("%q: %v", tc.in, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("%q = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+	for _, bad := range []string{
+		"cvtsi2sd xmm0, al",
+		"cvttsd2si al, xmm0",
+		"movsd xmm0",
+	} {
+		if got, err := intelInstrToATT(bad); err == nil {
+			t.Errorf("%q: expected error, got %q", bad, got)
+		}
+	}
+}
+
 func TestEmitX64ATTArithmeticAndATSyntax(t *testing.T) {
 	m := core.NewModule("arith_att", core.X86_64Windows())
 	fn, err := m.NewFunction("add", core.FuncOf(core.I64, []*core.Type{core.I64, core.I64}, false), []string{"a", "b"})

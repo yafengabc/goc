@@ -420,3 +420,34 @@ func TestATTBssSection(t *testing.T) {
 		t.Errorf(".bss virtual size %d, want 64", b.cur)
 	}
 }
+
+// TestATTSSEForms checks the scalar/packed SSE translations used by the x64
+// MachineIR AT&T emitter. Each AT&T spelling is paired with its hand-written
+// Intel form so a wrong operand order or conversion suffix shows up as a byte
+// mismatch rather than merely a changed goa-syntax string.
+func TestATTSSEForms(t *testing.T) {
+	attEquivEach(t, []attCase{
+		{"movsd load", "\tmovsd\t(%rdi), %xmm0", "movsd xmm0, qword [rdi]"},
+		{"movsd store", "\tmovsd\t%xmm0, 8(%rsi)", "movsd qword [rsi+8], xmm0"},
+		{"movss load", "\tmovss\t4(%rdi), %xmm1", "movss xmm1, dword [rdi+4]"},
+		{"addsd", "\taddsd\t%xmm1, %xmm0", "addsd xmm0, xmm1"},
+		{"subss", "\tsubss\t%xmm2, %xmm3", "subss xmm3, xmm2"},
+		{"mulsd", "\tmulsd\t%xmm1, %xmm0", "mulsd xmm0, xmm1"},
+		{"divsd", "\tdivsd\t%xmm1, %xmm0", "divsd xmm0, xmm1"},
+		{"sqrtsd", "\tsqrtsd\t%xmm1, %xmm0", "sqrtsd xmm0, xmm1"},
+		{"ucomisd", "\tucomisd\t%xmm1, %xmm0", "ucomisd xmm0, xmm1"},
+		{"cvtss2sd", "\tcvtss2sd\t%xmm1, %xmm0", "cvtss2sd xmm0, xmm1"},
+		{"cvtsd2ss", "\tcvtsd2ss\t%xmm5, %xmm4", "cvtsd2ss xmm4, xmm5"},
+		{"xorpd zero", "\txorpd\t%xmm0, %xmm0", "xorpd xmm0, xmm0"},
+		{"pxor", "\tpxor\t%xmm1, %xmm0", "pxor xmm0, xmm1"},
+		{"cvtsi2sd 64", "\tcvtsi2sdq\t%rax, %xmm0", "cvtsi2sd xmm0, rax"},
+		{"cvtsi2sd 32", "\tcvtsi2sdl\t%eax, %xmm1", "cvtsi2sd xmm1, eax"},
+		{"cvtsi2ss 64 mem", "\tcvtsi2ssq\t16(%rsp), %xmm1", "cvtsi2ss xmm1, qword [rsp+16]"},
+		{"cvttsd2si 64", "\tcvttsd2siq\t%xmm0, %rax", "cvttsd2si rax, xmm0"},
+		{"cvttss2si 32", "\tcvttss2sil\t%xmm1, %eax", "cvttss2si eax, xmm1"},
+		{"movq xmm->gpr", "\tmovq\t%xmm0, %rax", "movq rax, xmm0"},
+		{"movq gpr->xmm", "\tmovq\t%rax, %xmm0", "movq xmm0, rax"},
+		{"movd gpr->xmm", "\tmovd\t%eax, %xmm0", "movd xmm0, eax"},
+		{"movd xmm->gpr", "\tmovd\t%xmm0, %eax", "movd eax, xmm0"},
+	})
+}
