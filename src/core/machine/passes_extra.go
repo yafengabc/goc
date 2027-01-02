@@ -1,5 +1,7 @@
 package machine
 
+import "math/bits"
+
 // replaceReg replaces every use of virtual register from with to in
 // instruction operands and phi incoming values. Definitions are untouched.
 func replaceReg(fn *Function, from, to int) {
@@ -94,6 +96,98 @@ func LocalCSE(fn *Function) int {
 			kept = append(kept, in)
 		}
 		b.Instrs = kept
+	}
+	return removed
+}
+
+// GlobalCSE removes repeated pure instructions across blocks when the earlier
+// definition dominates the duplicate (QBE gvn / LLVM EarlyCSE style). It uses
+// the dominator tree to carry the available-expression table into dominated
+// blocks; expressions in sibling branches are not merged because neither
+// dominates the other. Only pure, non-phi/non-select single-result ops with up
+// to three operands are considered (matching LocalCSE's key shape).
+func GlobalCSE(fn *Function) int {
+	if fn == nil || len(fn.Blocks) == 0 || fn.Entry < 0 || fn.Entry >= len(fn.Blocks) {
+		return 0
+	}
+	cfg := BuildCFG(fn)
+	dom := computeDominators(fn, cfg)
+	reach := cfg.Reachable(fn)
+	children := make([][]int, len(fn.Blocks))
+	for b := 0; b < len(fn.Blocks); b++ {
+		if b == fn.Entry || !reach[b] {
+			continue
+		}
+		best, bestDepth := -1, -1
+		for d := 0; d < len(fn.Blocks); d++ {
+			if d == b || !reach[d] || !dom.Dominates(d, b) {
+				continue
+			}
+			depth := 0
+			for _, w := range dom.sets[d] {
+				depth += bits.OnesCount64(w)
+			}
+			if depth > bestDepth {
+				best, bestDepth = d, depth
+			}
+		}
+		if best >= 0 {
+			children[best] = append(children[best], b)
+		}
+	}
+	removed := 0
+	type frame struct {
+		b     int
+		table map[cseKey]int
+	}
+	stack := []frame{{b: fn.Entry, table: map[cseKey]int{}}}
+	for len(stack) > 0 {
+		f := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		b := fn.Blocks[f.b]
+		if b == nil {
+			continue
+		}
+		kept := make([]*Instr, 0, len(b.Instrs))
+		for _, in := range b.Instrs {
+			if in == nil {
+				continue
+			}
+			// Cheap rematerializable constants/addresses stay local: sharing
+			// them across blocks extends their live range and blocks target
+			// folds (immediate compare / direct RIP-relative load/store).
+			if !in.Op.IsPure() || in.Op == OpPhi || in.Op == OpSelect ||
+				in.Op == OpLi || in.Op == OpLa || in.Op == OpAddImm ||
+				in.Dst < 0 || len(in.Args) > 3 || in.HasDstHi || in.HasPhysDst {
+				kept = append(kept, in)
+				continue
+			}
+			cls, bits, signed, ptr := fn.vregKey(in.Dst)
+			key := cseKey{
+				op: in.Op, nargs: len(in.Args), cond: in.Cond, width: in.Width,
+				size: in.Size, align: in.Align, unsigned: in.Unsigned,
+				cls: cls, bits: bits, signed: signed, ptr: ptr,
+			}
+			for i, a := range in.Args {
+				key.args[i] = a
+			}
+			if prev, ok := f.table[key]; ok && prev != in.Dst {
+				replaceReg(fn, in.Dst, prev)
+				removed++
+				continue
+			}
+			f.table[key] = in.Dst
+			kept = append(kept, in)
+		}
+		b.Instrs = kept
+		for i := len(children[f.b]) - 1; i >= 0; i-- {
+			child := children[f.b][i]
+			copyTable := make(map[cseKey]int, len(f.table))
+			for k, v := range f.table {
+				copyTable[k] = v
+			}
+			stack = append(stack, frame{b: child, table: copyTable})
+		}
 	}
 	return removed
 }
@@ -359,6 +453,7 @@ func optimizeMachine(fn *Function, report *OptimizeReport) int {
 		}
 		run("CopyPropagate", CopyPropagate)
 		run("LocalCSE", LocalCSE)
+		run("GlobalCSE", GlobalCSE)
 		run("FoldTrivialPhis", FoldTrivialPhis)
 		run("SimplifyBranches", SimplifyBranches)
 		run("ThreadBranches", ThreadBranches)

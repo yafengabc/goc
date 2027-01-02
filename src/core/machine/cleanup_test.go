@@ -72,6 +72,92 @@ func TestMachineFoldSharedEpilogues(t *testing.T) {
 	}
 }
 
+func TestMachineGlobalCSE(t *testing.T) {
+	m := NewModule("gcse", "test")
+	m.Info = NewTargetInfo("test", 64, 64)
+	fn := &Function{Name: "f", Entry: 0, RetBits: 64, ParamBits: []int{64, 64}, ParamPtr: []bool{false, false}}
+	m.Functions = append(m.Functions, fn)
+	px := fn.NewVReg(GPR64, 64, true, false, "x")
+	py := fn.NewVReg(GPR64, 64, true, false, "y")
+	fn.Params = []int{px.ID, py.ID}
+	v1 := fn.NewVReg(GPR64, 64, true, false, "a")
+	v2 := fn.NewVReg(GPR64, 64, true, false, "b")
+	v3 := fn.NewVReg(GPR64, 64, true, false, "c")
+	entry := fn.NewBlock("entry")
+	next := fn.NewBlock("next")
+	entry.Instrs = []*Instr{
+		{Op: OpAdd, Dst: v1.ID, Slot: -1, Target: -1, True: -1, False: -1, Default: -1, Args: []Operand{Reg(px.ID), Reg(py.ID)}},
+		{Op: OpBr, Dst: -1, Slot: -1, Target: next.Index, True: -1, False: -1, Default: -1},
+	}
+	next.Instrs = []*Instr{
+		{Op: OpAdd, Dst: v2.ID, Slot: -1, Target: -1, True: -1, False: -1, Default: -1, Args: []Operand{Reg(px.ID), Reg(py.ID)}},
+		{Op: OpAdd, Dst: v3.ID, Slot: -1, Target: -1, True: -1, False: -1, Default: -1, Args: []Operand{Reg(v1.ID), Reg(v2.ID)}},
+		{Op: OpRet, Dst: -1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1, Args: []Operand{Reg(v3.ID)}},
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	if n := GlobalCSE(fn); n != 1 {
+		t.Fatalf("GlobalCSE = %d, want 1\n%s", n, fn)
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify after GlobalCSE: %v\n%s", err, fn)
+	}
+	foundAdd := false
+	for _, in := range next.Instrs {
+		if in.Op == OpAdd && in.Dst == v3.ID {
+			foundAdd = true
+			if in.Args[1].Reg != v1.ID {
+				t.Fatalf("duplicate dominated add not replaced by dominating def: %+v", in.Args)
+			}
+		}
+	}
+	if !foundAdd {
+		t.Fatalf("add lost after GlobalCSE:\n%s", fn)
+	}
+}
+
+func TestMachineGlobalCSEKeepsSiblingExpressions(t *testing.T) {
+	m := NewModule("gcse_sib", "test")
+	m.Info = NewTargetInfo("test", 64, 64)
+	fn := &Function{Name: "f", Entry: 0, RetBits: 64, ParamBits: []int{64, 64}, ParamPtr: []bool{false, false}}
+	m.Functions = append(m.Functions, fn)
+	px := fn.NewVReg(GPR64, 64, true, false, "x")
+	py := fn.NewVReg(GPR64, 64, true, false, "y")
+	fn.Params = []int{px.ID, py.ID}
+	cond := fn.NewVReg(GPR64, 1, false, false, "c")
+	vt := fn.NewVReg(GPR64, 64, true, false, "t")
+	vf := fn.NewVReg(GPR64, 64, true, false, "f")
+	res := fn.NewVReg(GPR64, 64, true, false, "r")
+	entry := fn.NewBlock("entry")
+	tb := fn.NewBlock("then")
+	fb := fn.NewBlock("else")
+	merge := fn.NewBlock("merge")
+	entry.Instrs = []*Instr{
+		{Op: OpLi, Dst: cond.ID, Slot: -1, Target: -1, True: -1, False: -1, Default: -1, Args: []Operand{Imm(1)}},
+		{Op: OpCondBr, Dst: -1, Slot: -1, Args: []Operand{Reg(cond.ID)}, Target: -1, True: tb.Index, False: fb.Index, Default: -1},
+	}
+	tb.Instrs = []*Instr{
+		{Op: OpAdd, Dst: vt.ID, Slot: -1, Target: -1, True: -1, False: -1, Default: -1, Args: []Operand{Reg(px.ID), Reg(py.ID)}},
+		{Op: OpBr, Dst: -1, Slot: -1, Target: merge.Index, True: -1, False: -1, Default: -1},
+	}
+	fb.Instrs = []*Instr{
+		{Op: OpAdd, Dst: vf.ID, Slot: -1, Target: -1, True: -1, False: -1, Default: -1, Args: []Operand{Reg(px.ID), Reg(py.ID)}},
+		{Op: OpBr, Dst: -1, Slot: -1, Target: merge.Index, True: -1, False: -1, Default: -1},
+	}
+	merge.Instrs = []*Instr{
+		{Op: OpPhi, Dst: res.ID, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+			Phi: []PhiIncoming{{Block: tb.Index, Value: Reg(vt.ID)}, {Block: fb.Index, Value: Reg(vf.ID)}}},
+		{Op: OpRet, Dst: -1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1, Args: []Operand{Reg(res.ID)}},
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	if n := GlobalCSE(fn); n != 0 {
+		t.Fatalf("GlobalCSE merged sibling expressions: %d\n%s", n, fn)
+	}
+}
+
 func TestMachineMergeBlocksUpdatesPhi(t *testing.T) {
 	m := NewModule("mergeblk", "test")
 	m.Info = NewTargetInfo("test", 64, 64)
