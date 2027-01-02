@@ -1,0 +1,173 @@
+{
+  "schema": 1,
+  "goos": "windows",
+  "goarch": "amd64",
+  "x64_target": "win64",
+  "cases": [
+    {
+      "name": "arith",
+      "source": "bench/toscc/arith.c",
+      "x64_format": "pe",
+      "x64_file_bytes": 1536,
+      "x64_text_bytes": 31,
+      "x64_compile_ms": 638.36,
+      "rv32_asm_bytes": 185,
+      "rv32_compile_ms": 622.61,
+      "bytecode_bytes": null
+    },
+    {
+      "name": "array_sum",
+      "source": "bench/input/array_sum.c",
+      "x64_format": "pe",
+      "x64_file_bytes": 1536,
+      "x64_text_bytes": 164,
+      "x64_compile_ms": 743.94,
+      "rv32_asm_bytes": 1333,
+      "rv32_compile_ms": 636.32,
+      "bytecode_bytes": null
+    },
+    {
+      "name": "calls",
+      "source": "bench/toscc/calls.c",
+      "x64_format": "pe",
+      "x64_file_bytes": 1536,
+      "x64_text_bytes": 113,
+      "x64_compile_ms": 653.21,
+      "rv32_asm_bytes": 817,
+      "rv32_compile_ms": 630.38,
+      "bytecode_bytes": null
+    },
+    {
+      "name": "calls_input",
+      "source": "bench/input/calls_input.c",
+      "x64_format": "pe",
+      "x64_file_bytes": 1536,
+      "x64_text_bytes": 113,
+      "x64_compile_ms": 641.37,
+      "rv32_asm_bytes": 1094,
+      "rv32_compile_ms": 632.95,
+      "bytecode_bytes": null
+    },
+    {
+      "name": "crc32",
+      "source": "bench/toscc/crc32.c",
+      "x64_format": "pe",
+      "x64_file_bytes": 1536,
+      "x64_text_bytes": 158,
+      "x64_compile_ms": 643.7,
+      "rv32_asm_bytes": 1158,
+      "rv32_compile_ms": 645.63,
+      "bytecode_bytes": null
+    },
+    {
+      "name": "fib",
+      "source": "bench/toscc/fib.c",
+      "x64_format": "pe",
+      "x64_file_bytes": 1536,
+      "x64_text_bytes": 95,
+      "x64_compile_ms": 648.03,
+      "rv32_asm_bytes": 768,
+      "rv32_compile_ms": 665.59,
+      "bytecode_bytes": null
+    },
+    {
+      "name": "globals",
+      "source": "bench/toscc/globals.c",
+      "x64_format": "pe",
+      "x64_file_bytes": 1536,
+      "x64_text_bytes": 146,
+      "x64_compile_ms": 652.66,
+      "rv32_asm_bytes": 851,
+      "rv32_compile_ms": 640.42,
+      "bytecode_bytes": null
+    },
+    {
+      "name": "ifexpr",
+      "source": "bench/toscc/ifexpr.c",
+      "x64_format": "pe",
+      "x64_file_bytes": 1536,
+      "x64_text_bytes": 41,
+      "x64_compile_ms": 650.47,
+      "rv32_asm_bytes": 264,
+      "rv32_compile_ms": 651.85,
+      "bytecode_bytes": null
+    },
+    {
+      "name": "loops",
+      "source": "bench/toscc/loops.c",
+      "x64_format": "pe",
+      "x64_file_bytes": 1536,
+      "x64_text_bytes": 31,
+      "x64_compile_ms": 633.85,
+      "rv32_asm_bytes": 186,
+      "rv32_compile_ms": 643.72,
+      "bytecode_bytes": null
+    },
+    {
+      "name": "matmul",
+      "source": "bench/toscc/matmul.c",
+      "x64_format": "pe",
+      "x64_file_bytes": 1536,
+      "x64_text_bytes": 302,
+      "x64_compile_ms": 645.84,
+      "rv32_asm_bytes": 1886,
+      "rv32_compile_ms": 642.63,
+      "bytecode_bytes": null
+    },
+    {
+      "name": "sieve",
+      "source": "bench/toscc/sieve.c",
+      "x64_format": "pe",
+      "x64_file_bytes": 1536,
+      "x64_text_bytes": 197,
+      "x64_compile_ms": 652.81,
+      "rv32_asm_bytes": 1405,
+      "rv32_compile_ms": 634.85,
+      "bytecode_bytes": null
+    },
+    {
+      "name": "sort",
+      "source": "bench/toscc/sort.c",
+      "x64_format": "pe",
+      "x64_file_bytes": 1536,
+      "x64_text_bytes": 215,
+      "x64_compile_ms": 649.69,
+      "rv32_asm_bytes": 1380,
+      "rv32_compile_ms": 661.36,
+      "bytecode_bytes": null
+    },
+    {
+      "name": "sort_input",
+      "source": "bench/input/sort_input.c",
+      "x64_format": "pe",
+      "x64_file_bytes": 1536,
+      "x64_text_bytes": 241,
+      "x64_compile_ms": 639.19,
+      "rv32_asm_bytes": 1876,
+      "rv32_compile_ms": 649.23,
+      "bytecode_bytes": null
+    },
+    {
+      "name": "spill",
+      "source": "bench/toscc/spill.c",
+      "x64_format": "pe",
+      "x64_file_bytes": 1536,
+      "x64_text_bytes": 31,
+      "x64_compile_ms": 627.97,
+      "rv32_asm_bytes": 187,
+      "rv32_compile_ms": 669.38,
+      "bytecode_bytes": null
+    },
+    {
+      "name": "unsigned",
+      "source": "bench/toscc/unsigned.c",
+      "x64_format": "pe",
+      "x64_file_bytes": 1536,
+      "x64_text_bytes": 31,
+      "x64_compile_ms": 636.93,
+      "rv32_asm_bytes": 191,
+      "rv32_compile_ms": 642.81,
+      "bytecode_bytes": null
+    }
+  ]
+}

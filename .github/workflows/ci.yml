@@ -26,7 +26,7 @@ jobs:
           # as a local scratch area. Gating on files the repo does not track
           # means the job can be red for a reason that exists only on one
           # machine, and there is no way to fix it from a commit.
-          out="$(gofmt -l src tools/elfcheck tools/msgboxcheck tools/goldenguard)"
+          out="$(gofmt -l src tools/elfcheck tools/msgboxcheck tools/goldenguard tools/testmatrix)"
           if [ -n "$out" ]; then echo "gofmt needed:"; echo "$out"; exit 1; fi
       - name: go vet
         run: |
@@ -52,6 +52,7 @@ jobs:
           (cd src/goa && go build -o ../../bin/goa ./cmd/goa)
           (cd tools && go build -o ../bin/elfcheck ./elfcheck)
           (cd tools && go build -o ../bin/goldenguard ./goldenguard)
+          (cd tools && go build -o ../bin/testmatrix ./testmatrix)
           # msgboxcheck drives a real Windows dialog box, so it only exists as
           # a Windows program: building it here without GOOS fails with "build
           # constraints exclude all Go files" -- which silently took the whole
@@ -61,6 +62,11 @@ jobs:
           # wants to write a file named elfcheck right beside the directory
           # of the same name, and refuses with 'already exists and is a
           # directory'.
+      - name: test matrix smoke and snapshot
+        run: |
+          # Linux: smoke emits x64 MIR + RV32 asm/disasm (no execution), then
+          # snapshot checks the 15 bench cases against linux-amd64.json.
+          ./bin/testmatrix -categories smoke,snapshot
       - name: core race tests and fuzz smoke
         run: |
           (cd src/core && go test -race ./...)
@@ -117,4 +123,9 @@ jobs:
             (cd "$m" && go test ./...) || fail=1
           done
           exit $fail
+        shell: bash
+      - name: test matrix smoke and snapshot
+        run: |
+          (cd tools && go build -o ../bin/testmatrix.exe ./testmatrix)
+          ./bin/testmatrix.exe -categories smoke,snapshot
         shell: bash
