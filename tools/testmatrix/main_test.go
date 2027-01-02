@@ -18,6 +18,11 @@ func TestParseCategories(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("parseCategories = %v, want %v", got, want)
 	}
+	if gotQ, err := parseCategories("qemu,snapshot"); err != nil {
+		t.Fatal(err)
+	} else if !reflect.DeepEqual(gotQ, []string{"snapshot", "qemu"}) {
+		t.Fatalf("parseCategories qemu = %v", gotQ)
+	}
 	for _, bad := range []string{"", "unit,nope", " , "} {
 		if _, err := parseCategories(bad); err == nil {
 			t.Errorf("parseCategories(%q) succeeded, want error", bad)

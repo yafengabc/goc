@@ -7,6 +7,7 @@
 //   - diff:       Core interpreter and RV32/x64 differential tests
 //   - abi:        clang/gcc object ABI interop tests (skip when tools are absent)
 //   - snapshot:   compile bench cases and record .text/PE/asm size + compile time
+//   - qemu:       optional external RV32 QEMU system-mode cross-check (skips if tools missing)
 //
 // Results are emitted as deterministic text lines and optionally JSON. Snapshot
 // baselines live under tools/testmatrix/snapshots/<goos>-<goarch>.json; sizes
@@ -135,7 +136,7 @@ func main() {
 	var categoriesFlag, targetsFlag, verifyFlag string
 	flag.StringVar(&opt.rootOverride, "root", "", "repository root (default: auto-detect from cwd)")
 	flag.StringVar(&opt.gocPath, "goc", "", "path to goc executable (default: build current sources with go build -tags goc)")
-	flag.StringVar(&categoriesFlag, "categories", "unit,smoke,golden,diff,abi,snapshot", "comma-separated categories: unit,smoke,golden,diff,abi,snapshot")
+	flag.StringVar(&categoriesFlag, "categories", "unit,smoke,golden,diff,abi,snapshot", "comma-separated categories: unit,smoke,golden,diff,abi,snapshot,qemu")
 	flag.StringVar(&targetsFlag, "targets", "x64,rv32", "comma-separated targets: x64,rv32")
 	flag.StringVar(&verifyFlag, "verify-levels", "off,light,full", "comma-separated MIR verify levels: off,light,full")
 	flag.StringVar(&opt.snapshotPath, "snapshot", "", "snapshot baseline path (default: tools/testmatrix/snapshots/<goos>-<goarch>.json)")
@@ -228,6 +229,8 @@ func main() {
 			r.runABI()
 		case "snapshot":
 			r.runSnapshot()
+		case "qemu":
+			r.runQEMU()
 		}
 	}
 
@@ -306,7 +309,7 @@ func main() {
 	}
 }
 
-var catOrder = []string{"unit", "smoke", "golden", "diff", "abi", "snapshot"}
+var catOrder = []string{"unit", "smoke", "golden", "diff", "abi", "snapshot", "qemu"}
 
 func parseCategories(s string) ([]string, error) {
 	got, err := parseList(s)
@@ -317,7 +320,7 @@ func parseCategories(s string) ([]string, error) {
 	var out []string
 	for _, c := range got {
 		if !valid[c] {
-			return nil, fmt.Errorf("unknown category %q (want unit,smoke,golden,diff,abi,snapshot)", c)
+			return nil, fmt.Errorf("unknown category %q (want unit,smoke,golden,diff,abi,snapshot,qemu)", c)
 		}
 		out = append(out, c)
 	}
@@ -971,4 +974,61 @@ func lastNonEmptyLine(s string) string {
 		}
 	}
 	return ""
+}
+
+func lookExternalTool(env, name string) string {
+	if p := strings.TrimSpace(os.Getenv(env)); p != "" {
+		return p
+	}
+	if p, err := exec.LookPath(name); err == nil {
+		return p
+	}
+	return ""
+}
+
+// runQEMU is the optional external RV32 cross-check. It assembles and links
+// goc's RV32 assembly with a freestanding startup/linker script and runs the
+// resulting ELF under qemu-system-riscv32 (virt machine), comparing each bench
+// case's return value with the in-repo rv32run interpreter. External tools are
+// looked up from GOC_RISCV32_CC / GOC_QEMU_RISCV32 or PATH; missing tools skip
+// this cell rather than failing the matrix.
+func (r *runner) runQEMU() {
+	if !r.hasTarget("rv32") {
+		r.skipCell("qemu:rv32-bench", "rv32", "qemu", "full", "rv32 target not selected")
+		return
+	}
+	cc := lookExternalTool("GOC_RISCV32_CC", "riscv32-unknown-elf-gcc")
+	qemu := lookExternalTool("GOC_QEMU_RISCV32", "qemu-system-riscv32")
+	if cc == "" || qemu == "" {
+		r.skipCell("qemu:rv32-bench", "rv32", "qemu", "full",
+			fmt.Sprintf("external QEMU toolchain unavailable (cc=%q qemu=%q)", cc, qemu))
+		return
+	}
+	var cases []string
+	for _, pat := range []string{"bench/toscc/*.c", "bench/input/*.c"} {
+		matches, _ := filepath.Glob(filepath.Join(r.root, filepath.FromSlash(pat)))
+		cases = append(cases, matches...)
+	}
+	sort.Strings(cases)
+	if len(cases) == 0 {
+		r.skipCell("qemu:rv32-bench", "rv32", "qemu", "full", "no bench cases found")
+		return
+	}
+	tool := filepath.Join(r.tempDir, exeName("rv32qemu"))
+	oracle := filepath.Join(r.tempDir, exeName("rv32run"))
+	r.runCell("qemu:rv32-bench", "rv32", "qemu", "full", func() (string, error) {
+		if out, err := r.exec(filepath.Join(r.root, "tools"), "go", "build", "-o", tool, "./rv32qemu"); err != nil {
+			return out, err
+		}
+		if out, err := r.exec(filepath.Join(r.root, "src", "core"), "go", "build", "-o", oracle, "./cmd/rv32run"); err != nil {
+			return out, err
+		}
+		args := []string{"-goc", r.goc, "-cc", cc, "-qemu", qemu, "-oracle", oracle}
+		args = append(args, cases...)
+		out, err := r.exec(r.root, tool, args...)
+		if err != nil {
+			return out, err
+		}
+		return fmt.Sprintf("cases=%d qemu==rv32run", len(cases)), nil
+	})
 }

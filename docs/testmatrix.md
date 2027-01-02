@@ -34,8 +34,11 @@ Set-Location ..
 | `diff` | `diff:core-interp`、`diff:goc-interp` | `src/core/interp` 单测；`src/goc` 的 `TestInterp|TestPassDiff` 三路/逐 pass 差分 |
 | `abi` | `abi:cross-toolchain` | `src/goc` 的 clang/gcc ABI 互调与 COFF/ELF 互操作测试；缺少外部工具链时由测试自身 skip |
 | `snapshot` | `snapshot:bench` | 编译 `bench/input/*.c` + `bench/toscc/*.c` 共 15 个用例，记录 `.text`/文件/汇编大小与编译耗时；与基线比较大小回退 |
+| `qemu`（可选） | `qemu:rv32-bench` | 用外部 `riscv32-unknown-elf-gcc` + `qemu-system-riscv32` 跑 15 个 bench 用例并与仓内 `rv32run` 对拍；工具缺失时 skip；不在默认类别列表中 |
 
 默认矩阵为 `x64,rv32` × `off,light,full` × 全部 6 类。Windows 上完整默认矩阵约 7 分钟，主要耗时是 82 个 golden 的编译/执行（本机约 334s）；只跑门禁可先跑 `-categories smoke,snapshot`（约 25s）。
+
+可选的 `qemu` 类别需要在 PATH 中找到 `riscv32-unknown-elf-gcc` 与 `qemu-system-riscv32`（或用 `GOC_RISCV32_CC` / `GOC_QEMU_RISCV32` 覆盖，缺失时该 cell 明确 skip）。独立工具用法与启动模板见 `docs/rv32qemu.md`；它把 goc 生成的 RV32 汇编用裸机 `start.S`/`link.ld` 链接成 ELF，在 `qemu-system-riscv32 -machine virt` 上运行，并把 `main` 返回值与仓内 `rv32run` 比对。当前实现不进入默认类别，以免无外部工具的环境变慢或失败。文档中的 `docs/toolchain.md` 记录了交叉工具链版本/路径约定。
 
 ## 参数
 
