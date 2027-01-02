@@ -128,6 +128,7 @@ func lowerFunction(fn *core.Function, tl core.TargetLowering) (*machine.Function
 		hi:       map[*core.Value]int{},
 		blockIdx: map[*core.Block]int{},
 	}
+	paramWordIndex := 0
 	for i, p := range fn.Params {
 		if i >= len(sig.Params) {
 			return nil, fmt.Errorf("param %d: missing legalized parameter", i)
@@ -138,6 +139,13 @@ func lowerFunction(fn *core.Function, tl core.TargetLowering) (*machine.Function
 			if len(words) != 2 {
 				return nil, fmt.Errorf("param %d: unexpected pair width count %d", i, len(words))
 			}
+			if paramWordIndex%2 != 0 {
+				pad := l.mir.NewVReg(machine.GPR32, 32, false, false, "")
+				l.mir.Params = append(l.mir.Params, pad.ID)
+				l.mir.ParamBits = append(l.mir.ParamBits, 32)
+				l.mir.ParamPtr = append(l.mir.ParamPtr, false)
+				paramWordIndex++
+			}
 			lo := l.mir.NewVReg(machine.GPR32, words[0], false, false, p.Name)
 			hi := l.mir.NewVReg(machine.GPR32, words[1], false, false, "")
 			l.vreg[p] = lo.ID
@@ -145,6 +153,7 @@ func lowerFunction(fn *core.Function, tl core.TargetLowering) (*machine.Function
 			l.mir.Params = append(l.mir.Params, lo.ID, hi.ID)
 			l.mir.ParamBits = append(l.mir.ParamBits, words[0], words[1])
 			l.mir.ParamPtr = append(l.mir.ParamPtr, false, false)
+			paramWordIndex += 2
 			continue
 		}
 		v := l.mir.NewVReg(machine.GPR32, lt.Bits, lt.Signed, lt.Ptr, p.Name)
@@ -152,6 +161,7 @@ func lowerFunction(fn *core.Function, tl core.TargetLowering) (*machine.Function
 		l.mir.Params = append(l.mir.Params, v.ID)
 		l.mir.ParamBits = append(l.mir.ParamBits, lt.Bits)
 		l.mir.ParamPtr = append(l.mir.ParamPtr, lt.Ptr)
+		paramWordIndex++
 	}
 	l.fixedWords = len(l.mir.Params)
 	for _, v := range fn.Values {
@@ -1141,16 +1151,23 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 			} else {
 				return fmt.Errorf("call without callee")
 			}
+			argWordIndex := 0
 			for _, a := range in.Args {
 				if a == nil || a.Type == nil {
 					return fmt.Errorf("call argument has no type")
 				}
 				if isWide(a.Type) {
+					if argWordIndex%2 != 0 {
+						pad := l.tempLi(0)
+						ci.Args = append(ci.Args, machine.Reg(pad))
+						argWordIndex++
+					}
 					lo, hi, err := l.pairRegs(a)
 					if err != nil {
 						return err
 					}
 					ci.Args = append(ci.Args, machine.Reg(lo), machine.Reg(hi))
+					argWordIndex += 2
 					continue
 				}
 				if _, err := l.tl.LegalizeType(a.Type); err != nil {
@@ -1161,6 +1178,7 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 					return err
 				}
 				ci.Args = append(ci.Args, machine.Reg(r))
+				argWordIndex++
 			}
 			l.emit(ci)
 		case core.OpCondBr:

@@ -122,6 +122,70 @@ func TestLowerRV32RepeatedTruncStaysSSA(t *testing.T) {
 	}
 }
 
+func TestLowerRV32AlignedPairParamsAndCalls(t *testing.T) {
+	m := core.NewModule("align", core.RV32())
+	mix, err := m.NewFunction("mix", core.FuncOf(core.I64, []*core.Type{core.I32, core.I64, core.I32}, false), []string{"a", "b", "c"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(mix)
+	a := b.SExt(mix.Params[0], core.I64)
+	c := b.SExt(mix.Params[2], core.I64)
+	b.Ret(b.Add(b.Add(a, mix.Params[1]), c))
+	main, err := m.NewFunction("main", core.FuncOf(core.I32, nil, false), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b2 := core.NewBuilder(main)
+	res := b2.Call(mix, b2.ConstInt(5, core.I32), b2.ConstInt(1000000, core.I64), b2.ConstInt(7, core.I32))
+	b2.Ret(b2.Trunc(res, core.I32))
+	if err := m.Verify(); err != nil {
+		t.Fatalf("core verify: %v", err)
+	}
+	mir, err := LowerModule(m)
+	if err != nil {
+		t.Fatalf("lower: %v", err)
+	}
+	if err := mir.Verify(); err != nil {
+		t.Fatalf("mir verify: %v", err)
+	}
+	mixMF := mir.Function("mix")
+	if mixMF == nil || len(mixMF.Params) != 5 || len(mixMF.ParamBits) != 5 {
+		t.Fatalf("mix params = %+v", mixMF)
+	}
+	for i, b := range mixMF.ParamBits {
+		if b != 32 {
+			t.Fatalf("mix ParamBits[%d] = %d", i, b)
+		}
+	}
+	mainMF := mir.Function("main")
+	foundCall := false
+	for _, blk := range mainMF.Blocks {
+		for _, in := range blk.Instrs {
+			if in.Op == machine.OpCall && in.Callee == "mix" {
+				foundCall = true
+				if len(in.Args) != 5 {
+					t.Fatalf("call mix args = %d, want 5 (padding word included)", len(in.Args))
+				}
+			}
+		}
+	}
+	if !foundCall {
+		t.Fatalf("call to mix not found")
+	}
+	asm, err := EmitModule(mir)
+	if err != nil {
+		t.Fatalf("emit: %v", err)
+	}
+	got, err := RunAssembly(asm, "main", nil, 0)
+	if err != nil {
+		t.Fatalf("run: %v\n%s", err, asm)
+	}
+	if got != 1000012 {
+		t.Fatalf("aligned call returned %d, want 1000012", got)
+	}
+}
+
 func TestLowerRV32CopyPropagation(t *testing.T) {
 	m := core.NewModule("copy", core.RV32())
 	fn, err := m.NewFunction("f", core.FuncOf(core.U32, []*core.Type{core.I32}, false), []string{"x"})

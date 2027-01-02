@@ -18,10 +18,10 @@ func TestSharedExternalFunctionLowering(t *testing.T) {
 	if err != nil {
 		t.Fatalf("rv external: %v", err)
 	}
-	if !rvMF.External || rvMF.RetBits != 64 || rvMF.RetWords != 2 || len(rvMF.Params) != 3 {
+	if !rvMF.External || rvMF.RetBits != 64 || rvMF.RetWords != 2 || len(rvMF.Params) != 4 {
 		t.Fatalf("rv external shape = %+v", rvMF)
 	}
-	if !reflect.DeepEqual(rvMF.ParamBits, []int{32, 32, 32}) {
+	if !reflect.DeepEqual(rvMF.ParamBits, []int{32, 32, 32, 32}) {
 		t.Fatalf("rv param bits = %v", rvMF.ParamBits)
 	}
 	for _, v := range rvMF.VRegs {

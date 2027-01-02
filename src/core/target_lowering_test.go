@@ -136,11 +136,11 @@ func TestLoweringSignatureLocations(t *testing.T) {
 	if len(sig.Params) != 8 {
 		t.Fatalf("params = %d", len(sig.Params))
 	}
-	if p := sig.Params[1]; p.Legal.Kind != LegalPair || len(p.Locations) != 2 || p.Locations[0].Reg != 11 || p.Locations[1].Reg != 12 {
-		t.Fatalf("rv pair param = %+v", p)
+	if p := sig.Params[1]; p.Legal.Kind != LegalPair || len(p.Locations) != 2 || p.Locations[0].Reg != 12 || p.Locations[1].Reg != 13 {
+		t.Fatalf("rv pair param (even-register aligned) = %+v", p)
 	}
 	last := sig.Params[7]
-	if len(last.Locations) != 1 || last.Locations[0].Kind != ABILocationStack || last.Locations[0].StackOffset != 0 {
+	if len(last.Locations) != 1 || last.Locations[0].Kind != ABILocationStack || last.Locations[0].StackOffset != 4 {
 		t.Fatalf("rv stack param = %+v", last)
 	}
 	if sig.StackBytes != 16 {

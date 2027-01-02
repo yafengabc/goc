@@ -476,19 +476,47 @@ func (l *Lowering) lowerSignature(ret *Type, paramTypes []*Type, variadic bool) 
 			return nil, fmt.Errorf("param %d type: %w", i, err)
 		}
 		param := LoweredParam{Type: pt, Legal: lt, Class: cls}
-		for range lt.WordWidths() {
-			if regIdx < len(argRegs) {
-				param.Locations = append(param.Locations, ABILocation{
-					Kind: ABILocationRegister, Reg: argRegs[regIdx], Width: wordBits,
-				})
+		words := lt.WordWidths()
+		if len(words) == 2 {
+			// Two-word scalars (i64/f64 on ILP32) must start in an even
+			// register pair; if no aligned pair is available both words go to
+			// an 8-byte aligned stack slot. The flat machine word stream inserts
+			// a padding word for a skipped odd register so callers and callees
+			// stay index-compatible.
+			if regIdx%2 != 0 {
 				regIdx++
-				continue
 			}
-			stackOff = roundUp(stackOff, wordBytes)
-			param.Locations = append(param.Locations, ABILocation{
-				Kind: ABILocationStack, StackOffset: stackOff, Width: wordBits,
-			})
-			stackOff += wordBytes
+			if regIdx+2 <= len(argRegs) {
+				for w := 0; w < 2; w++ {
+					param.Locations = append(param.Locations, ABILocation{
+						Kind: ABILocationRegister, Reg: argRegs[regIdx], Width: wordBits,
+					})
+					regIdx++
+				}
+			} else {
+				stackOff = roundUp(stackOff, wordBytes*2)
+				for w := 0; w < 2; w++ {
+					param.Locations = append(param.Locations, ABILocation{
+						Kind: ABILocationStack, StackOffset: stackOff, Width: wordBits,
+					})
+					stackOff += wordBytes
+				}
+			}
+		} else {
+			for range words {
+				if regIdx < len(argRegs) {
+					param.Locations = append(param.Locations, ABILocation{
+						Kind: ABILocationRegister, Reg: argRegs[regIdx], Width: wordBits,
+					})
+					regIdx++
+					continue
+				}
+				stackOff = roundUp(stackOff, wordBytes)
+				param.Locations = append(param.Locations, ABILocation{
+					Kind: ABILocationStack, StackOffset: stackOff, Width: wordBits,
+				})
+				stackOff += wordBytes
+			}
 		}
 		sig.Params = append(sig.Params, param)
 	}

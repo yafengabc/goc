@@ -2309,20 +2309,34 @@ func (fg *funcGen) evalVaArg32(apAddr, cursor *core.Value, ct *core.Type, ft *fr
 	if isAggregateFrontendType(ft) {
 		return nil, nil, fmt.Errorf("va_arg of aggregate type %s is not implemented on 32-bit targets yet", typeName(ft))
 	}
-	if ct.IsFloat() {
-		return nil, nil, fmt.Errorf("va_arg of floating type %s is not implemented on 32-bit targets yet", ct)
-	}
 	var loadT *core.Type
 	step := int64(4)
-	if ct.IsInt() && ct.Bits == 64 {
+	twoWord := false
+	switch {
+	case ct.IsFloat() && ct.Bits == 64:
 		loadT = core.I64
 		step = 8
-	} else {
+		twoWord = true
+	case ct.IsFloat() && ct.Bits == 32:
 		loadT = core.I32
+	case ct.IsInt() && ct.Bits == 64:
+		loadT = core.I64
+		step = 8
+		twoWord = true
+	default:
+		loadT = core.I32
+	}
+	idxT := fg.cg.ptrIndexCoreType()
+	if twoWord {
+		// 64-bit va_arg values are 8-byte aligned; insert the same padding
+		// word that call lowering inserts for an odd argument word index.
+		ip := fg.b.PtrToInt(cursor, idxT)
+		ip = fg.b.Add(ip, fg.b.ConstInt(7, idxT))
+		ip = fg.b.And(ip, fg.b.ConstInt(-8, idxT))
+		cursor = fg.b.IntToPtr(ip, cursor.Type)
 	}
 	slotPtr := fg.b.BitCast(cursor, core.PtrTo(loadT))
 	raw := fg.b.Load(slotPtr, 0, false)
-	idxT := fg.cg.ptrIndexCoreType()
 	next := fg.b.GEP(cursor, fg.b.ConstInt(step, idxT))
 	if raw == nil || next == nil {
 		return nil, nil, fg.b.Err()
@@ -2332,6 +2346,8 @@ func (fg *funcGen) evalVaArg32(apAddr, cursor *core.Value, ct *core.Type, ft *fr
 	switch {
 	case ct.IsPtr():
 		val = fg.b.IntToPtr(raw, ct)
+	case ct.IsFloat():
+		val = fg.b.BitCast(raw, ct)
 	case ct.IsInt():
 		if ct.Bits == 64 {
 			if raw.Type.Equal(ct) {
