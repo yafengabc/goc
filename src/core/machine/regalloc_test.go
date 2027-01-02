@@ -267,6 +267,42 @@ func TestMachineRegAllocMultipleClasses(t *testing.T) {
 	}
 }
 
+func TestMachineRegAllocSharedClassFile(t *testing.T) {
+	m := NewModule("ra-shared-file", "test")
+	m.Info = NewTargetInfo("test", 64, 64)
+	fn := &Function{Name: "f", Entry: 0, RetBits: 64,
+		ParamBits: []int{32, 64}, ParamPtr: []bool{false, false}}
+	m.Functions = append(m.Functions, fn)
+	f32 := fn.NewVReg(FPR32, 32, false, false, "a")
+	f64 := fn.NewVReg(FPR64, 64, false, false, "b")
+	fn.Params = []int{f32.ID, f64.ID}
+	blk := fn.NewBlock("entry")
+	blk.Instrs = []*Instr{{Op: OpRet, Dst: -1, Args: []Operand{Reg(f64.ID)}}}
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	spec := RegAllocSpec{
+		Class:   FPR64,
+		Classes: []RegClass{FPR32},
+		Palette: []int{16, 17},
+	}
+	res, err := AllocateRegistersForClasses(fn, []RegAllocSpec{spec})
+	if err != nil {
+		t.Fatalf("shared-class alloc: %v", err)
+	}
+	if res.Color[f32.ID] == res.Color[f64.ID] {
+		t.Fatalf("FPR32/FPR64 params share one XMM register: %+v", res.Color)
+	}
+	for _, v := range []int{f32.ID, f64.ID} {
+		if c := res.Color[v]; c != 16 && c != 17 {
+			t.Fatalf("v%d colored %d, want 16/17", v, c)
+		}
+	}
+	if err := VerifyRAForClasses(fn, res, []RegAllocSpec{spec}); err != nil {
+		t.Fatalf("VerifyRAForClasses: %v", err)
+	}
+}
+
 func TestMachineRegAllocSpillWidth64(t *testing.T) {
 	m := NewModule("ra-spill64", "test")
 	m.Info = NewTargetInfo("test", 64, 64)

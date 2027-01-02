@@ -197,15 +197,22 @@ func VerifyRAForClasses(fn *Function, res *RegAllocResult, specs []RegAllocSpec)
 		return fmt.Errorf("empty register allocation spec list")
 	}
 	byClass := make(map[RegClass]RegAllocSpec, len(specs))
-	palByClass := make(map[RegClass]map[int]bool, len(specs))
-	clobberByClass := make(map[RegClass]map[int]bool, len(specs))
+	palByGroup := make(map[RegClass]map[int]bool, len(specs))
+	clobberByGroup := make(map[RegClass]map[int]bool, len(specs))
 	globalPal := map[int]RegClass{}
 	for _, spec := range specs {
-		if _, dup := byClass[spec.Class]; dup {
-			return fmt.Errorf("duplicate register allocation class %s", spec.Class)
+		members := append([]RegClass{spec.Class}, spec.Classes...)
+		for _, c := range members {
+			if _, dup := byClass[c]; dup {
+				return fmt.Errorf("duplicate register allocation class %s", c)
+			}
+			byClass[c] = spec
 		}
 		if len(spec.Palette) == 0 {
 			return fmt.Errorf("empty register palette for class %s", spec.Class)
+		}
+		if _, dup := palByGroup[spec.Class]; dup {
+			return fmt.Errorf("duplicate register allocation class %s", spec.Class)
 		}
 		pal := make(map[int]bool, len(spec.Palette))
 		for _, r := range spec.Palette {
@@ -221,9 +228,8 @@ func VerifyRAForClasses(fn *Function, res *RegAllocResult, specs []RegAllocSpec)
 			pal[r] = true
 			globalPal[r] = spec.Class
 		}
-		byClass[spec.Class] = spec
-		palByClass[spec.Class] = pal
-		clobberByClass[spec.Class] = spec.callClobberRegs()
+		palByGroup[spec.Class] = pal
+		clobberByGroup[spec.Class] = spec.callClobberRegs()
 	}
 	if res.Spills < 0 || res.SpillRounds < 0 || res.Spills != res.SpillRounds || res.SpillRounds != len(res.SpilledVRegs) {
 		return fmt.Errorf("invalid spill accounting (spills=%d rounds=%d spilled=%d)",
@@ -251,10 +257,10 @@ func VerifyRAForClasses(fn *Function, res *RegAllocResult, specs []RegAllocSpec)
 			if v < 0 || v >= len(fn.VRegs) || fn.VRegs[v] == nil {
 				return fmt.Errorf("precolored vreg v%d is invalid", v)
 			}
-			if fn.VRegs[v].Class != spec.Class {
+			if byClass[fn.VRegs[v].Class].Class != spec.Class {
 				return fmt.Errorf("precolored v%d has class %s (spec class %s)", v, fn.VRegs[v].Class, spec.Class)
 			}
-			if !palByClass[spec.Class][fixed] {
+			if !palByGroup[spec.Class][fixed] {
 				return fmt.Errorf("precolored v%d register %d is not in the palette", v, fixed)
 			}
 			if c, ok := res.Color[v]; !ok || c != fixed {
@@ -272,7 +278,7 @@ func VerifyRAForClasses(fn *Function, res *RegAllocResult, specs []RegAllocSpec)
 		if !ok {
 			return fmt.Errorf("v%d has unallocated class %s", v, cls)
 		}
-		if !palByClass[cls][c] {
+		if !palByGroup[spec.Class][c] {
 			return fmt.Errorf("v%d colored with non-palette register %d for class %s", v, c, cls)
 		}
 		if fixed, ok := spec.Precolored[v]; ok && c != fixed {
@@ -339,7 +345,7 @@ func VerifyRAForClasses(fn *Function, res *RegAllocResult, specs []RegAllocSpec)
 			return fmt.Errorf("interference node v%d has no color", v)
 		}
 		cls := fn.VRegs[v].Class
-		if callLive[v] && clobberByClass[cls][c] {
+		if callLive[v] && clobberByGroup[byClass[cls].Class][c] {
 			return fmt.Errorf("v%d is live across a call but colored caller-saved r%d", v, c)
 		}
 	}

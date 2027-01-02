@@ -10,6 +10,10 @@ import (
 type RegAllocSpec struct {
 	// Class is the virtual register class handled by this allocation pass.
 	Class RegClass
+	// Classes optionally lists additional classes sharing this spec's physical
+	// register file (for example FPR32 and FPR64 both live in XMM registers).
+	// Members of one spec interfere with each other and are colored together.
+	Classes []RegClass
 	// Palette lists allocatable physical register ids for Class, in preference
 	// order.
 	Palette []int
@@ -113,6 +117,21 @@ func allocateRegisters(fn *Function, list []RegAllocSpec, primaryClass RegClass)
 		if spec.MaxSpills > maxSpills {
 			maxSpills = spec.MaxSpills
 		}
+		members := append([]RegClass{spec.Class}, spec.Classes...)
+		seenMember := map[RegClass]bool{}
+		for _, c := range members {
+			if seenMember[c] {
+				return nil, fmt.Errorf("duplicate register allocation class %s", c)
+			}
+			if _, exists := specs[c]; exists {
+				return nil, fmt.Errorf("duplicate register allocation class %s", c)
+			}
+			seenMember[c] = true
+		}
+		if len(members) > 1 && len(spec.Classes) > 0 {
+			// Normalize aliases so group comparisons use spec.Class.
+			spec.Classes = append([]RegClass(nil), spec.Classes...)
+		}
 		seenPal := map[int]bool{}
 		for _, r := range spec.Palette {
 			if seenPal[r] {
@@ -124,10 +143,23 @@ func allocateRegisters(fn *Function, list []RegAllocSpec, primaryClass RegClass)
 			seenPal[r] = true
 			globalPal[r] = spec.Class
 		}
-		specs[spec.Class] = spec
+		for _, c := range members {
+			specs[c] = spec
+		}
 		classes = append(classes, spec.Class)
 	}
 	sort.Slice(classes, func(i, j int) bool { return classes[i] < classes[j] })
+	specHandles := func(spec RegAllocSpec, c RegClass) bool {
+		if spec.Class == c {
+			return true
+		}
+		for _, m := range spec.Classes {
+			if m == c {
+				return true
+			}
+		}
+		return false
+	}
 	if len(fn.ParamSlots) == 0 && len(fn.Params) > 0 {
 		fn.ParamSlots = make([]int, len(fn.Params))
 		for i := range fn.ParamSlots {
@@ -146,7 +178,7 @@ func allocateRegisters(fn *Function, list []RegAllocSpec, primaryClass RegClass)
 			if v < 0 || v >= len(fn.VRegs) || fn.VRegs[v] == nil {
 				return nil, fmt.Errorf("precolored vreg v%d is invalid", v)
 			}
-			if fn.VRegs[v].Class != spec.Class {
+			if !specHandles(spec, fn.VRegs[v].Class) {
 				return nil, fmt.Errorf("precolored v%d has class %s (allocator handles %s)", v, fn.VRegs[v].Class, spec.Class)
 			}
 			if !seenPal[reg] {
@@ -191,8 +223,12 @@ func allocateRegisters(fn *Function, list []RegAllocSpec, primaryClass RegClass)
 				SpilledVRegs: append([]int(nil), spilledVRegs...),
 				ColoredVRegs: len(colors), Class: primaryClass,
 			}
-			if len(classes) > 1 {
-				res.Classes = append([]RegClass(nil), classes...)
+			if len(classes) > 1 || len(list) > 0 && len(list[0].Classes) > 0 {
+				for _, cls := range classes {
+					res.Classes = append(res.Classes, cls)
+					res.Classes = append(res.Classes, specs[cls].Classes...)
+				}
+				sort.Slice(res.Classes, func(i, j int) bool { return res.Classes[i] < res.Classes[j] })
 			}
 			for i, p := range fn.Params {
 				if i < len(fn.ParamSlots) && fn.ParamSlots[i] >= 0 {
@@ -311,9 +347,14 @@ func buildInterference(fn *Function, lv *Liveness, specs map[RegClass]RegAllocSp
 		if a == b || a < 0 || b < 0 || a >= nv || b >= nv {
 			return
 		}
-		// Different register classes use disjoint physical register files, so
-		// only same-class values interfere.
-		if fn.VRegs[a] == nil || fn.VRegs[b] == nil || fn.VRegs[a].Class != fn.VRegs[b].Class {
+		// Different register files do not interfere. Classes listed in one
+		// spec (e.g. FPR32/FPR64 sharing XMM) are in the same group and do.
+		if fn.VRegs[a] == nil || fn.VRegs[b] == nil {
+			return
+		}
+		sa, oka := specs[fn.VRegs[a].Class]
+		sb, okb := specs[fn.VRegs[b].Class]
+		if !oka || !okb || sa.Class != sb.Class {
 			return
 		}
 		if adj[a] == nil {
@@ -427,7 +468,7 @@ func colorGraphMulti(fn *Function, nodes map[int]bool, adj []map[int]bool, callL
 	for _, cls := range classes {
 		classNodes := map[int]bool{}
 		for v := range nodes {
-			if fn.VRegs[v] != nil && fn.VRegs[v].Class == cls {
+			if fn.VRegs[v] != nil && specs[fn.VRegs[v].Class].Class == cls {
 				classNodes[v] = true
 			}
 		}
