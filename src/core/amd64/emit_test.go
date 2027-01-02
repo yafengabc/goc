@@ -404,6 +404,23 @@ func TestEmitX64SharesReturnEpilogue(t *testing.T) {
 	mustContain(t, asm, "add rsp,", "jmp ")
 }
 
+func TestEmitX64FoldsStoreImmediate(t *testing.T) {
+	m := core.NewModule("storeimm", core.X86_64Windows())
+	g := m.NewGlobal("g", core.I32, 4)
+	fn, err := m.NewFunction("s", core.FuncOf(core.VoidType, nil, false), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	b.Store(b.GlobalAddr(g), b.ConstInt(42, core.I32), 4, false)
+	b.Ret(nil)
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	asm := emitX64(t, m)
+	mustContain(t, asm, "mov dword [rip+g], 42")
+}
+
 func TestEmitX64FoldsScaledIndexAddress(t *testing.T) {
 	m := core.NewModule("sib", core.X86_64Windows())
 	g := m.NewGlobal("g", core.ArrayOf(core.I32, 16), 4)

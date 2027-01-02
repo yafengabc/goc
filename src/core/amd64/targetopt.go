@@ -18,6 +18,7 @@ func x64TargetOpt(fn *machine.Function) int {
 		changed += x64FoldAddressSym(fn)
 		changed += x64FoldLeaIntoMem(fn)
 		changed += x64FoldCompareImm(fn)
+		changed += x64FoldStoreImm(fn)
 		changed += x64FoldRedundantExtend(fn)
 		changed += x64FoldShlAdd(fn)
 		total += changed
@@ -238,6 +239,64 @@ func x64FoldLeaIntoMem(fn *machine.Function) int {
 			}
 			addr.Offset = off
 			use.Args[0] = addr
+			removed[in] = true
+			changes++
+		}
+	}
+	x64RemoveInstrs(fn, removed)
+	return changes
+}
+
+// x64FoldStoreImm folds a single-use `li reg, imm` into the value operand of
+// an OpStore. The emitter can then use x86 `mov [mem], imm` directly. 8/16/32
+// bit stores take the low bits of imm; 64-bit immediate stores require imm32
+// because x86 sign-extends the immediate to 64 bits.
+func x64FoldStoreImm(fn *machine.Function) int {
+	uses, single := x64UseInfo(fn)
+	removed := map[*machine.Instr]bool{}
+	changes := 0
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in == nil || in.Op != machine.OpLi || in.Dst < 0 || len(in.Args) != 1 ||
+				in.Args[0].Kind != machine.OpndImm {
+				continue
+			}
+			dst := in.Dst
+			if uses[dst] != 1 {
+				continue
+			}
+			site, ok := single[dst]
+			if !ok || site.phi || site.arg != 1 || site.bi < 0 || site.bi >= len(fn.Blocks) {
+				continue
+			}
+			ub := fn.Blocks[site.bi]
+			if ub == nil || site.ii < 0 || site.ii >= len(ub.Instrs) {
+				continue
+			}
+			use := ub.Instrs[site.ii]
+			if use == nil || removed[use] || use.Op != machine.OpStore || len(use.Args) != 2 ||
+				use.Args[1].Kind != machine.OpndReg || use.Args[1].Reg != dst || use.Args[1].Offset != 0 {
+				continue
+			}
+			imm := in.Args[0].Imm
+			switch use.Width {
+			case 8:
+				imm = int64(int8(imm))
+			case 16:
+				imm = int64(int16(imm))
+			case 32:
+				imm = int64(int32(imm))
+			case 64:
+				if !fitsImm32(imm) {
+					continue
+				}
+			default:
+				continue
+			}
+			use.Args[1] = machine.Imm(imm)
 			removed[in] = true
 			changes++
 		}

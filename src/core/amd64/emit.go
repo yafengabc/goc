@@ -1478,6 +1478,28 @@ func (e *asmEmitter) emitStore(in *machine.Instr) error {
 		}
 		return e.emitStorePhys(mem, r, bits)
 	}
+	if in.Args[1].Kind == machine.OpndImm {
+		imm := in.Args[1].Imm
+		switch in.Width {
+		case 8:
+			e.emitf("mov %s, %d", memWithWidth(mem, 8), int8(imm))
+			return nil
+		case 16:
+			e.emitf("mov %s, %d", memWithWidth(mem, 16), int16(imm))
+			return nil
+		case 32:
+			e.emitf("mov %s, %d", memWithWidth(mem, 32), int32(imm))
+			return nil
+		case 64:
+			if !fitsImm32(imm) {
+				return fmt.Errorf("x64 emission: 64-bit immediate store %d needs imm32", imm)
+			}
+			e.emitf("mov %s, %d", memWithWidth(mem, 64), imm)
+			return nil
+		default:
+			return fmt.Errorf("x64 emission: unsupported store width %d", in.Width)
+		}
+	}
 	v, err := e.operandReg(in.Args[1], scratch1)
 	if err != nil {
 		return err
