@@ -156,7 +156,7 @@ func VerifyRA(fn *Function, res *RegAllocResult, spec RegAllocSpec) error {
 	}
 
 	lv := ComputeLiveness(fn)
-	nodes, adj, callLive, err := buildInterference(fn, lv, spec)
+	nodes, adj, callLive, err := buildInterference(fn, lv, map[RegClass]RegAllocSpec{spec.Class: spec})
 	if err != nil {
 		return fmt.Errorf("interference graph: %w", err)
 	}
@@ -166,6 +166,180 @@ func VerifyRA(fn *Function, res *RegAllocResult, spec RegAllocSpec) error {
 			return fmt.Errorf("interference node v%d has no color", v)
 		}
 		if callLive[v] && clobber[c] {
+			return fmt.Errorf("v%d is live across a call but colored caller-saved r%d", v, c)
+		}
+	}
+	for u := range nodes {
+		cu := res.Color[u]
+		for v := range adj[u] {
+			if v <= u {
+				continue
+			}
+			if c, ok := res.Color[v]; ok && c == cu {
+				return fmt.Errorf("interfering v%d and v%d share color r%d", u, v, c)
+			}
+		}
+	}
+	return nil
+}
+
+// VerifyRAForClasses validates a multi-class allocation result. It mirrors
+// VerifyRA, but each class is checked against its own palette, precolor set,
+// and call-clobber map; interference edges exist only within a class.
+func VerifyRAForClasses(fn *Function, res *RegAllocResult, specs []RegAllocSpec) error {
+	if fn == nil {
+		return fmt.Errorf("nil function")
+	}
+	if res == nil {
+		return fmt.Errorf("nil register allocation result")
+	}
+	if len(specs) == 0 {
+		return fmt.Errorf("empty register allocation spec list")
+	}
+	byClass := make(map[RegClass]RegAllocSpec, len(specs))
+	palByClass := make(map[RegClass]map[int]bool, len(specs))
+	clobberByClass := make(map[RegClass]map[int]bool, len(specs))
+	globalPal := map[int]RegClass{}
+	for _, spec := range specs {
+		if _, dup := byClass[spec.Class]; dup {
+			return fmt.Errorf("duplicate register allocation class %s", spec.Class)
+		}
+		if len(spec.Palette) == 0 {
+			return fmt.Errorf("empty register palette for class %s", spec.Class)
+		}
+		pal := make(map[int]bool, len(spec.Palette))
+		for _, r := range spec.Palette {
+			if r < 0 {
+				return fmt.Errorf("negative palette register %d", r)
+			}
+			if pal[r] {
+				return fmt.Errorf("duplicate palette register %d", r)
+			}
+			if prev, ok := globalPal[r]; ok && prev != spec.Class {
+				return fmt.Errorf("palette register %d shared by classes %s and %s", r, prev, spec.Class)
+			}
+			pal[r] = true
+			globalPal[r] = spec.Class
+		}
+		byClass[spec.Class] = spec
+		palByClass[spec.Class] = pal
+		clobberByClass[spec.Class] = spec.callClobberRegs()
+	}
+	if res.Spills < 0 || res.SpillRounds < 0 || res.Spills != res.SpillRounds || res.SpillRounds != len(res.SpilledVRegs) {
+		return fmt.Errorf("invalid spill accounting (spills=%d rounds=%d spilled=%d)",
+			res.Spills, res.SpillRounds, len(res.SpilledVRegs))
+	}
+	for _, id := range res.SpilledVRegs {
+		if id < 0 || id >= len(fn.VRegs) || fn.VRegs[id] == nil {
+			return fmt.Errorf("spilled vreg v%d is invalid", id)
+		}
+	}
+	for i, v := range fn.VRegs {
+		if v == nil || v.ID != i {
+			if v == nil {
+				return fmt.Errorf("nil vreg entry %d", i)
+			}
+			return fmt.Errorf("vreg entry %d has id %d", i, v.ID)
+		}
+	}
+	if len(fn.ParamSlots) > 0 && len(fn.ParamSlots) != len(fn.Params) {
+		return fmt.Errorf("ParamSlots has %d entries for %d params", len(fn.ParamSlots), len(fn.Params))
+	}
+	precolored := map[int]int{}
+	for _, spec := range specs {
+		for v, fixed := range spec.Precolored {
+			if v < 0 || v >= len(fn.VRegs) || fn.VRegs[v] == nil {
+				return fmt.Errorf("precolored vreg v%d is invalid", v)
+			}
+			if fn.VRegs[v].Class != spec.Class {
+				return fmt.Errorf("precolored v%d has class %s (spec class %s)", v, fn.VRegs[v].Class, spec.Class)
+			}
+			if !palByClass[spec.Class][fixed] {
+				return fmt.Errorf("precolored v%d register %d is not in the palette", v, fixed)
+			}
+			if c, ok := res.Color[v]; !ok || c != fixed {
+				return fmt.Errorf("precolored v%d colored r%d, want r%d", v, c, fixed)
+			}
+			precolored[v] = fixed
+		}
+	}
+	for v, c := range res.Color {
+		if v < 0 || v >= len(fn.VRegs) || fn.VRegs[v] == nil {
+			return fmt.Errorf("color for invalid vreg v%d", v)
+		}
+		cls := fn.VRegs[v].Class
+		spec, ok := byClass[cls]
+		if !ok {
+			return fmt.Errorf("v%d has unallocated class %s", v, cls)
+		}
+		if !palByClass[cls][c] {
+			return fmt.Errorf("v%d colored with non-palette register %d for class %s", v, c, cls)
+		}
+		if fixed, ok := spec.Precolored[v]; ok && c != fixed {
+			return fmt.Errorf("precolored v%d colored r%d, want r%d", v, c, fixed)
+		}
+	}
+	du := AnalyzeDefUse(fn)
+	active := make(map[int]bool, len(du.Defs)+len(du.Uses))
+	for v := range du.Defs {
+		active[v] = true
+	}
+	for v := range du.Uses {
+		active[v] = true
+	}
+	spilledParam := map[int]bool{}
+	for i, p := range fn.Params {
+		if i < len(fn.ParamSlots) && fn.ParamSlots[i] >= 0 {
+			spilledParam[p] = true
+			if c, ok := res.Color[p]; ok {
+				return fmt.Errorf("spilled parameter v%d still has color %d", p, c)
+			}
+		}
+	}
+	if len(res.ParamColors) != len(fn.Params) {
+		return fmt.Errorf("ParamColors has %d entries for %d params", len(res.ParamColors), len(fn.Params))
+	}
+	for i, p := range fn.Params {
+		if spilledParam[p] {
+			if res.ParamColors[i] != -1 {
+				return fmt.Errorf("spilled parameter %d has ParamColor %d, want -1", i, res.ParamColors[i])
+			}
+			continue
+		}
+		c, ok := res.Color[p]
+		if !ok {
+			return fmt.Errorf("parameter v%d has no color", p)
+		}
+		if res.ParamColors[i] != c {
+			return fmt.Errorf("parameter %d ParamColor %d differs from color %d", i, res.ParamColors[i], c)
+		}
+	}
+	for v := range active {
+		if v < 0 || v >= len(fn.VRegs) || fn.VRegs[v] == nil {
+			return fmt.Errorf("reference to invalid vreg v%d", v)
+		}
+		if spilledParam[v] {
+			return fmt.Errorf("spilled parameter v%d is still referenced", v)
+		}
+		if _, ok := byClass[fn.VRegs[v].Class]; !ok {
+			return fmt.Errorf("v%d has class %s with no allocation spec", v, fn.VRegs[v].Class)
+		}
+		if _, ok := res.Color[v]; !ok {
+			return fmt.Errorf("live v%d has no color", v)
+		}
+	}
+	lv := ComputeLiveness(fn)
+	nodes, adj, callLive, err := buildInterference(fn, lv, byClass)
+	if err != nil {
+		return fmt.Errorf("interference graph: %w", err)
+	}
+	for v := range nodes {
+		c, ok := res.Color[v]
+		if !ok {
+			return fmt.Errorf("interference node v%d has no color", v)
+		}
+		cls := fn.VRegs[v].Class
+		if callLive[v] && clobberByClass[cls][c] {
 			return fmt.Errorf("v%d is live across a call but colored caller-saved r%d", v, c)
 		}
 	}

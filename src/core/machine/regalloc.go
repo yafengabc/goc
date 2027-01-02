@@ -3,6 +3,7 @@ package machine
 import (
 	"fmt"
 	"sort"
+	"strings"
 )
 
 // RegAllocSpec describes the target coloring parameters for AllocateRegisters.
@@ -59,7 +60,10 @@ type RegAllocResult struct {
 	ColoredVRegs int   // vregs assigned a color in the final graph
 	ParamSpills  int   // incoming parameters spilled directly to slots
 	Class        RegClass
-	ParamColors  []int // physical color for each function parameter vreg, in order
+	// Classes lists every register class handled by a multi-class allocation
+	// (single-class AllocateRegisters leaves it nil for compatibility).
+	Classes     []RegClass
+	ParamColors []int // physical color for each function parameter vreg, in order
 }
 
 // AllocateRegisters performs SSA register allocation by iterative graph
@@ -69,22 +73,61 @@ type RegAllocResult struct {
 // Colors are returned in the result; instruction operands keep their virtual
 // register ids so target code can emit using the color map.
 func AllocateRegisters(fn *Function, spec RegAllocSpec) (*RegAllocResult, error) {
+	return allocateRegisters(fn, []RegAllocSpec{spec}, spec.Class)
+}
+
+// AllocateRegistersForClasses allocates several register classes in one pass.
+// Register classes own disjoint physical register files (for example x64 GPR
+// and XMM), so interference edges only connect vregs of the same class and each
+// class is colored with its own palette/call-clobber/precolor rules.
+func AllocateRegistersForClasses(fn *Function, specs []RegAllocSpec) (*RegAllocResult, error) {
+	if len(specs) == 0 {
+		return nil, fmt.Errorf("empty register allocation spec list")
+	}
+	seenClass := map[RegClass]bool{}
+	for _, s := range specs {
+		if seenClass[s.Class] {
+			return nil, fmt.Errorf("duplicate register allocation class %s", s.Class)
+		}
+		seenClass[s.Class] = true
+	}
+	return allocateRegisters(fn, specs, specs[0].Class)
+}
+
+func allocateRegisters(fn *Function, list []RegAllocSpec, primaryClass RegClass) (*RegAllocResult, error) {
 	if fn == nil {
 		return nil, fmt.Errorf("nil function")
 	}
-	if len(spec.Palette) == 0 {
-		return nil, fmt.Errorf("empty register palette")
-	}
-	if spec.MaxSpills <= 0 {
-		spec.MaxSpills = 64
-	}
-	seenPal := map[int]bool{}
-	for _, r := range spec.Palette {
-		if seenPal[r] {
-			return nil, fmt.Errorf("duplicate palette register %d", r)
+	specs := make(map[RegClass]RegAllocSpec, len(list))
+	classes := make([]RegClass, 0, len(list))
+	globalPal := map[int]RegClass{}
+	maxSpills := 0
+	for _, raw := range list {
+		spec := raw
+		if len(spec.Palette) == 0 {
+			return nil, fmt.Errorf("empty register palette")
 		}
-		seenPal[r] = true
+		if spec.MaxSpills <= 0 {
+			spec.MaxSpills = 64
+		}
+		if spec.MaxSpills > maxSpills {
+			maxSpills = spec.MaxSpills
+		}
+		seenPal := map[int]bool{}
+		for _, r := range spec.Palette {
+			if seenPal[r] {
+				return nil, fmt.Errorf("duplicate palette register %d", r)
+			}
+			if prev, ok := globalPal[r]; ok && prev != spec.Class {
+				return nil, fmt.Errorf("palette register %d shared by classes %s and %s", r, prev, spec.Class)
+			}
+			seenPal[r] = true
+			globalPal[r] = spec.Class
+		}
+		specs[spec.Class] = spec
+		classes = append(classes, spec.Class)
 	}
+	sort.Slice(classes, func(i, j int) bool { return classes[i] < classes[j] })
 	if len(fn.ParamSlots) == 0 && len(fn.Params) > 0 {
 		fn.ParamSlots = make([]int, len(fn.Params))
 		for i := range fn.ParamSlots {
@@ -93,23 +136,29 @@ func AllocateRegisters(fn *Function, spec RegAllocSpec) (*RegAllocResult, error)
 	}
 	// Validate precolored constraints up front so errors do not depend on
 	// graph simplification/spill order.
-	for v, reg := range spec.Precolored {
-		if v < 0 || v >= len(fn.VRegs) || fn.VRegs[v] == nil {
-			return nil, fmt.Errorf("precolored vreg v%d is invalid", v)
+	for _, cls := range classes {
+		spec := specs[cls]
+		seenPal := map[int]bool{}
+		for _, r := range spec.Palette {
+			seenPal[r] = true
 		}
-		if fn.VRegs[v].Class != spec.Class {
-			return nil, fmt.Errorf("precolored v%d has class %s (allocator handles %s)", v, fn.VRegs[v].Class, spec.Class)
-		}
-		if !seenPal[reg] {
-			return nil, fmt.Errorf("precolored v%d register %d is not in the palette", v, reg)
-		}
-		for i, p := range fn.Params {
-			if p == v && i < len(fn.ParamSlots) && fn.ParamSlots[i] >= 0 {
-				return nil, fmt.Errorf("precolored parameter v%d cannot also be pre-spilled", v)
+		for v, reg := range spec.Precolored {
+			if v < 0 || v >= len(fn.VRegs) || fn.VRegs[v] == nil {
+				return nil, fmt.Errorf("precolored vreg v%d is invalid", v)
+			}
+			if fn.VRegs[v].Class != spec.Class {
+				return nil, fmt.Errorf("precolored v%d has class %s (allocator handles %s)", v, fn.VRegs[v].Class, spec.Class)
+			}
+			if !seenPal[reg] {
+				return nil, fmt.Errorf("precolored v%d register %d is not in the palette", v, reg)
+			}
+			for i, p := range fn.Params {
+				if p == v && i < len(fn.ParamSlots) && fn.ParamSlots[i] >= 0 {
+					return nil, fmt.Errorf("precolored parameter v%d cannot also be pre-spilled", v)
+				}
 			}
 		}
 	}
-	clobber := spec.callClobberRegs()
 	spills := 0
 	var spilledVRegs []int
 	// Reload/definition temporaries introduced by spillVReg are deliberately
@@ -119,16 +168,19 @@ func AllocateRegisters(fn *Function, spec RegAllocSpec) (*RegAllocResult, error)
 	// low-cost temporary each round. Pressure must be relieved by spilling an
 	// original long-lived value instead.
 	spillExempt := map[int]bool{}
-	for round := 0; round <= spec.MaxSpills; round++ {
+	for round := 0; round <= maxSpills; round++ {
 		lv := ComputeLiveness(fn)
-		nodes, adj, callLive, err := buildInterference(fn, lv, spec)
+		nodes, adj, callLive, err := buildInterference(fn, lv, specs)
 		if err != nil {
 			return nil, err
 		}
-		if err := validatePrecolored(fn, spec, adj, callLive, nodes, clobber); err != nil {
-			return nil, err
+		for _, cls := range classes {
+			spec := specs[cls]
+			if err := validatePrecolored(fn, spec, adj, callLive, nodes, spec.callClobberRegs()); err != nil {
+				return nil, err
+			}
 		}
-		colors, spillV, err := colorGraph(fn, nodes, adj, callLive, spec, spillExempt)
+		colors, spillV, err := colorGraphMulti(fn, nodes, adj, callLive, specs, classes, spillExempt)
 		if err != nil {
 			return nil, err
 		}
@@ -137,7 +189,10 @@ func AllocateRegisters(fn *Function, spec RegAllocSpec) (*RegAllocResult, error)
 			res := &RegAllocResult{
 				Color: colors, Spills: spills, SpillRounds: spills,
 				SpilledVRegs: append([]int(nil), spilledVRegs...),
-				ColoredVRegs: len(colors), Class: spec.Class,
+				ColoredVRegs: len(colors), Class: primaryClass,
+			}
+			if len(classes) > 1 {
+				res.Classes = append([]RegClass(nil), classes...)
 			}
 			for i, p := range fn.Params {
 				if i < len(fn.ParamSlots) && fn.ParamSlots[i] >= 0 {
@@ -154,23 +209,24 @@ func AllocateRegisters(fn *Function, spec RegAllocSpec) (*RegAllocResult, error)
 			res.ParamSpills = paramSpills
 			return res, nil
 		}
-		if _, fixed := spec.Precolored[spillV]; fixed {
+		if spillV < 0 || spillV >= len(fn.VRegs) || fn.VRegs[spillV] == nil {
+			return nil, fmt.Errorf("allocator selected invalid spill vreg v%d", spillV)
+		}
+		spillSpec := specs[fn.VRegs[spillV].Class]
+		if _, fixed := spillSpec.Precolored[spillV]; fixed {
 			return nil, fmt.Errorf("allocator attempted to spill precolored v%d", spillV)
 		}
 		if spillExempt[spillV] {
 			return nil, fmt.Errorf("register allocation cannot reduce pressure: selected spill-generated v%d", spillV)
 		}
-		if spills >= spec.MaxSpills {
-			return nil, fmt.Errorf("register allocation exceeded %d spill rounds (last spilled v%d)", spec.MaxSpills, spillV)
+		if spills >= maxSpills {
+			return nil, fmt.Errorf("register allocation exceeded %d spill rounds (last spilled v%d)", maxSpills, spillV)
 		}
 		slotSpec := SpillSlotSpec{Size: 4, Align: 4}
-		if spec.SpillSlot != nil {
-			width := 0
-			if spillV >= 0 && spillV < len(fn.VRegs) && fn.VRegs[spillV] != nil {
-				width = fn.VRegs[spillV].Bits
-			}
+		if spillSpec.SpillSlot != nil {
+			width := fn.VRegs[spillV].Bits
 			var herr error
-			slotSpec, herr = spec.SpillSlot(fn, spillV, width)
+			slotSpec, herr = spillSpec.SpillSlot(fn, spillV, width)
 			if herr != nil {
 				return nil, fmt.Errorf("spill slot hook for v%d: %w", spillV, herr)
 			}
@@ -187,6 +243,19 @@ func AllocateRegisters(fn *Function, spec RegAllocSpec) (*RegAllocResult, error)
 		spills++
 	}
 	return nil, fmt.Errorf("register allocation did not converge")
+}
+
+func classListString(specs map[RegClass]RegAllocSpec) string {
+	classes := make([]RegClass, 0, len(specs))
+	for c := range specs {
+		classes = append(classes, c)
+	}
+	sort.Slice(classes, func(i, j int) bool { return classes[i] < classes[j] })
+	parts := make([]string, len(classes))
+	for i, c := range classes {
+		parts[i] = c.String()
+	}
+	return strings.Join(parts, ",")
 }
 
 func validatePrecolored(fn *Function, spec RegAllocSpec, adj []map[int]bool, callLive map[int]bool, nodes map[int]bool, clobber map[int]bool) error {
@@ -209,18 +278,23 @@ func validatePrecolored(fn *Function, spec RegAllocSpec, adj []map[int]bool, cal
 	return nil
 }
 
-func buildInterference(fn *Function, lv *Liveness, spec RegAllocSpec) (map[int]bool, []map[int]bool, map[int]bool, error) {
+func buildInterference(fn *Function, lv *Liveness, specs map[RegClass]RegAllocSpec) (map[int]bool, []map[int]bool, map[int]bool, error) {
 	nv := len(fn.VRegs)
 	nodes := map[int]bool{}
 	adj := make([]map[int]bool, nv)
 	callLive := map[int]bool{}
 	du := AnalyzeDefUse(fn)
+	handled := classListString(specs)
+	hasClass := func(c RegClass) bool {
+		_, ok := specs[c]
+		return ok
+	}
 	for v := range du.Defs {
 		if v < 0 || v >= nv {
 			return nil, nil, nil, fmt.Errorf("definition of bad vreg v%d", v)
 		}
-		if fn.VRegs[v].Class != spec.Class {
-			return nil, nil, nil, fmt.Errorf("v%d has unsupported register class %s (allocator handles %s)", v, fn.VRegs[v].Class, spec.Class)
+		if !hasClass(fn.VRegs[v].Class) {
+			return nil, nil, nil, fmt.Errorf("v%d has unsupported register class %s (allocator handles %s)", v, fn.VRegs[v].Class, handled)
 		}
 		nodes[v] = true
 	}
@@ -228,13 +302,18 @@ func buildInterference(fn *Function, lv *Liveness, spec RegAllocSpec) (map[int]b
 		if v < 0 || v >= nv {
 			return nil, nil, nil, fmt.Errorf("use of bad vreg v%d", v)
 		}
-		if fn.VRegs[v].Class != spec.Class {
-			return nil, nil, nil, fmt.Errorf("v%d has unsupported register class %s (allocator handles %s)", v, fn.VRegs[v].Class, spec.Class)
+		if !hasClass(fn.VRegs[v].Class) {
+			return nil, nil, nil, fmt.Errorf("v%d has unsupported register class %s (allocator handles %s)", v, fn.VRegs[v].Class, handled)
 		}
 		nodes[v] = true
 	}
 	addEdge := func(a, b int) {
 		if a == b || a < 0 || b < 0 || a >= nv || b >= nv {
+			return
+		}
+		// Different register classes use disjoint physical register files, so
+		// only same-class values interfere.
+		if fn.VRegs[a] == nil || fn.VRegs[b] == nil || fn.VRegs[a].Class != fn.VRegs[b].Class {
 			return
 		}
 		if adj[a] == nil {
@@ -338,6 +417,35 @@ func buildInterference(fn *Function, lv *Liveness, spec RegAllocSpec) (map[int]b
 		}
 	}
 	return nodes, adj, callLive, nil
+}
+
+// colorGraphMulti colors each class independently. Interference edges were
+// already filtered to same-class pairs by buildInterference, so each class can
+// reuse the single-class graph colorer.
+func colorGraphMulti(fn *Function, nodes map[int]bool, adj []map[int]bool, callLive map[int]bool, specs map[RegClass]RegAllocSpec, classes []RegClass, spillExempt map[int]bool) (map[int]int, int, error) {
+	colors := map[int]int{}
+	for _, cls := range classes {
+		classNodes := map[int]bool{}
+		for v := range nodes {
+			if fn.VRegs[v] != nil && fn.VRegs[v].Class == cls {
+				classNodes[v] = true
+			}
+		}
+		if len(classNodes) == 0 {
+			continue
+		}
+		cs, spillV, err := colorGraph(fn, classNodes, adj, callLive, specs[cls], spillExempt)
+		if err != nil {
+			return nil, -1, err
+		}
+		if spillV >= 0 {
+			return nil, spillV, nil
+		}
+		for v, c := range cs {
+			colors[v] = c
+		}
+	}
+	return colors, -1, nil
 }
 
 func colorGraph(fn *Function, nodes map[int]bool, adj []map[int]bool, callLive map[int]bool, spec RegAllocSpec, spillExempt map[int]bool) (map[int]int, int, error) {

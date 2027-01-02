@@ -217,6 +217,56 @@ func TestMachineRegAllocSpillConvergesWithShortCondTemp(t *testing.T) {
 	}
 }
 
+func TestMachineRegAllocMultipleClasses(t *testing.T) {
+	m := NewModule("ra-multi", "test")
+	m.Info = NewTargetInfo("test", 64, 64)
+	fn := &Function{Name: "f", Entry: 0, RetBits: 64,
+		ParamBits: []int{64, 64}, ParamPtr: []bool{false, false}}
+	m.Functions = append(m.Functions, fn)
+	g := fn.NewVReg(GPR64, 64, true, false, "g")
+	f := fn.NewVReg(FPR64, 64, false, false, "f")
+	fn.Params = []int{g.ID, f.ID}
+	g2 := fn.NewVReg(GPR64, 64, true, false, "")
+	f2 := fn.NewVReg(FPR64, 64, false, false, "")
+	slot := fn.NewStackSlot(8, 8)
+	blk := fn.NewBlock("entry")
+	blk.Instrs = []*Instr{
+		{Op: OpAdd, Dst: g2.ID, Args: []Operand{Reg(g.ID), Reg(g.ID)}},
+		{Op: OpMv, Dst: f2.ID, Args: []Operand{Reg(f.ID)}},
+		{Op: OpStore, Width: 64, Dst: -1, Args: []Operand{StackOperand(slot.ID), Reg(f2.ID)}},
+		{Op: OpRet, Dst: -1, Args: []Operand{Reg(g2.ID)}},
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	res, err := AllocateRegistersForClasses(fn, []RegAllocSpec{
+		{Class: GPR64, Palette: []int{0, 1}},
+		{Class: FPR64, Palette: []int{16, 17}},
+	})
+	if err != nil {
+		t.Fatalf("multi-class alloc: %v", err)
+	}
+	if len(res.Classes) != 2 {
+		t.Fatalf("Classes = %v, want 2 classes", res.Classes)
+	}
+	for _, v := range []int{g.ID, g2.ID} {
+		if c := res.Color[v]; c != 0 && c != 1 {
+			t.Fatalf("GPR v%d colored %d, want 0/1", v, c)
+		}
+	}
+	for _, v := range []int{f.ID, f2.ID} {
+		if c := res.Color[v]; c != 16 && c != 17 {
+			t.Fatalf("FPR v%d colored %d, want 16/17", v, c)
+		}
+	}
+	if err := VerifyRAForClasses(fn, res, []RegAllocSpec{
+		{Class: GPR64, Palette: []int{0, 1}},
+		{Class: FPR64, Palette: []int{16, 17}},
+	}); err != nil {
+		t.Fatalf("VerifyRAForClasses: %v", err)
+	}
+}
+
 func TestMachineRegAllocSpillWidth64(t *testing.T) {
 	m := NewModule("ra-spill64", "test")
 	m.Info = NewTargetInfo("test", 64, 64)
