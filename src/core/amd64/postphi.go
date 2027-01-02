@@ -204,15 +204,53 @@ func x64CoalesceBarrier(in *machine.Instr) bool {
 	return false
 }
 
-// x64FoldCallReturns retargets a call result directly into the ABI return
-// register when the call is immediately followed by a return of that same
-// value. The emitter would otherwise move rax/xmm0 into the allocated result
-// color and immediately move it back, so setting the vreg color removes both
-// copies. The transform is limited to a single direct return use and never
-// touches parameters or multi-register results.
-func x64FoldCallReturns(fn *machine.Function, color map[int]int) int {
+func x64CallResultConsumerOK(in *machine.Instr) bool {
+	if in == nil {
+		return false
+	}
+	switch in.Op {
+	case machine.OpCall, machine.OpDiv, machine.OpRem, machine.OpAlloca,
+		machine.OpVaStart, OpX64InlineAsm:
+		return false
+	case machine.OpRet:
+		return len(in.Args) == 1
+	}
+	return true
+}
+
+func x64CallResultUsesIn(in *machine.Instr, reg int) int {
+	if in == nil {
+		return 0
+	}
+	n := 0
+	for _, a := range in.Args {
+		if a.Kind == machine.OpndReg && a.Reg == reg {
+			n++
+		}
+	}
+	return n
+}
+
+// x64FoldCallResults retargets a single-use call result directly into the ABI
+// return register when its only use is the immediately following instruction.
+// The emitter would otherwise move rax/xmm0 into the allocated result color;
+// consuming the result directly from rax/xmm0 removes that move, and for a
+// direct return also removes the epilogue's move back. The transform never
+// touches parameters, multi-register results, or consumers that clobber the
+// return register internally (calls, div/rem, alloca, va_start, inline asm).
+func x64FoldCallResults(fn *machine.Function, color map[int]int) int {
 	if fn == nil || color == nil {
 		return 0
+	}
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in != nil && in.Op == OpX64InlineAsm {
+				return 0
+			}
+		}
 	}
 	params := map[int]bool{}
 	for _, p := range fn.Params {
@@ -234,23 +272,26 @@ func x64FoldCallReturns(fn *machine.Function, color map[int]int) int {
 			}
 		}
 	}
+	lv := x64ComputePhysLive(fn, color)
 	changes := 0
-	for _, b := range fn.Blocks {
+	for bi, b := range fn.Blocks {
 		if b == nil {
 			continue
 		}
 		for ii := 0; ii+1 < len(b.Instrs); ii++ {
-			call, ret := b.Instrs[ii], b.Instrs[ii+1]
-			if call == nil || ret == nil || call.Op != machine.OpCall || call.Dst < 0 ||
+			call, next := b.Instrs[ii], b.Instrs[ii+1]
+			if call == nil || next == nil || call.Op != machine.OpCall || call.Dst < 0 ||
 				call.HasPhysDst || call.HasDstHi || params[call.Dst] {
 				continue
 			}
-			if ret.Op != machine.OpRet || len(ret.Args) != 1 ||
-				ret.Args[0].Kind != machine.OpndReg || ret.Args[0].Reg != call.Dst ||
-				ret.Args[0].Offset != 0 {
+			if !x64CallResultConsumerOK(next) {
 				continue
 			}
-			if uses[call.Dst] != 1 || call.Dst >= len(fn.VRegs) || fn.VRegs[call.Dst] == nil {
+			inNext := x64CallResultUsesIn(next, call.Dst)
+			if inNext == 0 || inNext != uses[call.Dst] {
+				continue
+			}
+			if call.Dst >= len(fn.VRegs) || fn.VRegs[call.Dst] == nil {
 				continue
 			}
 			var target int
@@ -262,7 +303,27 @@ func x64FoldCallReturns(fn *machine.Function, color map[int]int) int {
 			default:
 				continue
 			}
-			if color[call.Dst] == target {
+			old, ok := color[call.Dst]
+			if !ok || old == target {
+				continue
+			}
+			if bi >= len(lv.liveAfter) || ii+1 >= len(lv.liveAfter[bi]) {
+				continue
+			}
+			// The old color may be reused as the next instruction's destination;
+			// in that case its post-instruction liveness refers to the new value,
+			// not to the call result. Otherwise the old color must be dead after
+			// the consumer.
+			if old < 0 || old >= 32 {
+				continue
+			}
+			_, writes := x64InstrPhysAccess(next, color)
+			oldMask := uint32(1) << uint(old)
+			if writes&oldMask == 0 && lv.liveAfter[bi][ii+1].Has(old) {
+				continue
+			}
+			// Ensure the next instruction does not also define the target.
+			if d, ok := x64InstrDstPhys(next, color); ok && d == target {
 				continue
 			}
 			color[call.Dst] = target
@@ -270,6 +331,20 @@ func x64FoldCallReturns(fn *machine.Function, color map[int]int) int {
 		}
 	}
 	return changes
+}
+
+func x64InstrDstPhys(in *machine.Instr, color map[int]int) (int, bool) {
+	if in == nil {
+		return 0, false
+	}
+	if in.HasPhysDst {
+		return in.DstPhys, true
+	}
+	if in.Dst >= 0 {
+		c, ok := color[in.Dst]
+		return c, ok
+	}
+	return 0, false
 }
 
 // x64CoalescePhiCopies retargets a producer directly into the destination of a

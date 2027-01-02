@@ -280,7 +280,7 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 		if err := eliminatePhis(fn, res.Color); err != nil {
 			return "", fmt.Errorf("x64 phi elimination @%s: %w", fn.Name, err)
 		}
-		x64FoldCallReturns(fn, res.Color)
+		x64FoldCallResults(fn, res.Color)
 		x64CoalescePhiCopies(fn, res.Color)
 		fr, err := layoutFrame(fn, res.Color, abi)
 		if err != nil {
@@ -750,7 +750,11 @@ func (e *asmEmitter) emitImmBin(in *machine.Instr, a machine.Operand, imm int64,
 			e.emitf("mov %s, %s", reg32Name(d), reg32Name(ar))
 		}
 		e.emitf("%s %s, %d", mnem, reg32Name(d), imm)
-		if signed {
+		// An AND with a mask whose bit 31 is clear always produces a
+		// non-negative i32, so the 32-bit write's zero-extension is already
+		// the canonical signed representation; movsxd is redundant.
+		nonNegative := in.Op == machine.OpAndImm && int32(imm) >= 0
+		if signed && !nonNegative {
 			e.emitf("movsxd %s, %s", regName(d), reg32Name(d))
 		}
 		return nil

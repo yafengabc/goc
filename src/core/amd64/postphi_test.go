@@ -82,11 +82,34 @@ func TestX64FoldCallReturns(t *testing.T) {
 		{Op: machine.OpRet, Dst: -1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
 			Args: []machine.Operand{machine.Reg(1)}},
 	}
-	if got := x64FoldCallReturns(fn, color); got != 2 {
+	if got := x64FoldCallResults(fn, color); got != 2 {
 		t.Fatalf("changes = %d, want 2", got)
 	}
 	if color[0] != RegRAX || color[1] != RegXMM0 {
 		t.Fatalf("colors = r%d/xmm%d, want rax/xmm0", color[0], color[1])
+	}
+}
+
+func TestX64FoldCallResultsIntoNextUse(t *testing.T) {
+	fn := &machine.Function{Name: "use", Entry: 0}
+	fn.VRegs = []*machine.VReg{
+		{ID: 0, Class: machine.GPR64, Bits: 64},
+		{ID: 1, Class: machine.GPR64, Bits: 64},
+	}
+	color := map[int]int{0: RegR8, 1: RegR9}
+	b := fn.NewBlock("b0")
+	b.Instrs = []*machine.Instr{
+		{Op: machine.OpCall, Dst: 0, Callee: "ext", Slot: -1, Target: -1, True: -1, False: -1, Default: -1},
+		{Op: machine.OpAddImm, Dst: 1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+			Args: []machine.Operand{machine.Reg(0), machine.Imm(1)}},
+		{Op: machine.OpRet, Dst: -1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+			Args: []machine.Operand{machine.Reg(1)}},
+	}
+	if got := x64FoldCallResults(fn, color); got != 1 {
+		t.Fatalf("changes = %d, want 1", got)
+	}
+	if color[0] != RegRAX {
+		t.Fatalf("result color = r%d, want rax", color[0])
 	}
 }
 
@@ -102,7 +125,7 @@ func TestX64FoldCallReturnsKeepsExtraUse(t *testing.T) {
 		{Op: machine.OpRet, Dst: -1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
 			Args: []machine.Operand{machine.Reg(0)}},
 	}
-	if got := x64FoldCallReturns(fn, color); got != 0 {
+	if got := x64FoldCallResults(fn, color); got != 0 {
 		t.Fatalf("changes = %d, want 0", got)
 	}
 	if color[0] != RegR8 {

@@ -495,6 +495,46 @@ func TestEmitX64ShiftLeaMaskAndZeroTest(t *testing.T) {
 	}
 }
 
+func TestEmitX64AndMaskSkipsRedundantSignExtend(t *testing.T) {
+	newEmitter := func() *asmEmitter {
+		fn := &machine.Function{
+			Name: "f",
+			VRegs: []*machine.VReg{
+				{ID: 0, Class: machine.GPR64, Bits: 32, Signed: true},
+				{ID: 1, Class: machine.GPR64, Bits: 32, Signed: true},
+			},
+		}
+		return &asmEmitter{
+			fn:    fn,
+			color: map[int]int{0: RegR8, 1: RegR9},
+			abi:   newX64ABI(core.X86_64Windows()),
+			frame: &x64Frame{saveOffsets: map[int]int64{}, allocaOffsets: map[*machine.Instr]int64{}},
+		}
+	}
+	in := &machine.Instr{
+		Op: machine.OpAndImm, Dst: 0, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+		Args: []machine.Operand{machine.Reg(1), machine.Imm(7)},
+	}
+	e := newEmitter()
+	if err := e.emitInstr(in); err != nil {
+		t.Fatal(err)
+	}
+	asm := e.b.String()
+	if !strings.Contains(asm, "and r8d, 7") || strings.Contains(asm, "movsxd") {
+		t.Fatalf("non-negative mask should not sign-extend:\n%s", asm)
+	}
+	// A mask with bit 31 set can still yield a negative i32, so the canonical
+	// signed representation requires movsxd.
+	in.Args[1] = machine.Imm(-2147483648)
+	e = newEmitter()
+	if err := e.emitInstr(in); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(e.b.String(), "movsxd r8, r8d") {
+		t.Fatalf("mask with bit 31 set must keep movsxd:\n%s", e.b.String())
+	}
+}
+
 func TestEmitX64CommutativeBinaryAliasesSecondSource(t *testing.T) {
 	fn := &machine.Function{
 		Name: "f",
