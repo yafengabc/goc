@@ -516,6 +516,78 @@ func TestABIInteropWin64(t *testing.T) {
 	}
 }
 
+// abiX64MIRSourceC is compiled through x64 MachineIR to an AT&T object. It
+// covers Win64 incoming register/stack arguments, a read of a public global,
+// callee-saved preservation under register pressure, and an outgoing 5-argument
+// call (shadow space + one stack argument).
+const abiX64MIRSourceC = `
+int g = 5;
+int ext_mix(int a, int b, int c, int d, int e);
+
+int mir_args(int a, int b, int c, int d, int e, int f) {
+    int x1 = a + b;
+    int x2 = c + d;
+    int x3 = e + f;
+    int y1 = a * c;
+    int y2 = b * d;
+    int y3 = e * f;
+    return x1 + x2 + x3 + y1 + y2 + y3 + g;
+}
+
+int mir_through(int x) {
+    return ext_mix(x, x + 1, x + 2, x + 3, x + 4) + g;
+}
+`
+
+const abiX64MIRMainC = `
+extern int g;
+int mir_args(int a, int b, int c, int d, int e, int f);
+int mir_through(int x);
+
+int ext_mix(int a, int b, int c, int d, int e) {
+    return a + 2 * b + 3 * c + 4 * d + 5 * e;
+}
+
+int main(void) {
+    g = 7;
+    int a = mir_args(1, 2, 3, 4, 5, 6);
+    int b = mir_through(2);
+    return (a + b) & 0xff;
+}
+`
+
+func TestABIInteropX64MIR(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Win64 COFF ABI interop test is Windows-only")
+	}
+	for _, tc := range []externalToolchain{
+		findExternalTool(t, "GOC_CLANG", "clang"),
+		findExternalTool(t, "GOC_GCC", "gcc"),
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			mirSrc := writeTestSource(t, dir, "mir_abi.c", abiX64MIRSourceC)
+			mirObj := filepath.Join(dir, "mir_abi.o")
+			cfg, _ := parseArgs([]string{"-emit-x64-obj", "-x64-syntax=att", "-o", mirObj, mirSrc})
+			if cfg.x64SyntaxErr != "" {
+				t.Fatal(cfg.x64SyntaxErr)
+			}
+			if _, err := buildProgram(cfg, false); err != nil {
+				t.Fatalf("x64 MIR object: %v", err)
+			}
+			extObj := compileExternalObject(t, tc, dir, "mir_abi_main", abiX64MIRMainC, "-O1")
+			exe := filepath.Join(dir, "mir_abi.exe")
+			cmd := exec.Command(tc.path, extObj, mirObj, "-o", exe)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("%s link failed: %v\n%s", tc.name, err, out)
+			}
+			// mir_args(1..6) = 62 + g(7) = 69; mir_through(2) = 70 + 7 = 77.
+			expectExit(t, dir, exe, (69+77)&0xff)
+		})
+	}
+}
+
 func TestABIInteropCoreX64ScalarSubset(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Win64 COFF ABI interop test is Windows-only")
