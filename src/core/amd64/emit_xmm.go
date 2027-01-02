@@ -61,12 +61,10 @@ func x64AllocSpecs(layout *core.TargetInfo) []machine.RegAllocSpec {
 // callee-saved register saves and reduce or remove frame setup.
 func x64AllocSpecsFor(fn *machine.Function, layout *core.TargetInfo) []machine.RegAllocSpec {
 	specs := x64AllocSpecs(layout)
-	if !x64LeafAllowsExtraGPR(fn) {
-		return specs
-	}
+	palette := x64PaletteFor(fn)
 	for i := range specs {
 		if specs[i].Class == machine.GPR64 {
-			specs[i].Palette = x64LeafPalette()
+			specs[i].Palette = palette
 		}
 	}
 	return specs

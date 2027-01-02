@@ -90,21 +90,19 @@ func x64Palette() []int {
 	return []int{RegR8, RegR9, RegRSI, RegRDI, RegRBX, RegRBP, RegR12, RegR13, RegR14, RegR15}
 }
 
-// x64LeafPalette adds the caller-saved fixed ABI registers RAX/RCX/RDX for
-// leaf functions whose instructions cannot implicitly clobber them (no calls,
-// div/rem, variable shifts, alloca, va_start, variadic prologue, or inline
-// asm). Keeping these registers out of the normal palette avoids extending
-// live ranges across calls and implicit-def instructions; in a safe leaf they
-// remove callee-saved spills and frame setup entirely.
-func x64LeafPalette() []int {
-	return []int{RegR8, RegR9, RegRAX, RegRCX, RegRDX, RegRSI, RegRDI, RegRBX, RegRBP, RegR12, RegR13, RegR14, RegR15}
-}
-
-// x64LeafAllowsExtraGPR reports whether fn can allocate RAX/RCX/RDX safely.
-func x64LeafAllowsExtraGPR(fn *machine.Function) bool {
-	if fn == nil || fn.Variadic {
-		return false
+// x64PaletteFor returns the per-function allocatable GPR palette. The base
+// palette keeps RAX/RCX/RDX out so live ranges never cross calls or implicit
+// clobber instructions. A function whose instructions cannot clobber a given
+// register may add it ahead of callee-saved registers:
+//   - RAX: no call/div/rem/alloca/va_start/varargs/inline asm
+//   - RCX: no call/variable shift/va_start/varargs/inline asm
+//   - RDX: no call/div/rem/va_start/varargs/inline asm
+func x64PaletteFor(fn *machine.Function) []int {
+	base := x64Palette()
+	if fn == nil {
+		return base
 	}
+	noRAX, noRCX, noRDX := fn.Variadic, fn.Variadic, fn.Variadic
 	for _, b := range fn.Blocks {
 		if b == nil {
 			continue
@@ -114,14 +112,40 @@ func x64LeafAllowsExtraGPR(fn *machine.Function) bool {
 				continue
 			}
 			switch in.Op {
-			case machine.OpCall, machine.OpDiv, machine.OpRem,
-				machine.OpShl, machine.OpShr, machine.OpSar,
-				machine.OpAlloca, machine.OpVaStart, OpX64InlineAsm:
-				return false
+			case machine.OpCall, machine.OpVaStart, OpX64InlineAsm:
+				noRAX, noRCX, noRDX = true, true, true
+			case machine.OpDiv, machine.OpRem:
+				noRAX, noRDX = true, true
+			case machine.OpAlloca:
+				noRAX = true
+			case machine.OpShl, machine.OpShr, machine.OpSar:
+				noRCX = true
 			}
 		}
 	}
-	return true
+	extra := make([]int, 0, 3)
+	if !noRAX {
+		extra = append(extra, RegRAX)
+	}
+	if !noRCX {
+		extra = append(extra, RegRCX)
+	}
+	if !noRDX {
+		extra = append(extra, RegRDX)
+	}
+	if len(extra) == 0 {
+		return base
+	}
+	pal := make([]int, 0, len(base)+len(extra))
+	pal = append(pal, RegR8, RegR9)
+	pal = append(pal, extra...)
+	for _, r := range base {
+		if r == RegR8 || r == RegR9 {
+			continue
+		}
+		pal = append(pal, r)
+	}
+	return pal
 }
 
 // x64AllocSpec builds the shared machine.RegAllocSpec for the GPR64 subset of

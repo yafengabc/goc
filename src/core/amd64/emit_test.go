@@ -580,6 +580,63 @@ func TestX64DropUnusedSignExtendBeforeLow32Consumer(t *testing.T) {
 	}
 }
 
+func TestX64DropUnusedSignExtendFromLoad(t *testing.T) {
+	fn := &machine.Function{Name: "load", Entry: 0}
+	fn.VRegs = []*machine.VReg{
+		{ID: 0, Class: machine.GPR64, Bits: 64},
+		{ID: 1, Class: machine.GPR64, Bits: 32, Signed: true},
+		{ID: 2, Class: machine.GPR64, Bits: 32, Signed: true},
+	}
+	b := fn.NewBlock("b0")
+	ld := &machine.Instr{
+		Op: machine.OpLoad, Dst: 1, Width: 32, Signed: true,
+		Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+		Args: []machine.Operand{machine.Reg(0)},
+	}
+	b.Instrs = []*machine.Instr{
+		ld,
+		{Op: machine.OpCmp, Dst: 2, Cond: machine.CondLt, Width: 32,
+			Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+			Args: []machine.Operand{machine.Reg(1), machine.Reg(1)}},
+		{Op: machine.OpRet, Dst: -1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+			Args: []machine.Operand{machine.Reg(2)}},
+	}
+	if got := x64DropUnusedSignExtend(fn); got != 1 {
+		t.Fatalf("changes = %d, want 1", got)
+	}
+	if ld.Signed || fn.VRegs[1].Signed {
+		t.Fatal("32-bit signed load used only by a 32-bit compare should drop sign extension")
+	}
+	// A narrow signed load changes the low 32-bit pattern, so it must stay
+	// sign-extending even when consumers compare only 32 bits.
+	fn2 := &machine.Function{Name: "load8", Entry: 0}
+	fn2.VRegs = []*machine.VReg{
+		{ID: 0, Class: machine.GPR64, Bits: 64},
+		{ID: 1, Class: machine.GPR64, Bits: 32, Signed: true},
+		{ID: 2, Class: machine.GPR64, Bits: 32, Signed: true},
+	}
+	b2 := fn2.NewBlock("b0")
+	ld8 := &machine.Instr{
+		Op: machine.OpLoad, Dst: 1, Width: 8, Signed: true,
+		Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+		Args: []machine.Operand{machine.Reg(0)},
+	}
+	b2.Instrs = []*machine.Instr{
+		ld8,
+		{Op: machine.OpCmp, Dst: 2, Cond: machine.CondLt, Width: 32,
+			Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+			Args: []machine.Operand{machine.Reg(1), machine.Reg(1)}},
+		{Op: machine.OpRet, Dst: -1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+			Args: []machine.Operand{machine.Reg(2)}},
+	}
+	if got := x64DropUnusedSignExtend(fn2); got != 0 {
+		t.Fatalf("narrow load changes = %d, want 0", got)
+	}
+	if !ld8.Signed {
+		t.Fatal("narrow signed load must keep sign extension")
+	}
+}
+
 func TestX64DropUnusedSignExtendThroughPhi(t *testing.T) {
 	fn := &machine.Function{Name: "loop", Entry: 0}
 	for i := 0; i < 3; i++ {
@@ -609,14 +666,25 @@ func TestX64DropUnusedSignExtendThroughPhi(t *testing.T) {
 }
 
 func TestX64LeafAllowsExtraGPR(t *testing.T) {
+	has := func(pal []int, want int) bool {
+		for _, r := range pal {
+			if r == want {
+				return true
+			}
+		}
+		return false
+	}
 	leaf := &machine.Function{Name: "leaf", Entry: 0}
 	b := leaf.NewBlock("b0")
 	b.Instrs = []*machine.Instr{{
 		Op: machine.OpAddImm, Dst: 0, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
 		Args: []machine.Operand{machine.Reg(1), machine.Imm(1)},
 	}}
-	if !x64LeafAllowsExtraGPR(leaf) {
-		t.Fatal("simple leaf function should allow RAX/RCX/RDX")
+	pal := x64PaletteFor(leaf)
+	for _, r := range []int{RegRAX, RegRCX, RegRDX} {
+		if !has(pal, r) {
+			t.Fatalf("simple leaf palette missing r%d: %v", r, pal)
+		}
 	}
 	specs := x64AllocSpecsFor(leaf, core.X86_64Windows())
 	hasExtra := false
@@ -633,20 +701,40 @@ func TestX64LeafAllowsExtraGPR(t *testing.T) {
 	if !hasExtra {
 		t.Fatal("leaf allocation specs do not include RAX")
 	}
-	if x64LeafAllowsExtraGPR(&machine.Function{Name: "var", Variadic: true}) {
-		t.Fatal("variadic function must not allow extra caller-saved GPRs")
+	varPal := x64PaletteFor(&machine.Function{Name: "var", Variadic: true})
+	for _, r := range []int{RegRAX, RegRCX, RegRDX} {
+		if has(varPal, r) {
+			t.Fatalf("variadic palette unexpectedly includes r%d", r)
+		}
 	}
-	disallowed := []machine.Op{
-		machine.OpCall, machine.OpDiv, machine.OpRem,
-		machine.OpShl, machine.OpShr, machine.OpSar,
-		machine.OpAlloca, machine.OpVaStart, OpX64InlineAsm,
-	}
-	for _, op := range disallowed {
-		fn := &machine.Function{Name: "bad", Entry: 0}
+	oneOp := func(op machine.Op) []int {
+		fn := &machine.Function{Name: "f", Entry: 0}
 		blk := fn.NewBlock("b0")
 		blk.Instrs = []*machine.Instr{{Op: op, Dst: -1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1}}
-		if x64LeafAllowsExtraGPR(fn) {
-			t.Fatalf("%s must disable extra leaf caller-saved GPRs", op)
+		return x64PaletteFor(fn)
+	}
+	for _, op := range []machine.Op{machine.OpCall, machine.OpVaStart, OpX64InlineAsm} {
+		p := oneOp(op)
+		for _, r := range []int{RegRAX, RegRCX, RegRDX} {
+			if has(p, r) {
+				t.Fatalf("%s palette unexpectedly includes r%d", op, r)
+			}
+		}
+	}
+	for _, op := range []machine.Op{machine.OpDiv, machine.OpRem} {
+		p := oneOp(op)
+		if has(p, RegRAX) || has(p, RegRDX) || !has(p, RegRCX) {
+			t.Fatalf("%s palette = %v, want RCX only extra", op, p)
+		}
+	}
+	p := oneOp(machine.OpAlloca)
+	if has(p, RegRAX) || !has(p, RegRCX) || !has(p, RegRDX) {
+		t.Fatalf("alloca palette = %v, want RCX/RDX extra", p)
+	}
+	for _, op := range []machine.Op{machine.OpShl, machine.OpShr, machine.OpSar} {
+		p = oneOp(op)
+		if !has(p, RegRAX) || has(p, RegRCX) || !has(p, RegRDX) {
+			t.Fatalf("%s palette = %v, want RAX/RDX extra", op, p)
 		}
 	}
 }

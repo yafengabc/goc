@@ -225,7 +225,23 @@ func x64DropUnusedSignExtend(fn *machine.Function) int {
 			continue
 		}
 		vr := fn.VRegs[v]
-		if vr.Bits != 32 || !vr.Signed || !x64SignExtendProducer(def.Op) || !low32[v] {
+		if !low32[v] {
+			continue
+		}
+		// A signed 32-bit load only differs from a zero-extended load in its
+		// upper 32 bits; if every consumer only reads the low 32 bits, a plain
+		// 32-bit mov (zero-extending) is sufficient and shorter. Narrower
+		// signed loads are excluded because sign extension also changes the
+		// low 32-bit value pattern.
+		if def.Op == machine.OpLoad {
+			if def.Width == 32 && def.Signed {
+				def.Signed = false
+				vr.Signed = false
+				changes++
+			}
+			continue
+		}
+		if vr.Bits != 32 || !vr.Signed || !x64SignExtendProducer(def.Op) {
 			continue
 		}
 		vr.Signed = false

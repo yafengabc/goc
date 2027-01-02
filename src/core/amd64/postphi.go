@@ -368,11 +368,8 @@ func x64CoalescePhiCopies(fn *machine.Function, color map[int]int) int {
 		params[p] = true
 	}
 	// Coalescing may target any register the function's allocation palette
-	// can assign. Leaf functions allow RAX/RCX/RDX as well as the base GPR set.
-	allowedPalette := x64Palette()
-	if x64LeafAllowsExtraGPR(fn) {
-		allowedPalette = x64LeafPalette()
-	}
+	// can assign, including conditionally available caller-saved GPRs.
+	allowedPalette := x64PaletteFor(fn)
 	inPalette := func(r int) bool {
 		for _, p := range allowedPalette {
 			if p == r {
