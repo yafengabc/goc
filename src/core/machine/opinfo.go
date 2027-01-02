@@ -254,6 +254,7 @@ func buildGenericOpTable() *OpTable {
 	un(OpLi, "li")
 	un(OpLa, "la")
 	t.Register(OpAlloca, mustInfo("alloca", 0, true, false, false, false))
+	t.Register(OpVaStart, mustInfo("va_start", 0, true, false, false, false))
 	un(OpTrunc, "trunc")
 	un(OpZExt, "zext")
 	un(OpSExt, "sext")

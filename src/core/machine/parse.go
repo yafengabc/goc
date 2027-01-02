@@ -638,6 +638,18 @@ func parseInstr(fn *Function, line string, wordBits int, ops *OpTable) (*Instr, 
 				return nil, fmt.Errorf("unknown alloca field %q", k)
 			}
 		}
+	case OpVaStart:
+		for _, fld := range strings.Fields(argStr) {
+			k, v, ok := strings.Cut(fld, "=")
+			if !ok || k != "words" {
+				return nil, fmt.Errorf("bad va_start field %q", fld)
+			}
+			n, err := strconv.ParseInt(v, 0, 64)
+			if err != nil || n < 0 {
+				return nil, fmt.Errorf("bad va_start words %q", v)
+			}
+			in.Size = n
+		}
 	case OpRet:
 		if argStr != "" {
 			ops, err := parseOperands(fn, wordBits, argStr)

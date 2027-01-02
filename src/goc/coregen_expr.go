@@ -2302,6 +2302,59 @@ func (fg *funcGen) evalVaCopy(x *frontend.Call) (*core.Value, *frontend.Type, er
 	return fg.b.ConstInt(0, core.I32), frontend.IntType(), nil
 }
 
+// evalVaArg32 lowers va_arg for 32-bit targets. The va_list cursor points
+// directly at the callee's contiguous a0..a7 save area followed by incoming
+// stack arguments, using 4-byte slots (8-byte for 64-bit integer values).
+func (fg *funcGen) evalVaArg32(apAddr, cursor *core.Value, ct *core.Type, ft *frontend.Type) (*core.Value, *frontend.Type, error) {
+	if isAggregateFrontendType(ft) {
+		return nil, nil, fmt.Errorf("va_arg of aggregate type %s is not implemented on 32-bit targets yet", typeName(ft))
+	}
+	if ct.IsFloat() {
+		return nil, nil, fmt.Errorf("va_arg of floating type %s is not implemented on 32-bit targets yet", ct)
+	}
+	var loadT *core.Type
+	step := int64(4)
+	if ct.IsInt() && ct.Bits == 64 {
+		loadT = core.I64
+		step = 8
+	} else {
+		loadT = core.I32
+	}
+	slotPtr := fg.b.BitCast(cursor, core.PtrTo(loadT))
+	raw := fg.b.Load(slotPtr, 0, false)
+	idxT := fg.cg.ptrIndexCoreType()
+	next := fg.b.GEP(cursor, fg.b.ConstInt(step, idxT))
+	if raw == nil || next == nil {
+		return nil, nil, fg.b.Err()
+	}
+	fg.b.Store(apAddr, next, 0, false)
+	var val *core.Value
+	switch {
+	case ct.IsPtr():
+		val = fg.b.IntToPtr(raw, ct)
+	case ct.IsInt():
+		if ct.Bits == 64 {
+			if raw.Type.Equal(ct) {
+				val = raw
+			} else {
+				val = fg.b.BitCast(raw, ct)
+			}
+		} else if ct.Bits < 32 {
+			val = fg.b.Trunc(raw, ct)
+		} else if raw.Type.Equal(ct) {
+			val = raw
+		} else {
+			val = fg.b.BitCast(raw, ct)
+		}
+	default:
+		return nil, nil, fmt.Errorf("va_arg of core type %s is not implemented on 32-bit targets", ct)
+	}
+	if val == nil {
+		return nil, nil, fg.b.Err()
+	}
+	return val, ft, nil
+}
+
 // evalVaArg lowers va_arg(ap, T) using the flat 8-byte argument-slot cursor:
 // load the cursor from the va_list lvalue, read one 8-byte slot, advance the
 // cursor by 8, store it back, and reinterpret the raw bits as T.
@@ -2323,6 +2376,9 @@ func (fg *funcGen) evalVaArg(x *frontend.VaArgExpr) (*core.Value, *frontend.Type
 	cursor := fg.b.Load(apAddr, 0, false)
 	if cursor == nil {
 		return nil, nil, fg.b.Err()
+	}
+	if fg.cg.ti != nil && fg.cg.ti.PointerBits == 32 {
+		return fg.evalVaArg32(apAddr, cursor, ct, x.Typ)
 	}
 	slotPtr := fg.b.BitCast(cursor, core.PtrTo(core.I64))
 	raw := fg.b.Load(slotPtr, 0, false)

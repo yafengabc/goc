@@ -95,6 +95,18 @@ func verifyFrame(fn *machine.Function, fr *rvFrame) error {
 	if len(fr.saveOffsets) != len(fr.savedRegs) {
 		return fmt.Errorf("frame has %d save offsets for %d saved registers", len(fr.saveOffsets), len(fr.savedRegs))
 	}
+	if fr.hasVaArea {
+		if fr.vaOffset < 0 || fr.vaOffset%4 != 0 || fr.vaOffset+32 > fr.size {
+			return fmt.Errorf("variadic save area offset %d size 32 out of frame size %d", fr.vaOffset, fr.size)
+		}
+		occupied = append(occupied, interval{fr.vaOffset, fr.vaOffset + 32, "variadic save area"})
+	}
+	if fn.Variadic && !fr.hasVaArea {
+		return fmt.Errorf("variadic function has no register save area")
+	}
+	if !fn.Variadic && fr.hasVaArea {
+		return fmt.Errorf("non-variadic function has a variadic save area")
+	}
 	for i, s := range fn.Slots {
 		if s == nil {
 			return fmt.Errorf("nil stack slot %d", i)

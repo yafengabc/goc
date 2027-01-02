@@ -149,6 +149,7 @@ const (
 	OpLi
 	OpLa
 	OpAlloca
+	OpVaStart
 	OpTrunc
 	OpZExt
 	OpSExt
@@ -198,7 +199,7 @@ const (
 )
 
 var opNames = [...]string{
-	OpNop: "nop", OpMv: "mv", OpLi: "li", OpLa: "la", OpAlloca: "alloca",
+	OpNop: "nop", OpMv: "mv", OpLi: "li", OpLa: "la", OpAlloca: "alloca", OpVaStart: "va_start",
 	OpTrunc: "trunc", OpZExt: "zext", OpSExt: "sext", OpBitCast: "bitcast",
 	OpAdd: "add", OpSub: "sub", OpMul: "mul", OpMulhu: "mulhu", OpDiv: "div", OpRem: "rem",
 	OpAnd: "and", OpOr: "or", OpXor: "xor", OpShl: "shl", OpShr: "shr",
@@ -490,6 +491,8 @@ func (in *Instr) stringWithOps(ops *OpTable) string {
 		}
 	case OpAlloca:
 		fmt.Fprintf(&b, " size=%d align=%d", in.Size, in.Align)
+	case OpVaStart:
+		fmt.Fprintf(&b, " words=%d", in.Size)
 	case OpCmp:
 		fmt.Fprintf(&b, ".%s", in.Cond)
 		if len(in.Args) > 0 {

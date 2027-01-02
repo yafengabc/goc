@@ -25,6 +25,8 @@ type rvFrame struct {
 	savedRegs     []int
 	saveOffsets   map[int]int64
 	allocaOffsets map[*machine.Instr]int64
+	hasVaArea     bool
+	vaOffset      int64 // 32-byte a0..a7 save area for variadic functions
 }
 
 func layoutFrame(fn *machine.Function, color map[int]int) (*rvFrame, error) {
@@ -109,6 +111,16 @@ func layoutFrame(fn *machine.Function, color map[int]int) (*rvFrame, error) {
 	for _, r := range fr.savedRegs {
 		fr.saveOffsets[r] = cursor
 		cursor += 4
+	}
+	if fn.Variadic {
+		// Place the register save area at the top of the frame, directly
+		// below the incoming stack argument area (which starts at frame.size).
+		// This makes the 8 saved registers and incoming stack arguments
+		// contiguous for the va_list cursor.
+		cursor = alignUp(cursor, 16)
+		fr.vaOffset = cursor
+		fr.hasVaArea = true
+		cursor += 32
 	}
 	fr.size = alignUp(cursor, 16)
 	return fr, nil
@@ -366,6 +378,15 @@ func (e *asmEmitter) emitPrologue(fn *machine.Function, paramColors []int) error
 			return err
 		}
 	}
+	if e.frame.hasVaArea {
+		// Save all eight argument registers before spilled-parameter stores or
+		// parallel parameter moves can overwrite them.
+		for i := 0; i < 8; i++ {
+			if err := e.emitMemStore("sw", spOff(e.frame.vaOffset+int64(i)*4), machine.Phys(RegA0+i)); err != nil {
+				return err
+			}
+		}
+	}
 	return e.emitParams(fn, paramColors)
 }
 
@@ -598,6 +619,23 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		off, ok := e.frame.allocaOffsets[in]
 		if !ok {
 			return fmt.Errorf("alloca has no frame slot")
+		}
+		e.emitAddImm(d, RegSP, off)
+		return nil
+	case machine.OpVaStart:
+		d, err := e.dstOf(in)
+		if err != nil {
+			return err
+		}
+		if !e.frame.hasVaArea {
+			return fmt.Errorf("va_start in a function without a variadic save area")
+		}
+		fixedWords := in.Size
+		var off int64
+		if fixedWords <= 8 {
+			off = e.frame.vaOffset + fixedWords*4
+		} else {
+			off = e.frame.size + (fixedWords-8)*4
 		}
 		e.emitAddImm(d, RegSP, off)
 		return nil

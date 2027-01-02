@@ -220,6 +220,39 @@ int main(void) {
 	}
 }
 
+func TestCoreRiscvAsmRunVariadicDefinitions(t *testing.T) {
+	src := `
+typedef char *va_list;
+int sum(int n, ...) {
+    va_list ap;
+    int i;
+    int s;
+    s = 0;
+    va_start(ap, n);
+    for (i = 0; i < n; i++) s = s + va_arg(ap, int);
+    va_end(ap);
+    return s;
+}
+long long sum64(int n, ...) {
+    va_list ap;
+    int i;
+    long long s;
+    s = 0;
+    va_start(ap, n);
+    for (i = 0; i < n; i++) s = s + va_arg(ap, long long);
+    va_end(ap);
+    return s;
+}
+int main(void) {
+    long long q;
+    q = sum64(6, 1LL, 2LL, 3LL, 4LL, 5LL, 6LL);
+    return sum(10, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10) + (int)q;
+}`
+	if got := runRiscvCoreSrc(t, src); got != 76 {
+		t.Fatalf("rv32 variadic program returned %d, want 76", got)
+	}
+}
+
 func TestCoreRiscvAsmRunI64ComparesAndVariableShifts(t *testing.T) {
 	src := `
 long long va;
