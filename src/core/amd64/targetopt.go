@@ -20,6 +20,7 @@ func x64TargetOpt(fn *machine.Function) int {
 		changed += x64FoldCompareImm(fn)
 		changed += x64FoldMulImm(fn)
 		changed += x64FoldStoreImm(fn)
+		changed += x64FoldLoadCmpBranch(fn)
 		changed += x64FoldRedundantExtend(fn)
 		changed += x64FoldShlAdd(fn)
 		changed += x64FoldCompareChain(fn)
@@ -246,6 +247,118 @@ func x64FoldLeaIntoMem(fn *machine.Function) int {
 		}
 	}
 	x64RemoveInstrs(fn, removed)
+	return changes
+}
+
+func x64SwapCond(c machine.Cond) (machine.Cond, bool) {
+	switch c {
+	case machine.CondEq:
+		return machine.CondEq, true
+	case machine.CondNe:
+		return machine.CondNe, true
+	case machine.CondLt:
+		return machine.CondGt, true
+	case machine.CondLe:
+		return machine.CondGe, true
+	case machine.CondGt:
+		return machine.CondLt, true
+	case machine.CondGe:
+		return machine.CondLe, true
+	case machine.CondLtu:
+		return machine.CondGtu, true
+	case machine.CondLeu:
+		return machine.CondGeu, true
+	case machine.CondGtu:
+		return machine.CondLtu, true
+	case machine.CondGeu:
+		return machine.CondLeu, true
+	}
+	return 0, false
+}
+
+// x64FoldLoadCmpBranch folds the adjacent tail pattern
+//
+//	v = load.w addr
+//	c = cmp cond v, other
+//	condbr c, T, F
+//
+// into OpX64CmpLoadJcc (cmp other, [addr]; jcc T/F), when v and c are
+// single-use and load width equals compare width (32 or 64). If the load is
+// the left compare operand, the condition is mirrored so the register stays
+// the LHS of x86 cmp and the memory operand is the RHS.
+func x64FoldLoadCmpBranch(fn *machine.Function) int {
+	uses, _ := x64UseInfo(fn)
+	changes := 0
+	for bi := 0; bi < len(fn.Blocks); bi++ {
+		b := fn.Blocks[bi]
+		if b == nil || len(b.Instrs) < 3 {
+			continue
+		}
+		n := len(b.Instrs)
+		ld, cmp, br := b.Instrs[n-3], b.Instrs[n-2], b.Instrs[n-1]
+		if ld == nil || cmp == nil || br == nil {
+			continue
+		}
+		if ld.Op != machine.OpLoad || ld.Dst < 0 || (ld.Width != 32 && ld.Width != 64) {
+			continue
+		}
+		if len(ld.Args) != 1 {
+			continue
+		}
+		addr := ld.Args[0]
+		switch addr.Kind {
+		case machine.OpndPhys, machine.OpndReg, machine.OpndSlot, machine.OpndSym:
+		default:
+			continue
+		}
+		if cmp.Op != machine.OpCmp || cmp.Dst < 0 || len(cmp.Args) != 2 || cmp.Width != ld.Width {
+			continue
+		}
+		if br.Op != machine.OpCondBr || len(br.Args) != 1 || br.Args[0].Kind != machine.OpndReg ||
+			br.Args[0].Reg != cmp.Dst || br.Args[0].Offset != 0 {
+			continue
+		}
+		if uses[ld.Dst] != 1 || uses[cmp.Dst] != 1 {
+			continue
+		}
+		var other machine.Operand
+		swapped := false
+		if cmp.Args[0].Kind == machine.OpndReg && cmp.Args[0].Reg == ld.Dst && cmp.Args[0].Offset == 0 {
+			other = cmp.Args[1]
+			swapped = true
+		} else if cmp.Args[1].Kind == machine.OpndReg && cmp.Args[1].Reg == ld.Dst && cmp.Args[1].Offset == 0 {
+			other = cmp.Args[0]
+			swapped = false
+		} else {
+			continue
+		}
+		if other.Kind == machine.OpndReg {
+			if other.Offset != 0 || other.Reg < 0 || other.Reg >= len(fn.VRegs) ||
+				fn.VRegs[other.Reg] == nil || fn.VRegs[other.Reg].Class != machine.GPR64 {
+				continue
+			}
+		} else if other.Kind != machine.OpndPhys {
+			continue
+		}
+		cond := cmp.Cond
+		if swapped {
+			var ok bool
+			cond, ok = x64SwapCond(cond)
+			if !ok {
+				continue
+			}
+		}
+		nb := &machine.Instr{
+			Op: OpX64CmpLoadJcc, Dst: -1, Cond: cond, Width: ld.Width,
+			Slot: -1, Target: -1, True: br.True, False: br.False, Default: -1,
+			Args: []machine.Operand{other, addr}, Loc: br.Loc,
+		}
+		if !nb.Loc.IsValid() {
+			nb.Loc = cmp.Loc
+		}
+		b.Instrs = append(b.Instrs[:n-3], nb)
+		changes++
+	}
 	return changes
 }
 

@@ -20,6 +20,8 @@ const (
 	OpX64Jcc
 	// OpX64BitTestBranch branches on a bit test (bt mask, index -> CF).
 	OpX64BitTestBranch
+	// OpX64CmpLoadJcc compares a register against a memory operand and branches.
+	OpX64CmpLoadJcc
 	// OpX64Lea computes an effective address (base + index*scale + disp or
 	// RIP-relative) into a GPR.
 	OpX64Lea
@@ -132,7 +134,7 @@ type X64OpConstraints struct {
 // X64PrivateOps returns the x64-private opcodes in registration order.
 func X64PrivateOps() []machine.Op {
 	return []machine.Op{
-		OpX64CmpJcc, OpX64Cmp, OpX64Jcc, OpX64BitTestBranch, OpX64Lea, OpX64LeaIdx,
+		OpX64CmpJcc, OpX64Cmp, OpX64Jcc, OpX64BitTestBranch, OpX64CmpLoadJcc, OpX64Lea, OpX64LeaIdx,
 		OpX64FAdd, OpX64FSub, OpX64FMul, OpX64FDiv, OpX64FCmp,
 		OpX64FExt, OpX64FTrunc, OpX64IntToFP, OpX64FPToInt, OpX64FConst,
 		OpX64InlineAsm,
@@ -256,6 +258,12 @@ func init() {
 		Operands: []X64OperandConstraint{regConstraint("mask"), regConstraint("index")},
 		FlagsDef: true, FlagsUse: true,
 	}
+	x64Constraints[OpX64CmpLoadJcc] = X64OpConstraints{
+		Op: OpX64CmpLoadJcc, Name: "x64cmploadjcc",
+		Operands: []X64OperandConstraint{gprOrImm("lhs", 32), gprMemConstraint("addr")},
+		FlagsDef: true, FlagsUse: true,
+		AddressModes: x64MemModes,
+	}
 	x64Constraints[OpX64CmpJcc] = X64OpConstraints{
 		Op: OpX64CmpJcc, Name: "x64cmpjcc",
 		Operands:   []X64OperandConstraint{gprOrImm("lhs", 32), gprOrImm("rhs", 32)},
@@ -350,6 +358,7 @@ func registerX64PrivateOps(ti *machine.TargetInfo) {
 	ti.Ops.Register(OpX64Cmp, machine.OpInfo{Name: "x64cmp", NArgs: 2})
 	ti.Ops.Register(OpX64Jcc, machine.OpInfo{Name: "x64jcc", NArgs: 0, Terminator: true})
 	ti.Ops.Register(OpX64BitTestBranch, machine.OpInfo{Name: "x64btjcc", NArgs: 2, Terminator: true})
+	ti.Ops.Register(OpX64CmpLoadJcc, machine.OpInfo{Name: "x64cmploadjcc", NArgs: 2, Terminator: true})
 	ti.Ops.Register(OpX64Lea, machine.OpInfo{Name: "x64lea", NArgs: 1, HasResult: true, Pure: true, Movable: true})
 	ti.Ops.Register(OpX64LeaIdx, machine.OpInfo{Name: "x64leaidx", NArgs: 4, HasResult: true, Pure: true, Movable: true})
 	for op, name := range map[machine.Op]string{

@@ -1463,6 +1463,38 @@ func (e *asmEmitter) emitBitTestBranch(in *machine.Instr) error {
 	return nil
 }
 
+// emitCmpLoadJcc emits `cmp reg, [mem]` followed by the conditional branch.
+// The load width equals the compare width (32 or 64), so no extension is
+// needed and the memory read stays in the flag-setting instruction.
+func (e *asmEmitter) emitCmpLoadJcc(in *machine.Instr) error {
+	if len(in.Args) != 2 {
+		return fmt.Errorf("x64cmploadjcc needs 2 operands")
+	}
+	cc, ok := condCC[in.Cond]
+	if !ok {
+		return fmt.Errorf("unsupported condition %s", in.Cond)
+	}
+	lhs, err := e.regOf(in.Args[0])
+	if err != nil {
+		return err
+	}
+	mem, err := e.memOperand(in.Args[1])
+	if err != nil {
+		return err
+	}
+	width := in.Width
+	if width != 32 && width != 64 {
+		return fmt.Errorf("x64cmploadjcc bad width %d", width)
+	}
+	reg := regName
+	if width == 32 {
+		reg = reg32Name
+	}
+	e.emitf("cmp %s, %s", reg(lhs), memWithWidth(mem, width))
+	e.emitJcc(in.True, in.False, cc.jcc)
+	return nil
+}
+
 func (e *asmEmitter) emitCmpJcc(in *machine.Instr) error {
 	cc, ok := condCC[in.Cond]
 	if !ok {
@@ -1956,6 +1988,8 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		return e.emitSysVVaStart(in, d)
 	case OpX64BitTestBranch:
 		return e.emitBitTestBranch(in)
+	case OpX64CmpLoadJcc:
+		return e.emitCmpLoadJcc(in)
 	case OpX64CmpJcc:
 		return e.emitCmpJcc(in)
 	case OpX64Cmp:

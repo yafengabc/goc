@@ -404,6 +404,39 @@ func TestEmitX64SharesReturnEpilogue(t *testing.T) {
 	mustContain(t, asm, "add rsp,", "jmp ")
 }
 
+func TestEmitX64FoldsLoadCompareBranch(t *testing.T) {
+	m := core.NewModule("loadcmp", core.X86_64Windows())
+	g := m.NewGlobal("g", core.ArrayOf(core.I32, 4), 4)
+	fn, err := m.NewFunction("f", core.FuncOf(core.I32, []*core.Type{core.I32}, false), []string{"key"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	base := b.GlobalAddr(g)
+	ptr := b.GEP(base, b.ConstInt(0, core.I32), b.ConstInt(2, core.I32))
+	val := b.Load(ptr, 4, false)
+	tb := fn.NewBlock("then")
+	eb := fn.NewBlock("else")
+	b.CondBr(b.ICmp(core.CmpSlt, val, fn.Params[0]), tb, eb)
+	b.SetBlock(tb)
+	b.Ret(b.ConstInt(1, core.I32))
+	b.SetBlock(eb)
+	b.Ret(b.ConstInt(0, core.I32))
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	asm := emitX64(t, m)
+	found := false
+	for _, ln := range strings.Split(asm, "\n") {
+		if strings.Contains(ln, "cmp ") && strings.Contains(ln, "dword [rip+g+8]") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("load-compare-branch was not folded into cmp reg, [mem]:\n%s", asm)
+	}
+}
+
 func TestEmitX64ShiftLeaMaskAndZeroTest(t *testing.T) {
 	m := core.NewModule("encpeep", core.X86_64Windows())
 	sh, err := m.NewFunction("sh", core.FuncOf(core.I32, []*core.Type{core.I32}, false), []string{"x"})
