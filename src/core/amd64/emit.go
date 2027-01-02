@@ -409,6 +409,21 @@ func (e *asmEmitter) emitBinary(in *machine.Instr, a, b machine.Operand, mnem st
 	if err != nil {
 		return err
 	}
+	bits, signed := e.dstWidthSigned(in)
+	if bits <= 32 {
+		if br == d {
+			e.emitf("mov %s, %s", reg32Name(scratch1), reg32Name(br))
+			br = scratch1
+		}
+		if ar != d {
+			e.emitf("mov %s, %s", reg32Name(d), reg32Name(ar))
+		}
+		e.emitf("%s %s, %s", mnem, reg32Name(d), reg32Name(br))
+		if signed {
+			e.emitf("movsxd %s, %s", regName(d), reg32Name(d))
+		}
+		return nil
+	}
 	if br == d {
 		e.emitf("mov %s, %s", regName(scratch1), regName(br))
 		br = scratch1
@@ -428,6 +443,60 @@ func (e *asmEmitter) emitImmBin(in *machine.Instr, a machine.Operand, imm int64,
 	ar, err := e.regOf(a)
 	if err != nil {
 		return err
+	}
+	bits, signed := e.dstWidthSigned(in)
+	if bits <= 32 {
+		if ar != d {
+			e.emitf("mov %s, %s", reg32Name(d), reg32Name(ar))
+		}
+		e.emitf("%s %s, %d", mnem, reg32Name(d), imm)
+		if signed {
+			e.emitf("movsxd %s, %s", regName(d), reg32Name(d))
+		}
+		return nil
+	}
+	if ar != d {
+		e.emitf("mov %s, %s", regName(d), regName(ar))
+	}
+	e.emitf("%s %s, %d", mnem, regName(d), imm)
+	return nil
+}
+
+func (e *asmEmitter) dstWidthSigned(in *machine.Instr) (int, bool) {
+	if in != nil && in.Dst >= 0 && in.Dst < len(e.fn.VRegs) && e.fn.VRegs[in.Dst] != nil {
+		v := e.fn.VRegs[in.Dst]
+		bits := v.Bits
+		if bits <= 0 {
+			bits = 64
+		}
+		return bits, v.Signed
+	}
+	return 64, false
+}
+
+// emitImmShift keeps 32-bit shifts inside the 32-bit register width and
+// restores the sign-extended 64-bit value representation for signed results.
+// Shifting the sign-extended 64-bit register directly sign-extends from bit 63
+// instead of bit 31, turning negative i32 bit-field extractions positive.
+func (e *asmEmitter) emitImmShift(in *machine.Instr, a machine.Operand, imm int64, mnem string) error {
+	d, err := e.dstOf(in)
+	if err != nil {
+		return err
+	}
+	ar, err := e.regOf(a)
+	if err != nil {
+		return err
+	}
+	bits, signed := e.dstWidthSigned(in)
+	if bits <= 32 {
+		if ar != d {
+			e.emitf("mov %s, %s", reg32Name(d), reg32Name(ar))
+		}
+		e.emitf("%s %s, %d", mnem, reg32Name(d), imm)
+		if signed {
+			e.emitf("movsxd %s, %s", regName(d), reg32Name(d))
+		}
+		return nil
 	}
 	if ar != d {
 		e.emitf("mov %s, %s", regName(d), regName(ar))
@@ -635,6 +704,44 @@ func (e *asmEmitter) emitParams(fn *machine.Function, paramColors []int) error {
 			return fmt.Errorf("load stack parameter %d: %w", i, err)
 		}
 	}
+	// 4. Normalize sub-64-bit integer parameters into the extended 64-bit
+	// representation used by the body (signed values sign-extended, unsigned
+	// values zero-extended). ABI callers may leave undefined upper bits in
+	// 32-bit registers or stack slots.
+	for i := range fn.Params {
+		if spilled(i) || i >= len(paramColors) || paramColors[i] < 0 {
+			continue
+		}
+		cls, bits := e.vregClass(fn.Params[i])
+		if cls == machine.FPR32 || cls == machine.FPR64 || bits <= 0 || bits >= 64 {
+			continue
+		}
+		signed := false
+		if fn.Params[i] >= 0 && fn.Params[i] < len(fn.VRegs) && fn.VRegs[fn.Params[i]] != nil {
+			signed = fn.VRegs[fn.Params[i]].Signed
+		}
+		r := paramColors[i]
+		switch {
+		case bits > 16:
+			if signed {
+				e.emitf("movsxd %s, %s", regName(r), reg32Name(r))
+			} else {
+				e.emitf("mov %s, %s", reg32Name(r), reg32Name(r))
+			}
+		case bits > 8:
+			if signed {
+				e.emitf("movsx %s, %s", regName(r), reg16Name(r))
+			} else {
+				e.emitf("movzx %s, %s", regName(r), reg16Name(r))
+			}
+		default:
+			if signed {
+				e.emitf("movsx %s, %s", regName(r), reg8Name(r))
+			} else {
+				e.emitf("movzx %s, %s", regName(r), reg8Name(r))
+			}
+		}
+	}
 	return nil
 }
 
@@ -679,6 +786,34 @@ func (e *asmEmitter) emitEpilogue(in *machine.Instr) error {
 	return nil
 }
 
+// slotArgInfo resolves a private spill-slot call operand to its memory operand
+// and the owner vreg's width/signedness so the emitter can load it with the
+// same extension convention as a register value.
+func (e *asmEmitter) slotArgInfo(op machine.Operand) (mem string, bits int, signed bool, err error) {
+	if op.Kind != machine.OpndSlot {
+		return "", 0, false, fmt.Errorf("not a stack slot operand: %s", op)
+	}
+	mem, err = e.memOperand(op)
+	if err != nil {
+		return "", 0, false, err
+	}
+	bits = 64
+	if e.fn != nil && op.Slot >= 0 && op.Slot < len(e.fn.Slots) && e.fn.Slots[op.Slot] != nil {
+		owner := e.fn.Slots[op.Slot].VReg
+		if owner >= 0 && owner < len(e.fn.VRegs) && e.fn.VRegs[owner] != nil {
+			v := e.fn.VRegs[owner]
+			if v.Bits > 0 {
+				bits = v.Bits
+			}
+			signed = v.Signed
+		}
+	}
+	if bits < 8 {
+		bits = 8
+	}
+	return mem, bits, signed, nil
+}
+
 func (e *asmEmitter) emitCall(in *machine.Instr) error {
 	args := in.Args
 	var targetOp machine.Operand
@@ -705,6 +840,19 @@ func (e *asmEmitter) emitCall(in *machine.Instr) error {
 		}
 		mem := regMem(RegRSP, loc.stack)
 		if loc.isFloat() {
+			if a.Kind == machine.OpndSlot {
+				inMem, bits, _, err := e.slotArgInfo(a)
+				if err != nil {
+					return fmt.Errorf("call stack arg %d: %w", i, err)
+				}
+				if err := e.emitLoadPhys(scratchXMM, inMem, bits, false); err != nil {
+					return fmt.Errorf("call stack arg %d: %w", i, err)
+				}
+				if err := e.emitStorePhys(mem, scratchXMM, loc.bits); err != nil {
+					return fmt.Errorf("call stack arg %d: %w", i, err)
+				}
+				continue
+			}
 			if a.Kind != machine.OpndReg && a.Kind != machine.OpndPhys {
 				return fmt.Errorf("call stack arg %d: float operand %s must be in a register", i, a)
 			}
@@ -715,6 +863,15 @@ func (e *asmEmitter) emitCall(in *machine.Instr) error {
 			if err := e.emitStorePhys(mem, r, loc.bits); err != nil {
 				return fmt.Errorf("call stack arg %d: %w", i, err)
 			}
+		} else if a.Kind == machine.OpndSlot {
+			inMem, bits, signed, err := e.slotArgInfo(a)
+			if err != nil {
+				return fmt.Errorf("call stack arg %d: %w", i, err)
+			}
+			if err := e.emitLoadPhys(scratch1, inMem, bits, signed); err != nil {
+				return fmt.Errorf("call stack arg %d: %w", i, err)
+			}
+			e.emitf("mov %s, %s", mem, regName(scratch1))
 		} else {
 			r, err := e.operandReg(a, scratch1)
 			if err != nil {
@@ -754,6 +911,10 @@ func (e *asmEmitter) emitCall(in *machine.Instr) error {
 				return fmt.Errorf("call arg %d: float operand %s must be in a register", i, a)
 			}
 			src = a
+		case machine.OpndSlot:
+			// Materialized after register parallel moves so loading a slot
+			// never overwrites a register still needed as a move source.
+			continue
 		default:
 			return fmt.Errorf("call arg %d: unsupported operand %s", i, a)
 		}
@@ -762,6 +923,19 @@ func (e *asmEmitter) emitCall(in *machine.Instr) error {
 	for _, cp := range resolveParallel(moves, scratch0) {
 		if err := e.emitInstr(cp); err != nil {
 			return err
+		}
+	}
+	for i, a := range args {
+		loc := locs[i]
+		if loc.onStack || loc.reg < 0 || a.Kind != machine.OpndSlot {
+			continue
+		}
+		inMem, bits, signed, err := e.slotArgInfo(a)
+		if err != nil {
+			return fmt.Errorf("call arg %d: %w", i, err)
+		}
+		if err := e.emitLoadPhys(loc.reg, inMem, bits, signed); err != nil {
+			return fmt.Errorf("call arg %d: %w", i, err)
 		}
 	}
 	// Win64 variadic ABI: floating-point register arguments also occupy the
@@ -1072,6 +1246,55 @@ func (e *asmEmitter) emitStore(in *machine.Instr) error {
 	return nil
 }
 
+// emitTrunc narrows a GPR value to the destination's width and keeps the
+// 64-bit register representation consistent with its signedness (signed i32
+// values are sign-extended, unsigned values zero-extended).
+func (e *asmEmitter) emitTrunc(d int, in *machine.Instr) error {
+	src, err := e.regOf(in.Args[0])
+	if err != nil {
+		return err
+	}
+	bits, signed := e.dstWidthSigned(in)
+	switch {
+	case bits >= 64:
+		if src != d {
+			e.emitf("mov %s, %s", regName(d), regName(src))
+		}
+	case bits > 32:
+		if signed {
+			e.emitf("movsxd %s, %s", regName(d), reg32Name(src))
+		} else {
+			e.emitf("mov %s, %s", reg32Name(d), reg32Name(src))
+		}
+	case bits > 16:
+		if signed {
+			e.emitf("movsxd %s, %s", regName(d), reg32Name(src))
+		} else {
+			e.emitf("mov %s, %s", reg32Name(d), reg32Name(src))
+		}
+	case bits > 8:
+		if signed {
+			e.emitf("movsx %s, %s", regName(d), reg16Name(src))
+		} else {
+			e.emitf("movzx %s, %s", regName(d), reg16Name(src))
+		}
+	default:
+		if bits > 1 {
+			if signed {
+				e.emitf("movsx %s, %s", regName(d), reg8Name(src))
+			} else {
+				e.emitf("movzx %s, %s", regName(d), reg8Name(src))
+			}
+		} else {
+			if src != d {
+				e.emitf("mov %s, %s", regName(d), regName(src))
+			}
+			e.emitf("and %s, 1", regName(d))
+		}
+	}
+	return nil
+}
+
 func (e *asmEmitter) emitExtend(in *machine.Instr, sext bool) error {
 	if len(in.Args) != 1 {
 		return fmt.Errorf("extend needs one operand")
@@ -1211,6 +1434,17 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		if err != nil {
 			return err
 		}
+		bits, signed := e.dstWidthSigned(in)
+		if bits <= 32 {
+			if v != d {
+				e.emitf("mov %s, %s", reg32Name(d), reg32Name(v))
+			}
+			e.emitf("%s %s, cl", mn, reg32Name(d))
+			if signed {
+				e.emitf("movsxd %s, %s", regName(d), reg32Name(d))
+			}
+			return nil
+		}
 		if v != d {
 			e.emitf("mov %s, %s", regName(d), regName(v))
 		}
@@ -1224,7 +1458,7 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		if len(in.Args) != 2 || in.Args[1].Kind != machine.OpndImm {
 			return fmt.Errorf("%s needs immediate second operand", in.Op)
 		}
-		return e.emitImmBin(in, in.Args[0], in.Args[1].Imm, mn)
+		return e.emitImmShift(in, in.Args[0], in.Args[1].Imm, mn)
 	case machine.OpDiv, machine.OpRem:
 		return e.emitDivRem(in)
 	case machine.OpCmp:
@@ -1253,7 +1487,7 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		if len(in.Args) != 1 {
 			return fmt.Errorf("%s needs one operand", in.Op)
 		}
-		return e.emitLoadOperandClass(d, in.Args[0])
+		return e.emitTrunc(d, in)
 	case machine.OpLoad:
 		d, err := e.dstOf(in)
 		if err != nil {
@@ -1281,6 +1515,8 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 	case machine.OpUnreachable:
 		e.emitf("ud2")
 		return nil
+	case OpX64InlineAsm:
+		return e.emitInlineAsm(in)
 	case machine.OpVaStart:
 		d, err := e.dstOf(in)
 		if err != nil {

@@ -31,6 +31,7 @@ var unsupported = map[string]string{}
 func main() {
 	rootFlag := flag.String("root", "", "repo root (default: auto-detect from cwd)")
 	gocFlag := flag.String("goc", "", "path to goc executable (default: <root>/bin/goc.exe)")
+	mirX64Flag := flag.Bool("mir-x64", false, "compile with -core-mir-x64 instead of -core-x64")
 	filter := flag.String("run", "", "only run cases whose name contains this substring")
 	featureFilter := flag.String("feature", "", "only run cases carrying this feature tag")
 	printFeatures := flag.Bool("features", false, "print the case/feature matrix and exit")
@@ -126,7 +127,11 @@ func main() {
 		src := filepath.Join(examplesDir, name+".c")
 		exe := filepath.Join(tmp, name+".exe")
 		cctx, cancel := context.WithTimeout(context.Background(), *compileTimeout)
-		cmd := exec.CommandContext(cctx, goc, "-core-x64", "-o", exe, src)
+		backendFlag := "-core-x64"
+		if *mirX64Flag {
+			backendFlag = "-core-mir-x64"
+		}
+		cmd := exec.CommandContext(cctx, goc, backendFlag, "-o", exe, src)
 		var stderr bytes.Buffer
 		cmd.Stderr = &stderr
 		cerr := cmd.Run()
@@ -174,7 +179,11 @@ func main() {
 		fmt.Printf("ok    %-22s\n", name)
 		pass++
 	}
-	fmt.Printf("\ncore-x64 golden: pass=%d fail=%d skip=%d\n", pass, fail, skip)
+	backend := "core-x64"
+	if *mirX64Flag {
+		backend = "core-mir-x64"
+	}
+	fmt.Printf("\n%s golden: pass=%d fail=%d skip=%d\n", backend, pass, fail, skip)
 	if fail != 0 {
 		os.Exit(1)
 	}

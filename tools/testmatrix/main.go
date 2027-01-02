@@ -636,11 +636,14 @@ func (r *runner) runSmoke() {
 
 func (r *runner) runGolden() {
 	if runtime.GOOS != "windows" {
-		r.skipCell("golden:core-x64", "x64", "golden", "full", "coregolden executes Windows PE binaries; skipped on "+runtime.GOOS)
+		reason := "coregolden executes Windows PE binaries; skipped on " + runtime.GOOS
+		r.skipCell("golden:core-x64", "x64", "golden", "full", reason)
+		r.skipCell("golden:core-mir-x64", "x64", "golden", "full", reason)
 		return
 	}
 	if !r.hasTarget("x64") {
 		r.skipCell("golden:core-x64", "x64", "golden", "full", "x64 target not selected")
+		r.skipCell("golden:core-mir-x64", "x64", "golden", "full", "x64 target not selected")
 		return
 	}
 	tool := filepath.Join(r.tempDir, exeName("coregolden"))
@@ -649,6 +652,18 @@ func (r *runner) runGolden() {
 			return "", err
 		}
 		out, err := r.exec(filepath.Join(r.root, "tools"), tool, "-goc", r.goc)
+		if err != nil {
+			return "", err
+		}
+		return lastNonEmptyLine(out), nil
+	})
+	r.runCell("golden:core-mir-x64", "x64", "golden", "full", func() (string, error) {
+		if _, err := os.Stat(tool); err != nil {
+			if _, err := r.exec(filepath.Join(r.root, "tools"), "go", "build", "-o", tool, "./coregolden"); err != nil {
+				return "", err
+			}
+		}
+		out, err := r.exec(filepath.Join(r.root, "tools"), tool, "-goc", r.goc, "-mir-x64")
 		if err != nil {
 			return "", err
 		}

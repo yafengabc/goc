@@ -351,7 +351,7 @@ func buildProgram(cfg buildCfg, isCC bool) (string, error) {
 	// Target-specific long double layout: the new core x64 backend matches
 	// MSVC on Windows (long double == double, 8/8). The old backend and Linux
 	// keep the historical 16/16 target layout.
-	if (cfg.coreIR || cfg.coreX64) && !cfg.linux {
+	if (cfg.coreIR || cfg.coreX64 || cfg.coreMIRX64) && !cfg.linux {
 		frontend.SetLongDoubleABI(8, 8)
 	} else {
 		frontend.SetLongDoubleABI(16, 16)
@@ -427,6 +427,51 @@ func buildProgram(cfg buildCfg, isCC bool) (string, error) {
 	return emitProgram(prog, cfg, isCC)
 }
 
+// insertX64MIREntryStub adds the Win64 process-entry stub for the
+// -core-mir-x64 executable path. MIR functions are ordinary C functions; the
+// PE loader still needs _start to align the stack, call main and terminate.
+func insertX64MIREntryStub(asm string, mir *machine.Module) (string, error) {
+	if mir == nil {
+		return asm, fmt.Errorf("nil x64 MIR module")
+	}
+	mainFn := mir.Function("main")
+	if mainFn == nil || mainFn.External {
+		return asm, nil
+	}
+	if len(mainFn.Params) > 0 {
+		return asm, fmt.Errorf("main(argc, argv) is not supported by the -core-mir-x64 entry stub yet")
+	}
+	hasExit := false
+	if fn := mir.Function("exit"); fn != nil && !fn.External {
+		hasExit = true
+	}
+	const needle = "section .text\n"
+	pos := strings.Index(asm, needle)
+	if pos < 0 {
+		return asm, fmt.Errorf("x64 MIR assembly has no .text section")
+	}
+	var stub strings.Builder
+	stub.WriteString(needle)
+	stub.WriteString("global _start\n")
+	stub.WriteString("_start:\n")
+	stub.WriteString("\tand rsp, -16\n")
+	stub.WriteString("\tsub rsp, 32\n")
+	stub.WriteString("\txor ecx, ecx\n")
+	stub.WriteString("\txor edx, edx\n")
+	stub.WriteString("\tcall main\n")
+	stub.WriteString("\tmov ecx, eax\n")
+	if hasExit {
+		stub.WriteString("\tcall exit\n")
+	} else {
+		stub.WriteString("\tcall ExitProcess\n")
+	}
+	asm = asm[:pos] + stub.String() + asm[pos+len(needle):]
+	if !hasExit && !strings.Contains(asm, "extern ExitProcess") {
+		asm = "extern ExitProcess, kernel32\n" + asm
+	}
+	return asm, nil
+}
+
 func optimizeCoreForMIR(mod *core.Module) error {
 	return optimizeCoreForMIRWithStats(mod, nil)
 }
@@ -482,6 +527,9 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 	}
 	if cfg.rir8 || cfg.emitBytecode {
 		return "", errors.New("goc: RIR8 bytecode output is not implemented yet (planned for P3; use -emit-ir/-emit-mir/-emit-asm/-emit-disasm for now)")
+	}
+	if cfg.coreMIRX64 && cfg.linux {
+		return "", errors.New("goc: -core-mir-x64 currently emits Windows x64 executables/objects; use -emit-x64-obj -target linux64 for Linux objects")
 	}
 	if cfg.emitDisasm && !cfg.riscv32 {
 		return "", errors.New("goc: -emit-disasm currently supports -target rv32 only (RIR8 disassembler arrives with P3)")
@@ -726,6 +774,99 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 			os.Stdout.WriteString(text)
 		}
 		return "", nil
+	}
+	if cfg.coreMIRX64 {
+		collector := newStatsCollector(cfg)
+		collector.setTarget("x86_64-windows")
+		mod, err := GenCoreModuleUnitWithLibrary(prog, cfg.linux, coreUnit)
+		if err != nil {
+			return "", fmt.Errorf("core IR: %w", err)
+		}
+		collector.addCoreStage("initial", mod)
+		if err := optimizeCoreForMIRWithStats(mod, collector); err != nil {
+			return "", err
+		}
+		dumpStage(cfg, "core", "x86_64", mod.String())
+		mir, err := amd64.LowerModuleWithOptions(mod, amd64.LowerOptions{Verify: cfg.mirVerify})
+		if err != nil {
+			return "", fmt.Errorf("x64 MIR: %w", err)
+		}
+		collector.addMIRStage("after-lower", mir, nil)
+		if cfg.x64MIROpt {
+			reports := optimizeMIRModuleForStats(mir, cfg, "x64-mir-opt", true)
+			collector.addMIRStage("after-opt", mir, reports)
+			if err := mir.VerifyLevel(cfg.mirVerify); err != nil {
+				return "", fmt.Errorf("x64 MIR verify after passes: %w", err)
+			}
+		}
+		dumpStage(cfg, "mir", "x86_64", mir.String())
+		asm, err := amd64.EmitModuleWithOptions(mir, amd64.EmitOptions{
+			Verify: machine.VerifyFull,
+			Syntax: amd64.SyntaxIntel,
+		})
+		if err != nil {
+			return "", fmt.Errorf("x64 MIR emitter: %w", err)
+		}
+		asm, err = insertX64MIREntryStub(asm, mir)
+		if err != nil {
+			return "", fmt.Errorf("x64 MIR entry stub: %w", err)
+		}
+		collector.flush()
+		asmPath, outPath := outputPaths(cfg.inputs[0], cfg.outFile, cfg.linux, cfg.mode == "asm")
+		if asmPath != "" {
+			if dir := filepath.Dir(asmPath); dir != "" && dir != "." {
+				if err := os.MkdirAll(dir, 0755); err != nil {
+					return "", err
+				}
+			}
+			if err := os.WriteFile(asmPath, []byte(asm), 0644); err != nil {
+				return "", err
+			}
+		}
+		if cfg.mode == "asm" {
+			if !isCC {
+				fmt.Printf("assembly written to %s\n", asmPath)
+			}
+			return "", nil
+		}
+		if cfg.mode == "object" {
+			objPath := outPath
+			if objPath == "" || !strings.HasSuffix(strings.ToLower(objPath), ".o") {
+				objPath = strings.TrimSuffix(objPath, filepath.Ext(objPath)) + ".o"
+			}
+			if dir := filepath.Dir(objPath); dir != "" && dir != "." {
+				if err := os.MkdirAll(dir, 0755); err != nil {
+					return "", err
+				}
+			}
+			libSyms, err := CoreLibrarySymbols(prog, cfg.linux)
+			if err != nil {
+				return "", fmt.Errorf("core library symbols: %w", err)
+			}
+			n, err := goa.AssembleObject(asm, objPath, cfg.linux, goa.AssembleOpts{
+				InternalSyms: amd64.InternalSymbols(mir),
+				LibSyms:      libSyms,
+			})
+			if err != nil {
+				return "", fmt.Errorf("goa (core MIR x64 object): %w", err)
+			}
+			if !isCC {
+				fmt.Printf("compiled %s -> %s (%d bytes, core MIR x64)\n", cfg.inputs[0], objPath, n)
+			}
+			return objPath, nil
+		}
+		if dir := filepath.Dir(outPath); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0755); err != nil {
+				return "", err
+			}
+		}
+		if _, err := goa.AssembleWithObject(asm, nil, outPath, false); err != nil {
+			return "", fmt.Errorf("goa (core MIR x64): %w", err)
+		}
+		if !isCC {
+			fmt.Printf("compiled %s -> %s (core MIR x64)\n", cfg.inputs[0], outPath)
+		}
+		return outPath, nil
 	}
 	if cfg.coreX64 {
 		collector := newStatsCollector(cfg)
@@ -1073,6 +1214,7 @@ type buildCfg struct {
 	targetErr      string              // invalid -target diagnostic, reported after parsing
 	mirVerify      machine.VerifyLevel // -mir-verify=off|light|full (production CLI default: light)
 	coreX64        bool                // -core-x64: use the new core IR + x64 backend (M2 initial)
+	coreMIRX64     bool                // -core-mir-x64: use Core IR + x64 MachineIR emitter
 	coreNoPeephole bool                // -core-no-peephole: disable final asm peephole (diagnostics)
 	stats          bool                // -stats: print layered pass/lowering stats to stderr
 	statsJSON      bool                // -stats-json: print layered stats as JSON to stderr
@@ -1246,6 +1388,10 @@ func parseArgs(args []string) (buildCfg, bool) {
 		}
 		if arg == "-core-x64" || arg == "--core-x64" {
 			cfg.coreX64 = true
+			continue
+		}
+		if arg == "-core-mir-x64" || arg == "--core-mir-x64" {
+			cfg.coreMIRX64 = true
 			continue
 		}
 		if arg == "-core-no-peephole" || arg == "--core-no-peephole" {

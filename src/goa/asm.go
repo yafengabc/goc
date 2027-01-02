@@ -2759,11 +2759,19 @@ func (a *Assembler) encodeMov(ops []Operand, ln string) error {
 		return nil
 	}
 
-	// mov reg, [rip+sym]   (load; width from `dword`/`word` prefix or 64-bit)
+	// mov reg, [rip+sym]   (load; width from `dword`/`word` prefix or the
+	// destination register width)
 	if dst.kind == K_REG && !dst.isByte && src.kind == K_MEM && src.isRip {
 		width := src.memWidth
 		if width == 0 {
-			width = 8
+			switch {
+			case dst.is16:
+				width = 2
+			case dst.is32:
+				width = 4
+			default:
+				width = 8
+			}
 		}
 		if width == 2 {
 			a.emitByte(0x66) // operand-size prefix => 16-bit
@@ -2781,14 +2789,19 @@ func (a *Assembler) encodeMov(ops []Operand, ln string) error {
 		return nil
 	}
 
-	// mov [rip+sym], reg   (store; width from `dword`/`word` prefix, `byte`
-	// register, or 64-bit)
+	// mov [rip+sym], reg   (store; width from `dword`/`word` prefix or the
+	// source register width)
 	if dst.kind == K_MEM && dst.isRip && src.kind == K_REG {
 		width := dst.memWidth
 		if width == 0 {
-			if src.isByte {
+			switch {
+			case src.isByte:
 				width = 1
-			} else {
+			case src.is16:
+				width = 2
+			case src.is32:
+				width = 4
+			default:
 				width = 8
 			}
 		}

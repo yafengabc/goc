@@ -33,6 +33,15 @@ type RegAllocSpec struct {
 	SpillCost SpillCostFunc
 	// SpillSlot optionally constrains spill slot size/alignment.
 	SpillSlot SpillSlotHook
+	// CallSlotArgs allows spilled values used as call arguments to be passed
+	// as private stack-slot operands (OpndSlot) instead of reload temporaries.
+	// Targets whose call emitter supports slot operands (x64) enable it; other
+	// targets keep the reload path.
+	CallSlotArgs bool
+	// OptimisticColor enables Briggs-style optimistic coloring with a degree
+	// worklist (faster and fewer spills on large functions such as goclib).
+	// Targets that gate output snapshots keep the original Chaitin order.
+	OptimisticColor bool
 	// Reserved extension hooks for future allocation passes (currently stored
 	// but not invoked): coalescing, rematerialization, and shrink-wrapping.
 	Coalescing     CoalescingPolicy
@@ -272,7 +281,7 @@ func allocateRegisters(fn *Function, list []RegAllocSpec, primaryClass RegClass)
 		}
 		slot := fn.NewStackSlot(slotSpec.Size, slotSpec.Align)
 		slot.VReg = spillV
-		for _, id := range spillVReg(fn, spillV, slot.ID) {
+		for _, id := range spillVReg(fn, spillV, slot.ID, spillSpec.CallSlotArgs) {
 			spillExempt[id] = true
 		}
 		spilledVRegs = append(spilledVRegs, spillV)
@@ -562,45 +571,126 @@ func colorGraph(fn *Function, nodes map[int]bool, adj []map[int]bool, callLive m
 	}
 	var stack []int
 	remaining := len(active)
-	for remaining > 0 {
-		found := -1
-		var spillCandidate = -1
-		bestCost := int(^uint(0) >> 1)
+	if !spec.OptimisticColor {
+		// Original Chaitin simplify/spill order; kept for targets whose code
+		// shape is snapshot-gated (RV32).
+		for remaining > 0 {
+			found := -1
+			var spillCandidate = -1
+			bestCost := int(^uint(0) >> 1)
+			for _, v := range ids {
+				if !active[v] {
+					continue
+				}
+				d := 0
+				for u := range adj[v] {
+					if active[u] {
+						d++
+					}
+				}
+				if d < len(allowed[v]) {
+					found = v
+					break
+				}
+				if spillExempt[v] {
+					continue
+				}
+				c, err := cost(v)
+				if err != nil {
+					return nil, -1, err
+				}
+				if c < bestCost {
+					bestCost = c
+					spillCandidate = v
+				}
+			}
+			if found < 0 {
+				if spillCandidate < 0 {
+					return nil, -1, fmt.Errorf("no spillable vreg remains for constrained color graph")
+				}
+				return nil, spillCandidate, nil
+			}
+			delete(active, found)
+			stack = append(stack, found)
+			remaining--
+		}
+	} else {
+		deg := make([]int, len(fn.VRegs))
+		worklist := make([]int, 0, len(nodes))
 		for _, v := range ids {
 			if !active[v] {
 				continue
 			}
-			deg := 0
+			d := 0
 			for u := range adj[v] {
 				if active[u] {
-					deg++
+					d++
 				}
 			}
-			if deg < len(allowed[v]) {
-				found = v
-				break
-			}
-			if spillExempt[v] {
-				continue
-			}
-			c, err := cost(v)
-			if err != nil {
-				return nil, -1, err
-			}
-			if c < bestCost {
-				bestCost = c
-				spillCandidate = v
+			deg[v] = d
+			if d < len(allowed[v]) {
+				worklist = append(worklist, v)
 			}
 		}
-		if found < 0 {
-			if spillCandidate < 0 {
-				return nil, -1, fmt.Errorf("no spillable vreg remains for constrained color graph")
+		for remaining > 0 {
+			found := -1
+			for len(worklist) > 0 && found < 0 {
+				v := worklist[len(worklist)-1]
+				worklist = worklist[:len(worklist)-1]
+				if active[v] && deg[v] < len(allowed[v]) {
+					found = v
+				}
 			}
-			return nil, spillCandidate, nil
+			if found < 0 {
+				// Optimistic (Briggs-style) coloring: push the cheapest
+				// high-degree candidate and try to color it on the pop pass;
+				// only spill if the final color assignment actually fails.
+				var spillCandidate = -1
+				bestCost := int(^uint(0) >> 1)
+				for _, v := range ids {
+					if !active[v] || spillExempt[v] {
+						continue
+					}
+					c, err := cost(v)
+					if err != nil {
+						return nil, -1, err
+					}
+					if c < bestCost {
+						bestCost = c
+						spillCandidate = v
+					}
+				}
+				if spillCandidate >= 0 {
+					found = spillCandidate
+				} else {
+					for _, v := range ids {
+						if active[v] {
+							found = v
+							break
+						}
+					}
+				}
+				if found < 0 {
+					return nil, -1, fmt.Errorf("no spillable vreg remains for constrained color graph")
+				}
+			}
+			delete(active, found)
+			stack = append(stack, found)
+			remaining--
+			neigh := make([]int, 0, len(adj[found]))
+			for u := range adj[found] {
+				if active[u] {
+					neigh = append(neigh, u)
+				}
+			}
+			sort.Ints(neigh)
+			for _, u := range neigh {
+				deg[u]--
+				if deg[u] < len(allowed[u]) {
+					worklist = append(worklist, u)
+				}
+			}
 		}
-		delete(active, found)
-		stack = append(stack, found)
-		remaining--
 	}
 	colors := map[int]int{}
 	// Precolored nodes are fixed before normal coloring so their neighbors
@@ -645,7 +735,7 @@ func cloneSpillVReg(fn *Function, old int) int {
 // slot while keeping the function in SSA form. It returns the fresh vregs it
 // created (reload/definition temporaries), which callers keep exempt from
 // further spill selection.
-func spillVReg(fn *Function, old, slot int) []int {
+func spillVReg(fn *Function, old, slot int, callSlotArgs bool) []int {
 	if fn == nil || old < 0 || old >= len(fn.VRegs) {
 		return nil
 	}
@@ -743,10 +833,21 @@ func spillVReg(fn *Function, old, slot int) []int {
 				continue
 			}
 			// Load spilled value before each instruction that uses it.
+			// Call arguments are the exception: pass the private stack slot
+			// directly so calls with more live arguments than the GPR palette
+			// (e.g. many variadic printf arguments) do not keep reload
+			// temporaries simultaneously live. The x64 emitter loads slot
+			// arguments straight into the ABI register or outgoing stack slot.
 			var needLoad int = -1
 			for ai := range in.Args {
 				a := &in.Args[ai]
 				if a.Kind == OpndReg && a.Reg == old {
+					if callSlotArgs && in.Op == OpCall && !(in.Indirect && ai == 0) {
+						sp := slotOp
+						sp.Offset = a.Offset
+						*a = sp
+						continue
+					}
 					if needLoad < 0 {
 						needLoad = clone()
 						newInstrs = append(newInstrs, load(needLoad))

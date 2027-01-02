@@ -35,17 +35,23 @@ func x64AllocSpecs(layout *core.TargetInfo) []machine.RegAllocSpec {
 	}
 	return []machine.RegAllocSpec{
 		{
-			Class:       machine.GPR64,
-			Palette:     x64Palette(),
-			CallClobber: gprClobber,
-			SpillSlot:   x64SpillSlot,
+			Class:           machine.GPR64,
+			Palette:         x64Palette(),
+			CallClobber:     gprClobber,
+			SpillSlot:       x64SpillSlot,
+			CallSlotArgs:    true,
+			OptimisticColor: true,
+			MaxSpills:       512,
 		},
 		{
-			Class:       machine.FPR64,
-			Classes:     []machine.RegClass{machine.FPR32},
-			Palette:     x64FPRPalette(),
-			CallClobber: fprClobber,
-			SpillSlot:   x64SpillSlot,
+			Class:           machine.FPR64,
+			Classes:         []machine.RegClass{machine.FPR32},
+			Palette:         x64FPRPalette(),
+			CallClobber:     fprClobber,
+			SpillSlot:       x64SpillSlot,
+			CallSlotArgs:    true,
+			OptimisticColor: true,
+			MaxSpills:       512,
 		},
 	}
 }
@@ -160,6 +166,14 @@ func x64OperandClassBits(fn *machine.Function, op machine.Operand) (machine.RegC
 			return machine.FPR64, 64
 		}
 		return machine.GPR64, 64
+	case machine.OpndSlot:
+		if fn != nil && op.Slot >= 0 && op.Slot < len(fn.Slots) && fn.Slots[op.Slot] != nil {
+			owner := fn.Slots[op.Slot].VReg
+			if owner >= 0 && owner < len(fn.VRegs) && fn.VRegs[owner] != nil {
+				v := fn.VRegs[owner]
+				return v.Class, v.Bits
+			}
+		}
 	}
 	return machine.GPR64, 64
 }
@@ -522,11 +536,15 @@ func (e *asmEmitter) emitFPToInt(in *machine.Instr) error {
 	}
 	_, dstBits := e.dstClassBits(in)
 	if !in.Unsigned {
-		dstReg := regName(d)
 		if dstBits == 32 {
-			dstReg = reg32Name(d)
+			// Keep the 64-bit representation of signed i32 values
+			// sign-extended: cvttsd2si to a 32-bit destination zero-extends
+			// the upper half, so widen explicitly.
+			e.emitf("cvtt%s2si %s, %s", suf, reg32Name(d), xmmName(s))
+			e.emitf("movsxd %s, %s", regName(d), reg32Name(d))
+			return nil
 		}
-		e.emitf("cvtt%s2si %s, %s", suf, dstReg, xmmName(s))
+		e.emitf("cvtt%s2si %s, %s", suf, regName(d), xmmName(s))
 		return nil
 	}
 	if dstBits <= 32 {

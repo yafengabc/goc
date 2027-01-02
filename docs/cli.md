@@ -13,12 +13,13 @@
 | `-emit-ir` | 输出 Core SSA IR | `-emit-core-ir`；rv32 目标按 `core.RV32()` 布局生成 |
 | `-emit-mir` | 输出 MachineIR | x64 → `-emit-x64-mir`；rv32 → `-emit-riscv-mir` |
 | `-emit-asm` | 输出目标汇编文本 | x64 → `-S` 语义；rv32 → `-emit-riscv-asm` |
-| `-emit-x64-asm` | x64 MachineIR 直接发射汇编文本 | 当前覆盖 GPR 标量子集；默认 Intel/goa 方言，可用 `-x64-syntax` 切换 GAS AT&T |
+| `-emit-x64-asm` | x64 MachineIR 直接发射汇编文本 | 覆盖标量 GPR/XMM、varargs、内部聚合 ABI 与 inline asm；默认 Intel/goa 方言，可用 `-x64-syntax` 切换 GAS AT&T |
 | `-emit-x64-obj` | x64 MachineIR 直接装配可重定位对象 | 复用 `goa.AssembleATTObject`/`AssembleObject`（COFF/ELF，按 `-target`）；内部符号由 `amd64.InternalSymbols` 分类 |
 | `-x64-syntax=att\|intel` | 选择 `-emit-x64-asm`/`-emit-x64-obj` 的输出方言 | `att`/`gas`/`gnu` 输出 GAS AT&T；`intel` 默认；仅与 `-emit-x64-asm`/`-emit-x64-obj` 搭配，否则明确报错 |
 | `-emit-obj` | 输出可重定位目标文件 | `-c`；rv32 原生对象尚未实现，明确报错 |
 | `-emit-disasm` | 输出反汇编文本 | 当前支持 `-target rv32`；RIR8 随 P3 提供 |
 | `-emit-bytecode` | RIR8 字节码输出 | P3 前明确报错，不静默回退到 x64 |
+| `-core-mir-x64` | 使用 Core IR + x64 MachineIR 路径生成 Windows x64 可执行/对象/汇编 | 与 `-core-x64` 对照，82 个 golden 全通过；默认路径仍保持旧 x64 oracle，`tools/coregolden -mir-x64` 可做 A/B |
 | `-verify-mir` | MIR 路径使用 `VerifyFull` | 等价 `-mir-verify=full` |
 | `-dump[=core|mir|all]` | 向 stderr 输出阶段快照 | 不带值等同 `all`；`ir` 是 `core` 别名；输出带稳定标题 |
 | `-stats` / `-stats-json` | 分阶段统计（§5.3） | 沿用既有实现；`-pass-trace` 记录 pass 增量 |
@@ -27,7 +28,7 @@
 
 - 统一开关与顺序无关：`-emit-mir -target rv32` 与 `-target rv32 -emit-mir` 等价。
 - `-emit-ir/-emit-mir/-emit-*` 指定 `-o <file>` 时写入该文件，否则写到 stdout；`-emit-asm` 的 x64 路径沿用 `-S` 的 `outputPaths` 规则（`-S -o app.s` 直接写该文件）。`-emit-x64-asm` 输出 MachineIR 汇编文本（例如 `goc -emit-x64-asm -x64-syntax=att -o app.s app.c`），`-emit-x64-obj` 直接输出 COFF/ELF 可重定位对象（例如 `goc -emit-x64-obj -x64-syntax=att -target linux64 -o app.o app.c`），不改变旧 `-S`/`-emit-asm` 后端。
-- `-emit-x64-asm`/`-emit-x64-obj` 当前只支持 GPR 标量子集（浮点/变参/聚合等由发射器明确诊断）；AT&T 文本可交给 `goa.AssembleATTObject` 或 gcc/clang 汇编器，`-emit-x64-obj` 走同一 goa AT&T 对象写出链路。
+- `-emit-x64-asm`/`-emit-x64-obj` 覆盖标量 GPR/XMM（含 f32/f64）、Win64/SysV64 varargs、内部指针/sret 聚合 ABI 与 inline asm；SysV `va_list` 真 24 字节前端类型、聚合 `va_arg` 与外部结构体 byval/sret ABI 等未对等能力由发射器明确诊断。AT&T 文本可交给 `goa.AssembleATTObject` 或 gcc/clang 汇编器，`-emit-x64-obj` 走同一 goa AT&T 对象写出链路。
 - `-dump` 的快照格式为 `== goc dump <core|mir> @<target> ==\n<文本>`，同一输入两次运行逐字节一致；Core 快照是优化后的 Core IR，MIR 快照是 lowering 后（若启用 `-*-mir-opt` 则再经过优化）的 MIR 文本。
 - RIR8/bytecode 与 RV32 原生对象/链接尚未实现，遇到时返回明确错误而不是生成错误目标；RIR8 反汇编与 bytecode verifier 在 P3 随 `src/core/rir8` 一起落地。
 

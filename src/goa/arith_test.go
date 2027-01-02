@@ -105,6 +105,22 @@ func TestMovDwordRip(t *testing.T) {
 	if got := encAsm(t, "mov dword [rip+g], rax"); !reflect.DeepEqual(got, want) {
 		t.Errorf("mov dword [rip+g], rax = %v, want %v", got, want)
 	}
+	// A 32/16-bit register operand determines the width without a size prefix.
+	for _, c := range []struct {
+		line string
+		want []byte
+	}{
+		{"mov eax, [rip+g]", []byte{0x8B, 0x05, 0, 0, 0, 0}},
+		{"mov r8d, [rip+g]", []byte{0x44, 0x8B, 0x05, 0, 0, 0, 0}},
+		{"mov ax, [rip+g]", []byte{0x66, 0x8B, 0x05, 0, 0, 0, 0}},
+		{"mov [rip+g], eax", []byte{0x89, 0x05, 0, 0, 0, 0}},
+		{"mov [rip+g], r8d", []byte{0x44, 0x89, 0x05, 0, 0, 0, 0}},
+		{"mov [rip+g], ax", []byte{0x66, 0x89, 0x05, 0, 0, 0, 0}},
+	} {
+		if got := encAsm(t, c.line); !reflect.DeepEqual(got, c.want) {
+			t.Errorf("%s = %v, want %v", c.line, got, c.want)
+		}
+	}
 }
 
 func TestMovWordMem(t *testing.T) {

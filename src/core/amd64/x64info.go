@@ -34,6 +34,11 @@ const (
 	OpX64IntToFP
 	OpX64FPToInt
 	OpX64FConst
+	// OpX64InlineAsm is a raw bound inline-assembly statement. Text holds
+	// the raw lines, Args the storage operands (stack slot or symbol) and
+	// AsmNames their C identifiers. It has no result and preserves all
+	// allocated registers around the block.
+	OpX64InlineAsm
 )
 
 // Target-private floating compare predicates for OpX64FCmp. They are kept
@@ -126,6 +131,7 @@ func X64PrivateOps() []machine.Op {
 		OpX64CmpJcc, OpX64Cmp, OpX64Jcc, OpX64Lea,
 		OpX64FAdd, OpX64FSub, OpX64FMul, OpX64FDiv, OpX64FCmp,
 		OpX64FExt, OpX64FTrunc, OpX64IntToFP, OpX64FPToInt, OpX64FConst,
+		OpX64InlineAsm,
 	}
 }
 
@@ -229,6 +235,7 @@ func init() {
 		Op: machine.OpVaStart, Name: "va_start", ResultClass: X64ClassGPR,
 	}
 	x64Constraints[machine.OpRet] = X64OpConstraints{Op: machine.OpRet, Name: "ret"}
+	x64Constraints[OpX64InlineAsm] = X64OpConstraints{Op: OpX64InlineAsm, Name: "x64inlineasm"}
 
 	// EFLAGS implicit def/use contracts.
 	x64Constraints[OpX64Cmp] = X64OpConstraints{
@@ -338,4 +345,5 @@ func registerX64PrivateOps(ti *machine.TargetInfo) {
 	} {
 		ti.Ops.Register(op, machine.OpInfo{Name: name, NArgs: 1, HasResult: true, Pure: true, Movable: true})
 	}
+	ti.Ops.Register(OpX64InlineAsm, machine.OpInfo{Name: "x64inlineasm", NArgs: -1})
 }

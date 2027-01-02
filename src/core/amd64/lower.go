@@ -94,6 +94,7 @@ type lowerer struct {
 	curLine     int
 	prelude     []*machine.Instr
 	floatConsts map[*core.Value]int
+	allocaSlots map[*core.Value]int
 }
 
 func lowerFunction(fn *core.Function, tl core.TargetLowering) (*machine.Function, error) {
@@ -118,6 +119,7 @@ func lowerFunction(fn *core.Function, tl core.TargetLowering) (*machine.Function
 		vreg:        map[*core.Value]int{},
 		blockIdx:    map[*core.Block]int{},
 		floatConsts: map[*core.Value]int{},
+		allocaSlots: map[*core.Value]int{},
 	}
 	for i, p := range fn.Params {
 		if i >= len(sig.Params) {
@@ -544,6 +546,11 @@ func (l *lowerer) lowerICmp(in *core.Instr) error {
 	ci.Width = 64
 	if in.Args[0] != nil && in.Args[0].Type != nil {
 		if w := in.Args[0].Type.BitWidthOf(64); w > 0 {
+			if w < 8 {
+				// i1 values are materialized as zero/one bytes in GPRs; the
+				// machine compare contract requires an 8..64-bit width.
+				w = 8
+			}
 			ci.Width = w
 		}
 	}
@@ -991,6 +998,7 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 			ai.Size, ai.Align = sz, int64(al)
 			slot := l.mir.NewStackSlot(sz, int64(al))
 			ai.Slot = slot.ID
+			l.allocaSlots[in.Result] = slot.ID
 			l.emit(ai)
 		case core.OpLoad:
 			if err := l.lowerLoad(in); err != nil {
@@ -1063,12 +1071,32 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 			} else {
 				return fmt.Errorf("call without callee")
 			}
-			for _, a := range in.Args {
+			fixedArgs, variadic := 0, false
+			if in.Callee != nil && in.Callee.Type != nil {
+				fixedArgs = len(in.Callee.Type.Params)
+				variadic = in.Callee.Type.Variadic
+			} else if in.Indirect != nil && in.Indirect.Type != nil && in.Indirect.Type.Elem != nil {
+				fixedArgs = len(in.Indirect.Type.Elem.Params)
+				variadic = in.Indirect.Type.Elem.Variadic
+			}
+			for ai, a := range in.Args {
 				if a == nil || a.Type == nil {
 					return fmt.Errorf("call argument has no type")
 				}
 				if _, err := l.tl.LegalizeType(a.Type); err != nil {
 					return fmt.Errorf("call argument: %w", err)
+				}
+				// Variadic integer/pointer constants stay as immediate call
+				// operands: this avoids materializing many constants as vregs
+				// that would all be live at the call and exhaust the GPR
+				// palette (e.g. printf with a dozen literal arguments).
+				if variadic && ai >= fixedArgs && (a.Kind == core.VConstInt || a.Kind == core.VConstNull) {
+					op, err := l.operand(a)
+					if err != nil {
+						return err
+					}
+					ci.Args = append(ci.Args, op)
+					continue
 				}
 				r, err := l.regOperand(a)
 				if err != nil {
@@ -1155,7 +1183,29 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 			vi.Loc = machine.SourceLoc{Line: in.Line}
 			l.emit(vi)
 		case core.OpInlineAsm:
-			return fmt.Errorf("op %s is not implemented in x64 MIR yet", in.Op)
+			ia := newInstr(OpX64InlineAsm)
+			ia.Text = in.Asm
+			ia.AsmNames = append([]string(nil), in.AsmNames...)
+			ia.Loc = machine.SourceLoc{Line: in.Line}
+			for i, name := range in.AsmNames {
+				if i >= len(in.Args) {
+					return fmt.Errorf("inline asm binding %q has no pointer", name)
+				}
+				v := in.Args[i]
+				switch {
+				case v != nil && v.Kind == core.VGlobal && v.Global != nil:
+					ia.Args = append(ia.Args, machine.Sym(v.Global.Name, v.Offset))
+				case v != nil && v.Kind == core.VReg && v.Def != nil && v.Def.Op == core.OpAlloca:
+					slot, ok := l.allocaSlots[v]
+					if !ok {
+						return fmt.Errorf("inline asm binding %q has no frame slot", name)
+					}
+					ia.Args = append(ia.Args, machine.StackOperand(slot))
+				default:
+					return fmt.Errorf("inline asm binding %q is not a stack object or global", name)
+				}
+			}
+			l.emit(ia)
 		default:
 			return fmt.Errorf("unsupported core op %s", in.Op)
 		}

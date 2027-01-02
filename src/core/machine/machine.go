@@ -303,7 +303,8 @@ type Instr struct {
 	Size       int64     // OpAlloca
 	Align      int64     // OpAlloca
 	Unsigned   bool      // OpDiv/OpRem signedness selector
-	Text       string    // optional annotation
+	Text       string    // optional annotation / raw inline asm text
+	AsmNames   []string  // inline asm binding names corresponding to Args
 	Loc        SourceLoc // optional source location hint (metadata only)
 }
 

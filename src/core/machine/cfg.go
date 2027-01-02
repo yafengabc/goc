@@ -484,11 +484,29 @@ func verifyFunctionStrong(m *Module, f *Function, ops *OpTable) error {
 					}
 					for ai := 0; ai < len(callee.ParamBits) && ai < len(in.Args); ai++ {
 						arg := in.Args[ai]
-						if arg.Kind != OpndReg || arg.Offset != 0 {
-							return fmt.Errorf("func @%s: b%d:%d call @%s arg %d: expected a vreg",
+						var v *VReg
+						switch arg.Kind {
+						case OpndReg:
+							if arg.Offset != 0 || arg.Reg < 0 || arg.Reg >= len(f.VRegs) {
+								return fmt.Errorf("func @%s: b%d:%d call @%s arg %d: expected a vreg",
+									f.Name, bi, ii, callee.Name, ai)
+							}
+							v = f.VRegs[arg.Reg]
+						case OpndSlot:
+							if arg.Slot < 0 || arg.Slot >= len(f.Slots) || f.Slots[arg.Slot] == nil {
+								return fmt.Errorf("func @%s: b%d:%d call @%s arg %d: invalid stack slot %d",
+									f.Name, bi, ii, callee.Name, ai, arg.Slot)
+							}
+							if owner := f.Slots[arg.Slot].VReg; owner >= 0 && owner < len(f.VRegs) {
+								v = f.VRegs[owner]
+							}
+						default:
+							return fmt.Errorf("func @%s: b%d:%d call @%s arg %d: expected a vreg or stack slot",
 								f.Name, bi, ii, callee.Name, ai)
 						}
-						v := f.VRegs[arg.Reg]
+						if v == nil {
+							continue // spill slot owner type is not tracked
+						}
 						wantPtr := ai < len(callee.ParamPtr) && callee.ParamPtr[ai]
 						if wantPtr != v.Ptr || (!wantPtr && v.Bits != callee.ParamBits[ai]) {
 							return fmt.Errorf("func @%s: b%d:%d call @%s arg %d: type mismatch (got ptr=%v bits=%d, want ptr=%v bits=%d)",

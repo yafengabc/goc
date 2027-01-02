@@ -483,11 +483,9 @@ func VerifyPhysical(fn *Function, color map[int]int, opts PhysicalOptions) error
 			}
 			switch in.Op {
 			case OpCall:
-				for ai, a := range in.Args {
-					if a.Kind == OpndSlot {
-						return fmt.Errorf("b%d:%d call arg %d uses stack slot operand", bi, ii, ai)
-					}
-				}
+				// Call arguments may reference private spill slots directly;
+				// the target emitter materializes them into ABI registers or
+				// outgoing stack slots without needing a live register.
 			case OpRet:
 				for ai, a := range in.Args {
 					if a.Kind != OpndReg && a.Kind != OpndPhys {

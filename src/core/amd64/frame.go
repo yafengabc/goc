@@ -25,6 +25,8 @@ type x64Frame struct {
 	vaStructOffsets map[*machine.Instr]int64
 	hasVaSave       bool
 	vaSaveOffset    int64
+	hasAsmSave      bool
+	asmSaveOffset   int64
 }
 
 func alignUp(v, a int64) int64 {
@@ -48,6 +50,7 @@ func layoutFrame(fn *machine.Function, color map[int]int, abi core.TargetABI) (*
 	}
 	shadow := abi.ShadowBytes()
 	hasCall := false
+	hasAsm := false
 	var vaStarts []*machine.Instr
 	for _, b := range fn.Blocks {
 		if b == nil {
@@ -58,6 +61,8 @@ func layoutFrame(fn *machine.Function, color map[int]int, abi core.TargetABI) (*
 				continue
 			}
 			switch in.Op {
+			case OpX64InlineAsm:
+				hasAsm = true
 			case machine.OpVaStart:
 				if abi.FloatArgRegsIndependent() {
 					vaStarts = append(vaStarts, in)
@@ -174,6 +179,12 @@ func layoutFrame(fn *machine.Function, color map[int]int, abi core.TargetABI) (*
 		fr.hasVaSave = true
 		fr.vaSaveOffset = cursor
 		cursor += 176
+	}
+	if hasAsm {
+		cursor = alignUp(cursor, 8)
+		fr.hasAsmSave = true
+		fr.asmSaveOffset = cursor
+		cursor += 15 * 8
 	}
 	if cursor == 0 && !hasCall {
 		fr.size = 0
@@ -323,6 +334,12 @@ func verifyFrame(fn *machine.Function, fr *x64Frame) error {
 			return fmt.Errorf("va register save area offset %d out of frame size %d", fr.vaSaveOffset, fr.size)
 		}
 		occupied = append(occupied, interval{fr.vaSaveOffset, fr.vaSaveOffset + 176, "va register save area"})
+	}
+	if fr.hasAsmSave {
+		if fr.asmSaveOffset < 0 || fr.asmSaveOffset%8 != 0 || fr.asmSaveOffset+120 > fr.size {
+			return fmt.Errorf("inline asm save area offset %d out of frame size %d", fr.asmSaveOffset, fr.size)
+		}
+		occupied = append(occupied, interval{fr.asmSaveOffset, fr.asmSaveOffset + 120, "inline asm save area"})
 	}
 	for i, s := range fn.Slots {
 		if s == nil {

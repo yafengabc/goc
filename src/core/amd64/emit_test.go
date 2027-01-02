@@ -81,7 +81,7 @@ func TestEmitX64WinStackArgsAndShadow(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := core.NewBuilder(fn)
-	b.Ret(fn.Params[7])
+	b.Ret(b.Add(fn.Params[3], fn.Params[7]))
 	if err := m.Verify(); err != nil {
 		t.Fatal(err)
 	}

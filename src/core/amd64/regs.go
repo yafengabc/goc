@@ -100,10 +100,12 @@ func x64AllocSpec(layout *core.TargetInfo) machine.RegAllocSpec {
 		clobber[r] = true
 	}
 	return machine.RegAllocSpec{
-		Class:       machine.GPR64,
-		Palette:     x64Palette(),
-		CallClobber: clobber,
-		SpillSlot:   x64SpillSlot,
+		Class:           machine.GPR64,
+		Palette:         x64Palette(),
+		CallClobber:     clobber,
+		SpillSlot:       x64SpillSlot,
+		CallSlotArgs:    true,
+		OptimisticColor: true,
 	}
 }
 
