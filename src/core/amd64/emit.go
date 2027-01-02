@@ -2,6 +2,7 @@ package amd64
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"goc/core"
@@ -159,7 +160,9 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 	}
 
 	// Global data (.data for initialized / reloc, .bss for zero-init).
-	emitGlobals(&out, m)
+	if err := emitGlobals(&out, m); err != nil {
+		return "", fmt.Errorf("x64 globals: %w", err)
+	}
 
 	out.WriteString("section .text\n")
 	for _, fn := range m.Functions {
@@ -1083,7 +1086,7 @@ func (e *asmEmitter) emitSwitch(in *machine.Instr) error {
 	return nil
 }
 
-func emitGlobals(out *strings.Builder, m *machine.Module) {
+func emitGlobals(out *strings.Builder, m *machine.Module) error {
 	var data, bss strings.Builder
 	hasData, hasBss := false, false
 	for _, g := range m.Globals {
@@ -1100,17 +1103,8 @@ func emitGlobals(out *strings.Builder, m *machine.Module) {
 				fmt.Fprintf(&data, "\talign %d\n", g.Align)
 			}
 			fmt.Fprintf(&data, "%s:\n", name)
-			if len(g.Relocs) > 0 {
-				for _, r := range g.Relocs {
-					sym := x64Sym(r.Symbol)
-					if r.Addend != 0 {
-						fmt.Fprintf(&data, "\tdq %s%+d\n", sym, r.Addend)
-					} else {
-						fmt.Fprintf(&data, "\tdq %s\n", sym)
-					}
-				}
-			} else {
-				emitByteRange(&data, g.Init)
+			if err := emitGlobalData(&data, g); err != nil {
+				return fmt.Errorf("global @%s: %w", g.Name, err)
 			}
 			continue
 		}
@@ -1129,6 +1123,45 @@ func emitGlobals(out *strings.Builder, m *machine.Module) {
 	if hasBss {
 		out.WriteString(bss.String())
 	}
+	return nil
+}
+
+// emitGlobalData renders a global's exact bytes in order, replacing each
+// pointer-sized relocation slot at its Offset with a dq reference. Mixed
+// initializers (an ordinary field before/after a pointer field, or an array
+// of pointers with NULL holes) must keep their non-reloc bytes and offsets.
+func emitGlobalData(b *strings.Builder, g *machine.Global) error {
+	size := g.Size
+	if int64(len(g.Init)) > size {
+		return fmt.Errorf("initializer length %d exceeds size %d", len(g.Init), size)
+	}
+	data := make([]byte, size)
+	copy(data, g.Init)
+	relocs := append([]machine.Reloc(nil), g.Relocs...)
+	sort.SliceStable(relocs, func(i, j int) bool { return relocs[i].Offset < relocs[j].Offset })
+	pos := int64(0)
+	for _, r := range relocs {
+		if r.Offset < pos {
+			return fmt.Errorf("relocation at offset %d overlaps earlier data (next offset %d)", r.Offset, pos)
+		}
+		if r.Offset < 0 || r.Offset+8 > size {
+			return fmt.Errorf("relocation at offset %d (+8) exceeds size %d", r.Offset, size)
+		}
+		if r.Offset > pos {
+			emitByteRange(b, data[pos:r.Offset])
+		}
+		sym := x64Sym(r.Symbol)
+		if r.Addend != 0 {
+			fmt.Fprintf(b, "\tdq %s%+d\n", sym, r.Addend)
+		} else {
+			fmt.Fprintf(b, "\tdq %s\n", sym)
+		}
+		pos = r.Offset + 8
+	}
+	if pos < size {
+		emitByteRange(b, data[pos:])
+	}
+	return nil
 }
 
 func emitByteRange(b *strings.Builder, data []byte) {

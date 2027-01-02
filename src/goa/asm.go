@@ -2229,13 +2229,9 @@ func (a *Assembler) emitDQ(rest string) error {
 		// to a label in the current unit or another object. Applying the
 		// relocation in a PE executable adds ImageBase (virtual), while a COFF
 		// object records IMAGE_REL_AMD64_ADDR64 for the linker.
-		symName := t
-		addend := int64(0)
-		if plus := strings.LastIndexByte(t, '+'); plus > 0 && plus < len(t)-1 {
-			if n, perr := strconv.ParseInt(t[plus+1:], 0, 64); perr == nil && isSymName(t[:plus]) {
-				symName = t[:plus]
-				addend = n
-			}
+		symName, addend := t, int64(0)
+		if s, n, ok := splitSymAddend(t); ok {
+			symName, addend = s, n
 		}
 		if !isSymName(symName) {
 			return fmt.Errorf("bad dq operand %q", t)
@@ -2249,6 +2245,26 @@ func (a *Assembler) emitDQ(rest string) error {
 		})
 	}
 	return nil
+}
+
+// splitSymAddend splits a symbol reference carrying a trailing +/- integer
+// addend ("sym+8", "sym-4"). Scanning from the right keeps the sign in the
+// addend while allowing the symbol's own characters (including '.') intact.
+func splitSymAddend(t string) (string, int64, bool) {
+	for i := len(t) - 1; i > 0; i-- {
+		if t[i] != '+' && t[i] != '-' {
+			continue
+		}
+		n, err := strconv.ParseInt(t[i:], 0, 64)
+		if err != nil {
+			return "", 0, false
+		}
+		if !isSymName(t[:i]) {
+			return "", 0, false
+		}
+		return t[:i], n, true
+	}
+	return "", 0, false
 }
 
 // emitAlign pads the current section to a byte boundary. Code sections pad

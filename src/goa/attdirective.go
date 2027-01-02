@@ -600,11 +600,16 @@ func attDataDQ(a *Assembler, rest string) error {
 		// A symbol: reserve 8 bytes and point them at it. The absolute+wide
 		// pair is what a data pointer slot needs -- it is dereferenced
 		// directly, so it must hold the full virtual address.
+		symName, addend := tok, int64(0)
+		if s, n, ok := splitSymAddend(tok); ok {
+			symName, addend = s, n
+		}
 		off := a.curOff()
 		a.emitInt64(0)
 		a.fixups = append(a.fixups, Fixup{
-			sect: a.cur, off: off, sym: a.qualify(tok),
+			sect: a.cur, off: off, sym: a.qualify(symName),
 			absolute: true, wide: true, virtual: true,
+			addend: int(addend),
 		})
 	}
 	return nil

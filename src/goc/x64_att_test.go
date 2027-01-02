@@ -186,6 +186,119 @@ int main(void) {
 	}
 }
 
+func TestX64MIRMixedGlobalRelocsObject(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "globals.c")
+	const source = `
+int a = 11;
+int arr[4] = {1, 2, 3, 4};
+int *pa = &arr[2];
+struct S { int tag; int *p; int tail; };
+struct S s = {7, &a, 9};
+int *ptrs[3] = {&a, 0, &a};
+int main(void) { return pa ? *pa + s.tag + s.tail + *s.p + *ptrs[2] : 0; }`
+	if err := os.WriteFile(src, []byte(source), 0644); err != nil {
+		t.Fatal(err)
+	}
+	objPath := filepath.Join(dir, "globals.o")
+	cfg, _ := parseArgs([]string{"-emit-x64-obj", "-x64-syntax=att", "-target", "linux64", "-o", objPath, src})
+	if cfg.x64SyntaxErr != "" {
+		t.Fatal(cfg.x64SyntaxErr)
+	}
+	if _, err := buildProgram(cfg, false); err != nil {
+		t.Fatalf("buildProgram: %v", err)
+	}
+	f, err := elf.Open(objPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	syms, err := f.Symbols()
+	if err != nil {
+		t.Fatal(err)
+	}
+	val := map[string]uint64{}
+	for _, s := range syms {
+		val[s.Name] = s.Value
+	}
+	for _, name := range []string{"a", "arr", "pa", "s", "ptrs", "main"} {
+		if _, ok := val[name]; !ok {
+			t.Fatalf("missing symbol %q: %v", name, val)
+		}
+	}
+	dataSec := f.Section(".data")
+	if dataSec == nil {
+		t.Fatal("missing .data")
+	}
+	data, err := dataSec.Data()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mixed struct layout: tag before the pointer slot and tail after it must
+	// survive; ptrs has a NULL hole between two pointer slots.
+	at := func(sym string, off int) byte {
+		i := int(val[sym]) + off
+		if i < 0 || i >= len(data) {
+			t.Fatalf("data index %d for %s+%d out of range %d", i, sym, off, len(data))
+		}
+		return data[i]
+	}
+	if at("s", 0) != 7 || at("s", 16) != 9 {
+		t.Fatalf("s mixed initializer bytes lost: tag=%d tail=%d", at("s", 0), at("s", 16))
+	}
+	if at("ptrs", 8) != 0 {
+		t.Fatalf("ptrs NULL hole changed: %d", at("ptrs", 8))
+	}
+	rela := f.Section(".rela.data")
+	if rela == nil {
+		t.Fatal("missing .rela.data")
+	}
+	rd, err := rela.Data()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rd) != 4*24 {
+		t.Fatalf(".rela.data has %d bytes, want 4 entries", len(rd))
+	}
+	bo := f.ByteOrder
+	type relEntry struct {
+		off    uint64
+		symIdx uint32
+		addend int64
+	}
+	got := map[uint64]relEntry{}
+	for i := 0; i < len(rd); i += 24 {
+		e := relEntry{
+			off:    bo.Uint64(rd[i : i+8]),
+			symIdx: uint32(bo.Uint64(rd[i+8:i+16]) >> 32),
+			addend: int64(bo.Uint64(rd[i+16 : i+24])),
+		}
+		got[e.off] = e
+	}
+	check := func(sym string, off int, target string, addend int64) {
+		t.Helper()
+		addr := val[sym] + uint64(off)
+		e, ok := got[addr]
+		if !ok {
+			t.Fatalf("missing relocation at %s+%d (%#x): %+v", sym, off, addr, got)
+		}
+		// debug/elf.File.Symbols omits the leading null symbol (symtab index
+		// 0), so an ELF relocation symbol index maps to syms[idx-1].
+		if e.symIdx == 0 || int(e.symIdx-1) >= len(syms) || syms[e.symIdx-1].Name != target || e.addend != addend {
+			name := "<out of range>"
+			if e.symIdx > 0 && int(e.symIdx-1) < len(syms) {
+				name = syms[e.symIdx-1].Name
+			}
+			t.Fatalf("reloc %s+%d = sym %d/%q addend %d, want %s+%d",
+				sym, off, e.symIdx, name, e.addend, target, addend)
+		}
+	}
+	check("pa", 0, "arr", 8)
+	check("s", 8, "a", 0)
+	check("ptrs", 0, "a", 0)
+	check("ptrs", 16, "a", 0)
+}
+
 func TestX64MIRObjCLI(t *testing.T) {
 	dir := t.TempDir()
 	src := filepath.Join(dir, "t.c")

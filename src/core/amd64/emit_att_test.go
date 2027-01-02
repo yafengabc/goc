@@ -64,6 +64,69 @@ func TestEmitX64ATTGlobalAlignment(t *testing.T) {
 	}
 }
 
+func TestEmitX64GlobalsMixedRelocs(t *testing.T) {
+	m := core.NewModule("globals", core.X86_64Linux())
+	a := m.NewGlobal("a", core.I32, 4)
+	a.Init = &core.Value{Kind: core.VConstInt, Type: core.I32, Int: 11}
+	s := m.NewGlobal("s", core.ArrayOf(core.I8, 24), 8)
+	s.InitBytes = make([]byte, 24)
+	s.InitBytes[0] = 7
+	s.InitBytes[16] = 9
+	s.InitPtrs = []core.GlobalReloc{{
+		Offset: 8,
+		Value:  &core.Value{Kind: core.VGlobal, Type: core.PtrTo(core.I32), Global: a},
+	}}
+	// A relocation-only global with a NULL hole between two pointer slots.
+	ptrs := m.NewGlobal("ptrs", core.ArrayOf(core.PtrTo(core.I32), 3), 8)
+	ptrs.InitBytes = make([]byte, 24)
+	ptrs.InitPtrs = []core.GlobalReloc{
+		{Offset: 0, Value: &core.Value{Kind: core.VGlobal, Type: core.PtrTo(core.I32), Global: a}},
+		{Offset: 16, Value: &core.Value{Kind: core.VGlobal, Type: core.PtrTo(core.I32), Global: a}},
+	}
+	fn, err := m.NewFunction("main", core.FuncOf(core.I64, nil, false), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	b.Ret(b.ConstInt(0, core.I64))
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	mir, err := LowerModule(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	att, err := EmitModuleWithOptions(mir, EmitOptions{Verify: machine.VerifyFull, Syntax: SyntaxATT})
+	if err != nil {
+		t.Fatalf("emit AT&T: %v", err)
+	}
+	for _, want := range []string{
+		"s:\n\t.byte 7, 0, 0, 0, 0, 0, 0, 0\n\t.quad a\n\t.byte 9, 0, 0, 0, 0, 0, 0, 0\n",
+		"ptrs:\n\t.quad a\n\t.byte 0, 0, 0, 0, 0, 0, 0, 0\n\t.quad a\n",
+	} {
+		if !strings.Contains(att, want) {
+			t.Fatalf("mixed global layout missing %q:\n%s", want, att)
+		}
+	}
+
+	// Bad relocations must be diagnosed, not silently truncated.
+	var sb strings.Builder
+	if err := emitGlobalData(&sb, &machine.Global{
+		Size:   8,
+		Relocs: []machine.Reloc{{Offset: 4, Symbol: "a"}},
+	}); err == nil {
+		t.Fatal("expected relocation out-of-range error")
+	}
+	sb.Reset()
+	if err := emitGlobalData(&sb, &machine.Global{
+		Size:   16,
+		Init:   make([]byte, 16),
+		Relocs: []machine.Reloc{{Offset: 8, Symbol: "a"}, {Offset: 4, Symbol: "b"}},
+	}); err == nil {
+		t.Fatal("expected overlapping relocation error")
+	}
+}
+
 func TestIntelToATTSSEForms(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"movsd xmm0, qword [rsp+8]", "movsd 8(%rsp), %xmm0"},

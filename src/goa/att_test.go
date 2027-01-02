@@ -421,6 +421,34 @@ func TestATTBssSection(t *testing.T) {
 	}
 }
 
+func TestDataSymbolAddends(t *testing.T) {
+	att := "\t.data\n\t.quad\tG_v+8\n\t.quad\tG_v-4\n"
+	a := NewAssembler()
+	if err := attAssemble(a, att); err != nil {
+		t.Fatalf("AT&T assemble: %v", err)
+	}
+	if len(a.fixups) != 2 {
+		t.Fatalf("AT&T fixups = %d, want 2", len(a.fixups))
+	}
+	for i, want := range []struct {
+		sym    string
+		addend int
+	}{{"G_v", 8}, {"G_v", -4}} {
+		f := a.fixups[i]
+		if f.sym != want.sym || f.addend != want.addend || !f.absolute || !f.wide {
+			t.Errorf("AT&T fixup[%d] = %+v, want sym=%s addend=%d wide absolute", i, f, want.sym, want.addend)
+		}
+	}
+	native := NewAssembler()
+	if err := native.Assemble("section .data\n\tdq G_v+8\n\tdq G_v-4\n"); err != nil {
+		t.Fatalf("native assemble: %v", err)
+	}
+	if len(native.fixups) != 2 || native.fixups[0].sym != "G_v" || native.fixups[0].addend != 8 ||
+		native.fixups[1].sym != "G_v" || native.fixups[1].addend != -4 {
+		t.Fatalf("native fixups = %+v", native.fixups)
+	}
+}
+
 // TestATTAlignPadding checks that alignment directives really move the next
 // label: goa's AT&T front end used to ignore them, which left adjacent globals
 // at unaligned offsets in COFF/ELF objects.
