@@ -3,7 +3,6 @@ package core
 import (
 	"fmt"
 	"math"
-	"sort"
 	"strings"
 )
 
@@ -992,84 +991,28 @@ func runLICM(fn *Function) bool {
 	if fn == nil {
 		return false
 	}
-	cfg := BuildCFG(fn)
-	dt := Dominators(fn, cfg)
-	if cfg == nil || dt == nil {
+	loopInfo := ComputeLoopInfo(fn)
+	if loopInfo == nil {
 		return false
 	}
 	changed := false
-	loopByHeader := map[*Block]map[*Block]bool{}
-	for _, b := range fn.Blocks {
-		for _, s := range cfg.Succs[b] {
-			if !dt.Dominates(s, b) {
-				continue
-			}
-			loop := loopByHeader[s]
-			if loop == nil {
-				loop = map[*Block]bool{s: true}
-				loopByHeader[s] = loop
-			}
-			stack := []*Block{b}
-			for len(stack) > 0 {
-				x := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
-				if loop[x] {
-					continue
-				}
-				loop[x] = true
-				if x == s {
-					continue
-				}
-				for _, p := range cfg.Preds[x] {
-					stack = append(stack, p)
-				}
-			}
-		}
-	}
-	type loopInfo struct {
-		header    *Block
-		blocks    map[*Block]bool
-		preheader *Block
-	}
-	var loops []loopInfo
-	for h, blocks := range loopByHeader {
-		var pre *Block
-		outside := 0
-		for _, p := range cfg.Preds[h] {
-			if !blocks[p] {
-				outside++
-				pre = p
-			}
-		}
-		if outside != 1 || pre == nil || len(pre.Instrs) == 0 {
+	for _, li := range loopInfo.InnermostFirst() {
+		if li.Preheader == nil {
 			continue
 		}
-		term := pre.Instrs[len(pre.Instrs)-1]
-		if term.Op != OpBr || term.Target != h {
-			continue
-		}
-		loops = append(loops, loopInfo{header: h, blocks: blocks, preheader: pre})
-	}
-	sort.Slice(loops, func(i, j int) bool {
-		if len(loops[i].blocks) != len(loops[j].blocks) {
-			return len(loops[i].blocks) < len(loops[j].blocks)
-		}
-		return loops[i].header.Name < loops[j].header.Name
-	})
-	for _, li := range loops {
 		for {
 			moved := false
 			for _, b := range fn.Blocks {
-				if !li.blocks[b] {
+				if !li.Blocks[b] {
 					continue
 				}
 				kept := make([]*Instr, 0, len(b.Instrs))
 				for _, in := range b.Instrs {
-					if !isHoistableInstr(in, li.blocks) {
+					if !isHoistableInstr(in, li.Blocks) {
 						kept = append(kept, in)
 						continue
 					}
-					ph := li.preheader
+					ph := li.Preheader
 					term := ph.Instrs[len(ph.Instrs)-1]
 					ph.Instrs = append(ph.Instrs[:len(ph.Instrs)-1], in, term)
 					in.Result.Block = ph

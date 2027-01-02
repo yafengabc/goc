@@ -2,7 +2,6 @@ package core
 
 import (
 	"fmt"
-	"sort"
 )
 
 // Loop strength reduction for array/pointer GEPs driven by a simple counted
@@ -21,90 +20,6 @@ type lsrInduction struct {
 	phi  *Instr
 	init *Value
 	step *Value
-}
-
-type lsrLoop struct {
-	header    *Block
-	blocks    map[*Block]bool
-	preheader *Block
-	latch     *Block
-}
-
-func lsrFindLoops(fn *Function, cfg *CFG, dt *DominatorTree) []lsrLoop {
-	loopsByHeader := map[*Block]map[*Block]bool{}
-	for _, b := range fn.Blocks {
-		for _, s := range cfg.Succs[b] {
-			if dt == nil || !dt.Dominates(s, b) {
-				continue
-			}
-			loop := loopsByHeader[s]
-			if loop == nil {
-				loop = map[*Block]bool{s: true}
-				loopsByHeader[s] = loop
-			}
-			stack := []*Block{b}
-			for len(stack) > 0 {
-				x := stack[len(stack)-1]
-				stack = stack[:len(stack)-1]
-				if loop[x] {
-					continue
-				}
-				loop[x] = true
-				if x == s {
-					continue
-				}
-				for _, p := range cfg.Preds[x] {
-					stack = append(stack, p)
-				}
-			}
-		}
-	}
-	var out []lsrLoop
-	for h, blocks := range loopsByHeader {
-		preds := cfg.Preds[h]
-		if len(preds) != 2 {
-			continue
-		}
-		var pre, latch *Block
-		for _, p := range preds {
-			if blocks[p] {
-				latch = p
-			} else {
-				pre = p
-			}
-		}
-		if pre == nil || latch == nil || pre == latch {
-			continue
-		}
-		if len(pre.Instrs) == 0 || len(latch.Instrs) == 0 {
-			continue
-		}
-		pt := pre.Instrs[len(pre.Instrs)-1]
-		lt := latch.Instrs[len(latch.Instrs)-1]
-		preOK := false
-		if pt != nil {
-			switch pt.Op {
-			case OpBr:
-				preOK = pt.Target == h
-			case OpCondBr:
-				preOK = pt.True == h || pt.False == h
-			}
-		}
-		if !preOK {
-			continue
-		}
-		if lt == nil || lt.Op != OpBr || lt.Target != h {
-			continue
-		}
-		out = append(out, lsrLoop{header: h, blocks: blocks, preheader: pre, latch: latch})
-	}
-	sort.Slice(out, func(i, j int) bool {
-		if len(out[i].blocks) != len(out[j].blocks) {
-			return len(out[i].blocks) < len(out[j].blocks)
-		}
-		return out[i].header.Name < out[j].header.Name
-	})
-	return out
 }
 
 func insertBeforeTerminator(b *Block, in *Instr) {
@@ -296,9 +211,10 @@ func runLSR(fn *Function) bool {
 		return false
 	}
 	changed := false
-	cfg := BuildCFG(fn)
-	dt := Dominators(fn, cfg)
-	loops := lsrFindLoops(fn, cfg, dt)
+	li := ComputeLoopInfo(fn)
+	if li == nil {
+		return false
+	}
 	repl := map[*Value]*Value{}
 	var ti *TargetInfo
 	if fn.Module != nil {
@@ -307,10 +223,21 @@ func runLSR(fn *Function) bool {
 	if ti == nil {
 		ti = X86_64Windows()
 	}
-	for _, lp := range loops {
+	for _, lp := range li.InnermostFirst() {
+		// LSR needs exactly one latch and one pre-loop predecessor. The
+		// pre-loop predecessor may end in br or condbr to the header, while
+		// the latch must unconditionally jump back to the header.
+		if len(lp.BackEdges) != 1 || len(lp.Predecessors) != 1 {
+			continue
+		}
+		latch := lp.BackEdges[0]
+		pre := lp.Predecessors[0]
+		if latch == pre || !blockBranchesTo(pre, lp.Header) || !blockUncondBranchTo(latch, lp.Header) {
+			continue
+		}
 		// Collect induction phis in the loop header.
 		var inds []lsrInduction
-		for _, in := range lp.header.Instrs {
+		for _, in := range lp.Header.Instrs {
 			if in == nil || in.Op != OpPhi {
 				break
 			}
@@ -322,9 +249,9 @@ func runLSR(fn *Function) bool {
 			}
 			var init, upd *Value
 			for _, inc := range in.Incoming {
-				if inc.Block == lp.preheader {
+				if inc.Block == pre {
 					init = inc.Value
-				} else if inc.Block == lp.latch {
+				} else if inc.Block == latch {
 					upd = inc.Value
 				}
 			}
@@ -332,7 +259,7 @@ func runLSR(fn *Function) bool {
 				continue
 			}
 			ud := upd.Def
-			if (ud.Op != OpAdd && ud.Op != OpSub) || upd.Block == nil || !lp.blocks[upd.Block] {
+			if (ud.Op != OpAdd && ud.Op != OpSub) || upd.Block == nil || !lp.Blocks[upd.Block] {
 				continue
 			}
 			var step *Value
@@ -348,7 +275,7 @@ func runLSR(fn *Function) bool {
 				nc.Int = canonicalInt64(-ud.Args[1].Int, in.Result.Type)
 				step = nc
 			}
-			if step == nil || step.Type == nil || !step.Type.IsInt() || valueDefinedInLoop(step, lp.blocks) {
+			if step == nil || step.Type == nil || !step.Type.IsInt() || valueDefinedInLoop(step, lp.Blocks) {
 				continue
 			}
 			inds = append(inds, lsrInduction{phi: in, init: init, step: step})
@@ -359,7 +286,7 @@ func runLSR(fn *Function) bool {
 		// Pointer phis shared by identical (base, leading indices, induction).
 		ptrPhis := map[string]*Value{}
 		for _, b := range fn.Blocks {
-			if !lp.blocks[b] {
+			if !lp.Blocks[b] {
 				continue
 			}
 			for _, in := range b.Instrs {
@@ -367,12 +294,12 @@ func runLSR(fn *Function) bool {
 					continue
 				}
 				base := in.Args[0]
-				if valueDefinedInLoop(base, lp.blocks) {
+				if valueDefinedInLoop(base, lp.Blocks) {
 					continue
 				}
 				leadingOK := true
 				for _, a := range in.Args[1 : len(in.Args)-1] {
-					if valueDefinedInLoop(a, lp.blocks) {
+					if valueDefinedInLoop(a, lp.Blocks) {
 						leadingOK = false
 						break
 					}
@@ -382,7 +309,7 @@ func runLSR(fn *Function) bool {
 				}
 				last := in.Args[len(in.Args)-1]
 				for _, ind := range inds {
-					aff, aok := lsrParseAffine(last, ind.phi.Result, lp.blocks, 0)
+					aff, aok := lsrParseAffine(last, ind.phi.Result, lp.Blocks, 0)
 					if !aok || aff.coeff <= 0 {
 						continue
 					}
@@ -429,8 +356,8 @@ func runLSR(fn *Function) bool {
 								r := fn.newValue(VReg, ivType, "")
 								add := &Instr{Op: OpAdd, Args: []*Value{aff.base, ind.init}, Result: r, Line: in.Line}
 								r.Def = add
-								r.Block = lp.preheader
-								insertBeforeTerminator(lp.preheader, add)
+								r.Block = pre
+								insertBeforeTerminator(pre, add)
 								initExpr = r
 							}
 						} else {
@@ -444,8 +371,8 @@ func runLSR(fn *Function) bool {
 								r := fn.newValue(VReg, ivType, "")
 								mul := &Instr{Op: OpMul, Args: []*Value{ind.init, coeffVal}, Result: r, Line: in.Line}
 								r.Def = mul
-								r.Block = lp.preheader
-								insertBeforeTerminator(lp.preheader, mul)
+								r.Block = pre
+								insertBeforeTerminator(pre, mul)
 								scaled = r
 							}
 							if aff.base == nil {
@@ -460,8 +387,8 @@ func runLSR(fn *Function) bool {
 								r := fn.newValue(VReg, ivType, "")
 								add := &Instr{Op: OpAdd, Args: []*Value{aff.base, scaled}, Result: r, Line: in.Line}
 								r.Def = add
-								r.Block = lp.preheader
-								insertBeforeTerminator(lp.preheader, add)
+								r.Block = pre
+								insertBeforeTerminator(pre, add)
 								initExpr = r
 							}
 						}
@@ -471,8 +398,8 @@ func runLSR(fn *Function) bool {
 						initRes := fn.newValue(VReg, ptrType, "")
 						initIn := &Instr{Op: OpGEP, Args: initArgs, Result: initRes, Line: in.Line}
 						initRes.Def = initIn
-						initRes.Block = lp.preheader
-						insertBeforeTerminator(lp.preheader, initIn)
+						initRes.Block = pre
+						insertBeforeTerminator(pre, initIn)
 
 						// Pointer increment in the latch: gep ptrPhi, step*coeff.
 						advance := ind.step
@@ -485,28 +412,28 @@ func runLSR(fn *Function) bool {
 								r := fn.newValue(VReg, stepType, "")
 								mul := &Instr{Op: OpMul, Args: []*Value{ind.step, coeffVal}, Result: r, Line: in.Line}
 								r.Def = mul
-								r.Block = lp.preheader
-								insertBeforeTerminator(lp.preheader, mul)
+								r.Block = pre
+								insertBeforeTerminator(pre, mul)
 								advance = r
 							}
 						}
 						updRes := fn.newValue(VReg, ptrType, "")
 						updIn := &Instr{Op: OpGEP, Args: []*Value{ptrPhi, advance}, Result: updRes, Line: in.Line}
 						updRes.Def = updIn
-						updRes.Block = lp.latch
-						insertBeforeTerminator(lp.latch, updIn)
+						updRes.Block = latch
+						insertBeforeTerminator(latch, updIn)
 
 						phiIn := &Instr{
 							Op:     OpPhi,
 							Result: ptrPhi,
 							Incoming: []PhiIncoming{
-								{Value: initRes, Block: lp.preheader},
-								{Value: updRes, Block: lp.latch},
+								{Value: initRes, Block: pre},
+								{Value: updRes, Block: latch},
 							},
 						}
 						ptrPhi.Def = phiIn
-						ptrPhi.Block = lp.header
-						insertPhiAfterPhis(lp.header, phiIn)
+						ptrPhi.Block = lp.Header
+						insertPhiAfterPhis(lp.Header, phiIn)
 						ptrPhis[key] = ptrPhi
 					}
 					if !ptrPhi.Type.Equal(in.Result.Type) {

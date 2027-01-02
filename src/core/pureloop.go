@@ -248,58 +248,25 @@ func runFoldPureLoops(fn *Function) bool {
 	if fn == nil || len(fn.Blocks) < 2 {
 		return false
 	}
-	cfg := BuildCFG(fn)
-	dt := Dominators(fn, cfg)
-	if cfg == nil || dt == nil {
+	loopInfo := ComputeLoopInfo(fn)
+	if loopInfo == nil {
 		return false
 	}
+	dt := loopInfo.Dominators
 	for _, header := range fn.Blocks {
 		if header == nil {
 			continue
 		}
-		var backedges, outside []*Block
-		for _, p := range cfg.Preds[header] {
-			if p == nil {
-				continue
-			}
-			if p == header || dt.Dominates(header, p) {
-				backedges = append(backedges, p)
-			} else {
-				outside = append(outside, p)
-			}
-		}
-		if len(backedges) == 0 || len(outside) != 1 {
+		lp := loopInfo.LoopFor(header)
+		if lp == nil || len(lp.BackEdges) == 0 || lp.Preheader == nil {
 			continue
 		}
-		pre := outside[0]
-		if pre == nil || pre == header || len(pre.Instrs) == 0 {
-			continue
-		}
-		pt := pre.Instrs[len(pre.Instrs)-1]
-		if pt == nil || pt.Op != OpBr || pt.Target != header {
+		pre := lp.Preheader
+		if pre == header {
 			continue
 		}
 
-		// Natural loop region: header plus all blocks that reach a latch
-		// without passing through the header's outside edge.
-		body := map[*Block]bool{header: true}
-		var stack []*Block
-		for _, latch := range backedges {
-			if latch != header && !body[latch] {
-				body[latch] = true
-				stack = append(stack, latch)
-			}
-		}
-		for len(stack) > 0 {
-			x := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			for _, q := range cfg.Preds[x] {
-				if q != nil && !body[q] {
-					body[q] = true
-					stack = append(stack, q)
-				}
-			}
-		}
+		body := lp.Blocks
 		if body[pre] {
 			continue
 		}
@@ -626,7 +593,7 @@ func runFoldPureLoops(fn *Function) bool {
 		for _, ep := range exitPhis {
 			ep.phi.Incoming = append(ep.phi.Incoming, PhiIncoming{Value: apply(ep.val), Block: pre})
 		}
-		pt = pre.Instrs[len(pre.Instrs)-1]
+		pt := pre.Instrs[len(pre.Instrs)-1]
 		pt.Target = exitTarget
 		return true
 	}
