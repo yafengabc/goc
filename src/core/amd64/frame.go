@@ -39,9 +39,7 @@ func layoutFrame(fn *machine.Function, color map[int]int, abi core.TargetABI) (*
 		return nil, fmt.Errorf("nil function")
 	}
 	fr := &x64Frame{saveOffsets: map[int]int64{}, allocaOffsets: map[*machine.Instr]int64{}}
-	nInt := len(abi.IntArgRegs())
 	shadow := abi.ShadowBytes()
-	wordBytes := int64(abi.WordBytes())
 	hasCall := false
 	for _, b := range fn.Blocks {
 		if b == nil {
@@ -67,15 +65,20 @@ func layoutFrame(fn *machine.Function, color map[int]int, abi core.TargetABI) (*
 				}
 			case machine.OpCall:
 				hasCall = true
-				nargs := len(in.Args)
-				if in.Indirect {
-					nargs--
+				callArgs := in.Args
+				if in.Indirect && len(callArgs) > 0 {
+					callArgs = callArgs[1:]
 				}
-				stackArgs := nargs - nInt
-				if stackArgs < 0 {
-					stackArgs = 0
+				infos := make([]x64ArgInfo, 0, len(callArgs))
+				for _, a := range callArgs {
+					cls, bits := x64OperandClassBits(fn, a)
+					infos = append(infos, x64ArgInfo{class: cls, bits: bits})
 				}
-				need := alignUp(shadow+int64(stackArgs)*wordBytes, 16)
+				_, end := x64LayoutArgs(abi, infos)
+				need := alignUp(end, 16)
+				if need < shadow {
+					need = alignUp(shadow, 16)
+				}
 				if need > fr.outgoing {
 					fr.outgoing = need
 				}
@@ -87,6 +90,17 @@ func layoutFrame(fn *machine.Function, color map[int]int, abi core.TargetABI) (*
 	for _, c := range color {
 		if isX64CalleeSaved(abi, c) {
 			used[c] = true
+		}
+	}
+	// XMM15 is reserved as the XMM scratch for parallel moves/float binary
+	// aliases. On Win64 it is callee-saved, so save it whenever the function
+	// allocates any XMM value (even if the scratch ends up unused).
+	if isX64CalleeSaved(abi, scratchXMM) {
+		for _, c := range color {
+			if c >= RegXMM0 {
+				used[scratchXMM] = true
+				break
+			}
 		}
 	}
 	for r := range used {
@@ -121,6 +135,13 @@ func layoutFrame(fn *machine.Function, color map[int]int, abi core.TargetABI) (*
 		}
 	}
 	for _, r := range fr.savedRegs {
+		if r >= RegXMM0 {
+			// Callee-saved XMM registers hold the full 128-bit value.
+			cursor = alignUp(cursor, 16)
+			fr.saveOffsets[r] = cursor
+			cursor += 16
+			continue
+		}
 		cursor = alignUp(cursor, 8)
 		fr.saveOffsets[r] = cursor
 		cursor += 8
@@ -192,7 +213,7 @@ func VerifyPostRA(fn *machine.Function, res *machine.RegAllocResult, fr *x64Fram
 		return err
 	}
 	if err := machine.VerifyPhysical(fn, res.Color, machine.PhysicalOptions{
-		PhysCount:    16,
+		PhysCount:    32,
 		ReadOnlyPhys: map[int]bool{RegRSP: true},
 	}); err != nil {
 		return err
@@ -236,7 +257,7 @@ func verifyFrame(fn *machine.Function, fr *x64Frame) error {
 	}
 	var occupied []interval
 	for _, r := range fr.savedRegs {
-		if r < 0 || r >= 16 || r == RegRSP {
+		if r < 0 || r >= 32 || r == RegRSP {
 			return fmt.Errorf("frame saved register %d is invalid", r)
 		}
 		if seenRegs[r] {
@@ -247,10 +268,14 @@ func verifyFrame(fn *machine.Function, fr *x64Frame) error {
 		if !ok {
 			return fmt.Errorf("frame missing save offset for register %d", r)
 		}
-		if off < 0 || off%8 != 0 || off+8 > fr.size {
+		size := int64(8)
+		if r >= RegXMM0 {
+			size = 16
+		}
+		if off < 0 || off%8 != 0 || off+size > fr.size {
 			return fmt.Errorf("saved register %d offset %d out of frame size %d", r, off, fr.size)
 		}
-		occupied = append(occupied, interval{off, off + 8, fmt.Sprintf("save r%d", r)})
+		occupied = append(occupied, interval{off, off + size, fmt.Sprintf("save r%d", r)})
 	}
 	if len(fr.saveOffsets) != len(fr.savedRegs) {
 		return fmt.Errorf("frame has %d save offsets for %d saved registers", len(fr.saveOffsets), len(fr.savedRegs))

@@ -105,24 +105,23 @@ func x64Sym(s string) string {
 	return b.String()
 }
 
-// checkEmitFunctionSupported rejects functions outside the GPR64 scalar subset
-// before register allocation. Floating-point/XMM values and variadic frames
-// need target ABI handling (XMM argument banks, register save areas) that this
-// emitter does not implement yet, so refuse them explicitly instead of
-// allocating them as GPRs and emitting wrong code.
+// checkEmitFunctionSupported rejects functions outside the scalar GPR/XMM
+// subset (variadic frames still need a register save area).
 func checkEmitFunctionSupported(fn *machine.Function) error {
 	if fn == nil {
 		return nil
 	}
 	if fn.Variadic {
-		return fmt.Errorf("variadic functions are not supported by the x64 GPR emitter yet")
+		return fmt.Errorf("variadic functions are not supported by the x64 GPR/XMM emitter yet")
 	}
 	for _, v := range fn.VRegs {
 		if v == nil {
 			continue
 		}
-		if v.Class == machine.FPR32 || v.Class == machine.FPR64 {
-			return fmt.Errorf("floating-point register class %s is not supported by the x64 GPR emitter yet", v.Class)
+		switch v.Class {
+		case machine.GPR64, machine.FPR32, machine.FPR64:
+		default:
+			return fmt.Errorf("register class %s is not supported by the x64 emitter", v.Class)
 		}
 	}
 	return nil
@@ -189,13 +188,13 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 		if err := checkEmitFunctionSupported(fn); err != nil {
 			return "", fmt.Errorf("x64 emit @%s: %w", fn.Name, err)
 		}
-		res, err := machine.AllocateRegisters(fn, x64AllocSpec(layout))
+		res, err := machine.AllocateRegistersForClasses(fn, x64AllocSpecs(layout))
 		if err != nil {
 			return "", fmt.Errorf("x64 regalloc @%s: %w", fn.Name, err)
 		}
 		machine.CleanupSpillSlots(fn)
 		if opts.Verify == machine.VerifyFull {
-			if err := machine.VerifyRA(fn, res, x64AllocSpec(layout)); err != nil {
+			if err := machine.VerifyRAForClasses(fn, res, x64AllocSpecs(layout)); err != nil {
 				return "", fmt.Errorf("x64 post-RA verify @%s: %w", fn.Name, err)
 			}
 		}
@@ -450,7 +449,11 @@ func (e *asmEmitter) emitPrologue(fn *machine.Function, paramColors []int) error
 		e.emitf("sub %s, %d", regName(RegRSP), e.frame.size)
 	}
 	for _, r := range e.frame.savedRegs {
-		e.emitf("mov [%s+%d], %s", regName(RegRSP), e.frame.saveOffsets[r], regName(r))
+		if isXMM(r) {
+			e.emitf("movdqu [%s+%d], %s", regName(RegRSP), e.frame.saveOffsets[r], xmmName(r))
+		} else {
+			e.emitf("mov [%s+%d], %s", regName(RegRSP), e.frame.saveOffsets[r], regName(r))
+		}
 	}
 	return e.emitParams(fn, paramColors)
 }
@@ -476,29 +479,55 @@ func (e *asmEmitter) emitParams(fn *machine.Function, paramColors []int) error {
 	if len(fn.ParamBits) != len(fn.Params) {
 		return fmt.Errorf("parameter signature mismatch (%d vs %d)", len(fn.ParamBits), len(fn.Params))
 	}
-	argRegs := e.abi.IntArgRegs()
-	nInt := len(argRegs)
+	infos := make([]x64ArgInfo, len(fn.Params))
+	for i, p := range fn.Params {
+		cls, bits := e.vregClass(p)
+		infos[i] = x64ArgInfo{class: cls, bits: bits}
+	}
+	locs, _ := x64LayoutArgs(e.abi, infos)
 	spilled := func(i int) bool { return i < len(fn.ParamSlots) && fn.ParamSlots[i] >= 0 }
 
-	// 1. Spilled register parameters: store the incoming ABI register before
-	// any parallel parameter move can overwrite it.
+	// 1. Spilled parameters: save the incoming register (or copy an incoming
+	// stack slot) before any parallel parameter move can overwrite it.
 	for i := range fn.Params {
-		if !spilled(i) || i >= nInt {
+		if !spilled(i) {
 			continue
 		}
+		loc := locs[i]
 		slot := fn.Slots[fn.ParamSlots[i]]
-		e.emitf("mov %s, %s", regMem(RegRSP, slot.Offset), regName(argRegs[i]))
+		if slot == nil {
+			return fmt.Errorf("parameter %d has invalid spill slot", i)
+		}
+		if loc.onStack {
+			inOff := e.frame.size + 8 + loc.stack
+			if loc.isFloat() {
+				suf, _ := xmmSuffix(loc.bits)
+				e.emitf("mov%s %s, [%s+%d]", suf, xmmName(scratchXMM), regName(RegRSP), inOff)
+				e.emitf("mov%s [%s+%d], %s", suf, regName(RegRSP), slot.Offset, xmmName(scratchXMM))
+			} else {
+				e.emitf("mov %s, [%s+%d]", regName(scratch0), regName(RegRSP), inOff)
+				e.emitf("mov [%s+%d], %s", regName(RegRSP), slot.Offset, regName(scratch0))
+			}
+			continue
+		}
+		if loc.reg < 0 {
+			return fmt.Errorf("parameter %d has neither ABI register nor stack location", i)
+		}
+		if err := e.emitStorePhys(regMem(RegRSP, slot.Offset), loc.reg, loc.bits); err != nil {
+			return fmt.Errorf("spill parameter %d: %w", i, err)
+		}
 	}
 	// 2. Register parameters: a true parallel copy handles cycles.
 	var moves []parallelMove
 	for i := range fn.Params {
-		if i >= nInt || spilled(i) {
+		loc := locs[i]
+		if loc.onStack || loc.reg < 0 || spilled(i) {
 			continue
 		}
 		if i >= len(paramColors) || paramColors[i] < 0 {
 			return fmt.Errorf("parameter %d has no color", i)
 		}
-		moves = append(moves, parallelMove{dst: paramColors[i], src: machine.Phys(argRegs[i])})
+		moves = append(moves, parallelMove{dst: paramColors[i], src: machine.Phys(loc.reg)})
 	}
 	for _, in := range resolveParallel(moves, scratch0) {
 		if err := e.emitInstr(in); err != nil {
@@ -508,14 +537,21 @@ func (e *asmEmitter) emitParams(fn *machine.Function, paramColors []int) error {
 	// 3. Stack parameters, after register moves so their colors may reuse the
 	// (now dead) incoming ABI registers.
 	for i := range fn.Params {
-		if i < nInt || spilled(i) {
+		loc := locs[i]
+		if !loc.onStack || spilled(i) {
 			continue
 		}
 		if i >= len(paramColors) || paramColors[i] < 0 {
 			return fmt.Errorf("parameter %d has no color", i)
 		}
-		inOff := e.frame.size + 8 + paramStackOffset(e.abi, i)
-		e.emitf("mov %s, [%s+%d]", regName(paramColors[i]), regName(RegRSP), inOff)
+		inOff := e.frame.size + 8 + loc.stack
+		bits := loc.bits
+		if !loc.isFloat() {
+			bits = 64
+		}
+		if err := e.emitLoadPhys(paramColors[i], regMem(RegRSP, inOff), bits, false); err != nil {
+			return fmt.Errorf("load stack parameter %d: %w", i, err)
+		}
 	}
 	return nil
 }
@@ -526,13 +562,33 @@ func (e *asmEmitter) emitEpilogue(in *machine.Instr) error {
 		if err != nil {
 			return err
 		}
-		if r != RegRAX {
-			e.emitf("mov %s, %s", regName(RegRAX), regName(r))
+		cls, _ := e.operandClassBits(in.Args[0])
+		if cls == machine.FPR32 || cls == machine.FPR64 {
+			fret := e.abi.FloatReturnRegs()
+			ret := RegXMM0
+			if len(fret) > 0 {
+				ret = fret[0]
+			}
+			if r != ret {
+				e.emitXMMMove(ret, r)
+			}
+		} else {
+			ret := RegRAX
+			if rr := e.abi.ReturnRegs(); len(rr) > 0 {
+				ret = rr[0]
+			}
+			if r != ret {
+				e.emitf("mov %s, %s", regName(ret), regName(r))
+			}
 		}
 	}
 	for i := len(e.frame.savedRegs) - 1; i >= 0; i-- {
 		r := e.frame.savedRegs[i]
-		e.emitf("mov %s, [%s+%d]", regName(r), regName(RegRSP), e.frame.saveOffsets[r])
+		if isXMM(r) {
+			e.emitf("movdqu %s, [%s+%d]", xmmName(r), regName(RegRSP), e.frame.saveOffsets[r])
+		} else {
+			e.emitf("mov %s, [%s+%d]", regName(r), regName(RegRSP), e.frame.saveOffsets[r])
+		}
 	}
 	if e.frame.size > 0 {
 		e.emitf("add %s, %d", regName(RegRSP), e.frame.size)
@@ -553,33 +609,73 @@ func (e *asmEmitter) emitCall(in *machine.Instr) error {
 	} else if in.Callee == "" {
 		return fmt.Errorf("direct call without callee")
 	}
-	argRegs := e.abi.IntArgRegs()
-	nInt := len(argRegs)
+	infos := make([]x64ArgInfo, len(args))
+	for i, a := range args {
+		cls, bits := e.operandClassBits(a)
+		infos[i] = x64ArgInfo{class: cls, bits: bits}
+	}
+	locs, _ := x64LayoutArgs(e.abi, infos)
 	// Stack arguments first, before register moves clobber sources.
-	for i := nInt; i < len(args); i++ {
-		off := e.abi.ShadowBytes() + int64(i-nInt)*int64(e.abi.WordBytes())
-		r, err := e.operandReg(args[i], scratch1)
-		if err != nil {
-			return fmt.Errorf("call stack arg %d: %w", i, err)
+	for i, a := range args {
+		loc := locs[i]
+		if !loc.onStack {
+			continue
 		}
-		e.emitf("mov [%s+%d], %s", regName(RegRSP), off, regName(r))
+		mem := regMem(RegRSP, loc.stack)
+		if loc.isFloat() {
+			if a.Kind != machine.OpndReg && a.Kind != machine.OpndPhys {
+				return fmt.Errorf("call stack arg %d: float operand %s must be in a register", i, a)
+			}
+			r, err := e.regOf(a)
+			if err != nil {
+				return fmt.Errorf("call stack arg %d: %w", i, err)
+			}
+			if err := e.emitStorePhys(mem, r, loc.bits); err != nil {
+				return fmt.Errorf("call stack arg %d: %w", i, err)
+			}
+		} else {
+			r, err := e.operandReg(a, scratch1)
+			if err != nil {
+				return fmt.Errorf("call stack arg %d: %w", i, err)
+			}
+			e.emitf("mov %s, %s", mem, regName(r))
+		}
+	}
+	// Indirect target is captured before register moves clobber GPR inputs.
+	targetReg := -1
+	if in.Indirect {
+		r, err := e.regOf(targetOp)
+		if err != nil {
+			return fmt.Errorf("indirect call target: %w", err)
+		}
+		if r != RegRAX {
+			e.emitf("mov %s, %s", regName(RegRAX), regName(r))
+		}
+		targetReg = RegRAX
 	}
 	var moves []parallelMove
-	for i := 0; i < len(args) && i < nInt; i++ {
+	for i, a := range args {
+		loc := locs[i]
+		if loc.onStack || loc.reg < 0 {
+			continue
+		}
 		var src machine.Operand
-		switch args[i].Kind {
+		switch a.Kind {
 		case machine.OpndReg, machine.OpndPhys:
-			r, err := e.regOf(args[i])
+			r, err := e.regOf(a)
 			if err != nil {
 				return err
 			}
 			src = machine.Phys(r)
 		case machine.OpndImm, machine.OpndSym:
-			src = args[i]
+			if loc.isFloat() {
+				return fmt.Errorf("call arg %d: float operand %s must be in a register", i, a)
+			}
+			src = a
 		default:
-			return fmt.Errorf("call arg %d: unsupported operand %s", i, args[i])
+			return fmt.Errorf("call arg %d: unsupported operand %s", i, a)
 		}
-		moves = append(moves, parallelMove{dst: argRegs[i], src: src})
+		moves = append(moves, parallelMove{dst: loc.reg, src: src})
 	}
 	for _, cp := range resolveParallel(moves, scratch0) {
 		if err := e.emitInstr(cp); err != nil {
@@ -587,11 +683,7 @@ func (e *asmEmitter) emitCall(in *machine.Instr) error {
 		}
 	}
 	if in.Indirect {
-		r, err := e.regOf(targetOp)
-		if err != nil {
-			return fmt.Errorf("indirect call target: %w", err)
-		}
-		e.emitf("call %s", regName(r))
+		e.emitf("call %s", regName(targetReg))
 	} else {
 		e.emitf("call %s", x64Sym(in.Callee))
 	}
@@ -600,8 +692,23 @@ func (e *asmEmitter) emitCall(in *machine.Instr) error {
 		if err != nil {
 			return err
 		}
-		if d != RegRAX {
-			e.emitf("mov %s, %s", regName(d), regName(RegRAX))
+		cls, _ := e.dstClassBits(in)
+		if cls == machine.FPR32 || cls == machine.FPR64 {
+			ret := RegXMM0
+			if fr := e.abi.FloatReturnRegs(); len(fr) > 0 {
+				ret = fr[0]
+			}
+			if d != ret {
+				e.emitXMMMove(d, ret)
+			}
+		} else {
+			ret := RegRAX
+			if rr := e.abi.ReturnRegs(); len(rr) > 0 {
+				ret = rr[0]
+			}
+			if d != ret {
+				e.emitf("mov %s, %s", regName(d), regName(ret))
+			}
 		}
 	}
 	return nil
@@ -734,12 +841,12 @@ func (e *asmEmitter) emitSelect(dst int, in *machine.Instr) error {
 	lEnd := e.newLabel("sel_end")
 	e.emitf("test %s, %s", regName(cond), regName(cond))
 	e.emitf("jz %s", lElse)
-	if err := e.emitLoadOperand(dst, in.Args[1]); err != nil {
+	if err := e.emitLoadOperandClass(dst, in.Args[1]); err != nil {
 		return err
 	}
 	e.emitf("jmp %s", lEnd)
 	fmt.Fprintf(&e.b, "%s:\n", lElse)
-	if err := e.emitLoadOperand(dst, in.Args[2]); err != nil {
+	if err := e.emitLoadOperandClass(dst, in.Args[2]); err != nil {
 		return err
 	}
 	fmt.Fprintf(&e.b, "%s:\n", lEnd)
@@ -753,6 +860,10 @@ func (e *asmEmitter) emitLoad(dst int, in *machine.Instr) error {
 	mem, err := e.memOperand(in.Args[0])
 	if err != nil {
 		return err
+	}
+	cls, _ := e.dstClassBits(in)
+	if cls == machine.FPR32 || cls == machine.FPR64 {
+		return e.emitLoadPhys(dst, mem, in.Width, false)
 	}
 	switch in.Width {
 	case 64:
@@ -788,6 +899,18 @@ func (e *asmEmitter) emitStore(in *machine.Instr) error {
 	mem, err := e.memOperand(in.Args[0])
 	if err != nil {
 		return err
+	}
+	vcls, vbits := e.operandClassBits(in.Args[1])
+	if vcls == machine.FPR32 || vcls == machine.FPR64 {
+		r, err := e.regOf(in.Args[1])
+		if err != nil {
+			return err
+		}
+		bits := in.Width
+		if bits == 0 {
+			bits = vbits
+		}
+		return e.emitStorePhys(mem, r, bits)
 	}
 	v, err := e.operandReg(in.Args[1], scratch1)
 	if err != nil {
@@ -876,6 +999,9 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		if len(in.Args) != 1 || in.Args[0].Kind != machine.OpndImm {
 			return fmt.Errorf("li malformed")
 		}
+		if cls, _ := e.dstClassBits(in); cls == machine.FPR32 || cls == machine.FPR64 {
+			return fmt.Errorf("li on XMM destination is not supported; use x64fconst")
+		}
 		e.emitf("mov %s, %d", regName(d), in.Args[0].Imm)
 		return nil
 	case machine.OpLa:
@@ -896,7 +1022,7 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		if len(in.Args) != 1 {
 			return fmt.Errorf("mv malformed")
 		}
-		return e.emitLoadOperand(d, in.Args[0])
+		return e.emitLoadOperandClass(d, in.Args[0])
 	case machine.OpAlloca:
 		d, err := e.dstOf(in)
 		if err != nil {
@@ -976,7 +1102,9 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		return e.emitExtend(in, false)
 	case machine.OpSExt:
 		return e.emitExtend(in, true)
-	case machine.OpTrunc, machine.OpBitCast:
+	case machine.OpBitCast:
+		return e.emitBitCast(in)
+	case machine.OpTrunc:
 		d, err := e.dstOf(in)
 		if err != nil {
 			return err
@@ -984,7 +1112,7 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		if len(in.Args) != 1 {
 			return fmt.Errorf("%s needs one operand", in.Op)
 		}
-		return e.emitLoadOperand(d, in.Args[0])
+		return e.emitLoadOperandClass(d, in.Args[0])
 	case machine.OpLoad:
 		d, err := e.dstOf(in)
 		if err != nil {
@@ -1054,6 +1182,20 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		}
 		e.emitf("lea %s, %s", regName(d), mem)
 		return nil
+	case OpX64FConst:
+		return e.emitFConst(in)
+	case OpX64FAdd, OpX64FSub, OpX64FMul, OpX64FDiv:
+		return e.emitFloatBinary(in)
+	case OpX64FCmp:
+		return e.emitFCmp(in)
+	case OpX64FExt:
+		return e.emitFloatConvert(in, "cvtss2sd")
+	case OpX64FTrunc:
+		return e.emitFloatConvert(in, "cvtsd2ss")
+	case OpX64IntToFP:
+		return e.emitIntToFP(in)
+	case OpX64FPToInt:
+		return e.emitFPToInt(in)
 	}
 	return fmt.Errorf("x64 emission: unsupported machine op %s", in.Op)
 }

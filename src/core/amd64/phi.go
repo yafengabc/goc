@@ -80,10 +80,14 @@ func resolveParallel(moves []parallelMove, scratch int) []*machine.Instr {
 		// first destination into scratch and redirect sources that still need
 		// its old value to scratch.
 		m := pending[0]
-		out = append(out, moveInstr(scratch, machine.Phys(m.dst)))
+		cycScratch := scratch
+		if m.dst >= RegXMM0 {
+			cycScratch = scratchXMM
+		}
+		out = append(out, moveInstr(cycScratch, machine.Phys(m.dst)))
 		for j := range pending {
 			if pending[j].src.Kind == machine.OpndPhys && pending[j].src.Phys == m.dst {
-				pending[j].src = machine.Phys(scratch)
+				pending[j].src = machine.Phys(cycScratch)
 			}
 		}
 	}

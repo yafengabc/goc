@@ -321,7 +321,7 @@ func attFlips(mnem string, ops []string) bool {
 func attIsPureStore(mnem string, ops []string) bool {
 	switch mnem {
 	case "mov", "movabs", "movzx", "movsx", "movsxd", "movd", "movq",
-		"movaps", "movapd", "movdqa", "movss", "movsd":
+		"movaps", "movapd", "movdqa", "movdqu", "movss", "movsd":
 		return true
 	}
 	return false

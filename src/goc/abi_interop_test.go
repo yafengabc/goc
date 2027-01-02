@@ -627,6 +627,120 @@ func TestABIInteropX64MIR(t *testing.T) {
 	}
 }
 
+const abiX64MIRFloatCalleeC = `
+double mir_fadd(double a, double b) { if (a == 0.0) return b; return a + b; }
+double mir_fmix(int a, double b, int c, double d) {
+    if (a == 0) return b;
+    return (double)a * b + (double)c - d;
+}
+double mir_ftail(int a, double b, int c, double d, int e, double f) {
+    if (e == 0) return b;
+    return (double)a + b + (double)c + d + (double)e + f;
+}
+float mir_ff(float x, float y) { if (x == 0.0f) return y; return x * y - 1.25f; }
+int mir_fcmp(double a, double b) { if (a < b) return 1; return 0; }
+double mir_fsum(double *p) {
+    double v0 = p[0]; double v1 = p[1]; double v2 = p[2]; double v3 = p[3];
+    double v4 = p[4]; double v5 = p[5]; double v6 = p[6]; double v7 = p[7];
+    double v8 = p[8]; double v9 = p[9]; double v10 = p[10]; double v11 = p[11];
+    return v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11;
+}
+`
+
+const abiX64MIRFloatMainC = `
+double mir_fadd(double, double);
+double mir_fmix(int, double, int, double);
+double mir_ftail(int, double, int, double, int, double);
+float mir_ff(float, float);
+int mir_fcmp(double, double);
+double mir_fsum(double *);
+int main(void) {
+    if (mir_fadd(1.5, 2.25) != 3.75) return 1;
+    if (mir_fmix(2, 1.5, 3, 0.5) != 5.5) return 2;
+    if (mir_ftail(1, 2.0, 3, 4.0, 5, 6.0) != 21.0) return 3;
+    float r = mir_ff(2.0f, 3.0f);
+    if (r != 4.75f) return 4;
+    if (mir_fcmp(1.0, 2.0) != 1) return 5;
+    if (mir_fcmp(2.0, 1.0) != 0) return 6;
+    double a[12];
+    double want = 0.0;
+    for (int i = 0; i < 12; i++) { a[i] = (double)i * 0.5 + 0.25; want += a[i]; }
+    if (mir_fsum(a) != want) return 7;
+    return 42;
+}
+`
+
+const abiX64MIRFloatCallerC = `
+double ext_fadd(double, double);
+double ext_fmix(int, double, int, double);
+float ext_ff(float, float);
+int main(void) {
+    if (ext_fadd(1.5, 2.25) != 3.75) return 1;
+    if (ext_fmix(2, 1.5, 3, 0.5) != 5.5) return 2;
+    float r = ext_ff(2.0f, 3.0f);
+    if (r != 4.75f) return 3;
+    return 42;
+}
+`
+
+const abiX64MIRFloatHelperC = `
+double ext_fadd(double a, double b) { return a + b; }
+double ext_fmix(int a, double b, int c, double d) { return (double)a * b + (double)c - d; }
+float ext_ff(float x, float y) { return x * y - 1.25f; }
+`
+
+func TestABIInteropX64MIRFloat(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Win64 COFF ABI interop test is Windows-only")
+	}
+	for _, tc := range []externalToolchain{
+		findExternalTool(t, "GOC_CLANG", "clang"),
+		findExternalTool(t, "GOC_GCC", "gcc"),
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			// MIR callee / external main (XMM params, stack params, XMM
+			// callee-saved under pressure, float/double returns and fcmp).
+			calleeSrc := writeTestSource(t, dir, "mir_float_callee.c", abiX64MIRFloatCalleeC)
+			calleeObj := filepath.Join(dir, "mir_float_callee.o")
+			cfg, _ := parseArgs([]string{"-emit-x64-obj", "-x64-syntax=att", "-o", calleeObj, calleeSrc})
+			if cfg.x64SyntaxErr != "" {
+				t.Fatal(cfg.x64SyntaxErr)
+			}
+			if _, err := buildProgram(cfg, false); err != nil {
+				t.Fatalf("x64 MIR float callee object: %v", err)
+			}
+			mainObj := compileExternalObject(t, tc, dir, "mir_float_main", abiX64MIRFloatMainC, "-O1")
+			exe := filepath.Join(dir, "mir_float_callee.exe")
+			cmd := exec.Command(tc.path, mainObj, calleeObj, "-o", exe)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("%s link callee: %v\n%s", tc.name, err, out)
+			}
+			expectExit(t, dir, exe, 42)
+
+			// MIR caller / external callee (XMM argument registers, float
+			// return in XMM0).
+			callerSrc := writeTestSource(t, dir, "mir_float_caller.c", abiX64MIRFloatCallerC)
+			callerObj := filepath.Join(dir, "mir_float_caller.o")
+			cfg, _ = parseArgs([]string{"-emit-x64-obj", "-x64-syntax=att", "-o", callerObj, callerSrc})
+			if cfg.x64SyntaxErr != "" {
+				t.Fatal(cfg.x64SyntaxErr)
+			}
+			if _, err := buildProgram(cfg, false); err != nil {
+				t.Fatalf("x64 MIR float caller object: %v", err)
+			}
+			helperObj := compileExternalObject(t, tc, dir, "mir_float_helper", abiX64MIRFloatHelperC, "-O1")
+			exe = filepath.Join(dir, "mir_float_caller.exe")
+			cmd = exec.Command(tc.path, callerObj, helperObj, "-o", exe)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("%s link caller: %v\n%s", tc.name, err, out)
+			}
+			expectExit(t, dir, exe, 42)
+		})
+	}
+}
+
 func TestABIInteropCoreX64ScalarSubset(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Win64 COFF ABI interop test is Windows-only")

@@ -546,6 +546,8 @@ func TestATTSSEForms(t *testing.T) {
 		{"movsd load", "\tmovsd\t(%rdi), %xmm0", "movsd xmm0, qword [rdi]"},
 		{"movsd store", "\tmovsd\t%xmm0, 8(%rsi)", "movsd qword [rsi+8], xmm0"},
 		{"movss load", "\tmovss\t4(%rdi), %xmm1", "movss xmm1, dword [rdi+4]"},
+		{"movdqu load", "\tmovdqu\t16(%rsp), %xmm6", "movdqu xmm6, [rsp+16]"},
+		{"movdqu store", "\tmovdqu\t%xmm6, 16(%rsp)", "movdqu [rsp+16], xmm6"},
 		{"addsd", "\taddsd\t%xmm1, %xmm0", "addsd xmm0, xmm1"},
 		{"subss", "\tsubss\t%xmm2, %xmm3", "subss xmm3, xmm2"},
 		{"mulsd", "\tmulsd\t%xmm1, %xmm0", "mulsd xmm0, xmm1"},

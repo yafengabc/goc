@@ -3803,10 +3803,13 @@ func (a *Assembler) encodeSSE(mnem string, ops []Operand, ln string) error {
 		if gp.isXMM || src.kind != K_REG && src.kind != K_MEM {
 			return fmt.Errorf("%s needs GP dst: %q", mnem, ln)
 		}
+		// REX.W selects the 64-bit destination form; the 32-bit GP register
+		// spelling (eax/ecx/...) must encode without it.
+		w := !(gp.is32 || gp.is16 || gp.isByte)
 		a.emitSSEPrefix(spec.prefix)
 		if src.kind == K_MEM {
 			if src.isRip {
-				a.emitSSE(spec.w, gp.reg, 0)
+				a.emitSSE(w, gp.reg, 0)
 				a.emitByte(0x0F)
 				a.emitByte(spec.op)
 				a.emitByte(modrmRip(gp.reg))
@@ -3819,13 +3822,13 @@ func (a *Assembler) encodeSSE(mnem string, ops []Operand, ln string) error {
 			if err != nil {
 				return err
 			}
-			a.emitSSEmem(spec.w, e)
+			a.emitSSEmem(w, e)
 			a.emitByte(0x0F)
 			a.emitByte(spec.op)
 			a.emitMemEnc(e)
 			return nil
 		}
-		a.emitSSE(spec.w, gp.reg, src.reg)
+		a.emitSSE(w, gp.reg, src.reg)
 		a.emitByte(0x0F)
 		a.emitByte(spec.op)
 		a.emitByte(modrmRegReg(gp.reg, src.reg))
@@ -3838,6 +3841,17 @@ func (a *Assembler) encodeSSE(mnem string, ops []Operand, ln string) error {
 		xmmOp, other = ops[0], ops[1]
 	} else {
 		xmmOp, other = ops[1], ops[0]
+	}
+	w := spec.w
+	if mnem == "cvtsi2sd" || mnem == "cvtsi2ss" {
+		// The GP source width selects REX.W: 32-bit sources (eax/r9d or
+		// dword memory) use the no-REX.W conversion; 64-bit sources use W.
+		switch other.kind {
+		case K_REG:
+			w = !(other.is32 || other.is16 || other.isByte)
+		case K_MEM:
+			w = other.memWidth != 4
+		}
 	}
 	op := spec.op
 	if xmmOp != ops[0] {
@@ -3869,9 +3883,9 @@ func (a *Assembler) encodeSSE(mnem string, ops []Operand, ln string) error {
 
 	a.emitSSEPrefix(spec.prefix)
 	if other.kind == K_MEM && !other.isRip {
-		a.emitSSEmem(spec.w, e)
+		a.emitSSEmem(w, e)
 	} else {
-		a.emitSSE(spec.w, xmmOp.reg, other.reg)
+		a.emitSSE(w, xmmOp.reg, other.reg)
 	}
 	a.emitByte(0x0F)
 	a.emitByte(op)
