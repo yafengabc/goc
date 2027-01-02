@@ -144,10 +144,20 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 	var out strings.Builder
 
 	// Extern declarations (imports / cross-module references) go first.
+	// Functions with an import library carry it as `extern Name, dll` so goa
+	// routes calls through the IAT and records the DLL hint for gocld.
 	var extFns, extGlobs []string
+	libs := map[string]string{}
 	for _, fn := range m.Functions {
 		if fn != nil && fn.External {
-			extFns = append(extFns, x64Sym(fn.Name))
+			name := x64Sym(fn.Name)
+			if fn.ImportLibrary != "" {
+				if old, ok := libs[name]; ok && old != fn.ImportLibrary {
+					return "", fmt.Errorf("x64 emit: extern @%s imported from both %s and %s", fn.Name, old, fn.ImportLibrary)
+				}
+				libs[name] = fn.ImportLibrary
+			}
+			extFns = append(extFns, name)
 		}
 	}
 	for _, g := range m.Globals {
@@ -155,7 +165,14 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 			extGlobs = append(extGlobs, x64Sym(g.Name))
 		}
 	}
-	for _, name := range append(extFns, extGlobs...) {
+	for _, name := range extFns {
+		if dll := libs[name]; dll != "" {
+			fmt.Fprintf(&out, "extern %s, %s\n", name, dll)
+		} else {
+			fmt.Fprintf(&out, "extern %s\n", name)
+		}
+	}
+	for _, name := range extGlobs {
 		fmt.Fprintf(&out, "extern %s\n", name)
 	}
 

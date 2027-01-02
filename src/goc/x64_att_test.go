@@ -1,6 +1,7 @@
 package compiler
 
 import (
+	"bytes"
 	"debug/elf"
 	"os"
 	"os/exec"
@@ -183,6 +184,32 @@ int main(void) {
 		if _, err := emitProgram(nil, cfg, false); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("args %v: err=%v, want %q", tc.args, err, tc.want)
 		}
+	}
+}
+
+func TestX64MIRIntelImportLibraryObject(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "dll.c")
+	const source = `
+extern unsigned long GetCurrentProcessId(void), kernel32;
+int main(void) { return GetCurrentProcessId() != 0 ? 42 : 7; }`
+	if err := os.WriteFile(src, []byte(source), 0644); err != nil {
+		t.Fatal(err)
+	}
+	objPath := filepath.Join(dir, "dll.o")
+	cfg, _ := parseArgs([]string{"-emit-x64-obj", "-o", objPath, src})
+	if cfg.x64SyntaxErr != "" || cfg.x64Syntax != amd64.SyntaxIntel || !cfg.emitX64Obj {
+		t.Fatalf("flags: %+v", cfg)
+	}
+	if _, err := buildProgram(cfg, false); err != nil {
+		t.Fatalf("buildProgram: %v", err)
+	}
+	data, err := os.ReadFile(objPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(data, []byte("GetCurrentProcessId=kernel32")) {
+		t.Fatalf("COFF object is missing the .goc_dll import metadata for GetCurrentProcessId=kernel32")
 	}
 }
 

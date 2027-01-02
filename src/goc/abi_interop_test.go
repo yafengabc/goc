@@ -538,6 +538,9 @@ int mir_through(int x) {
     return ext_mix(x, x + 1, x + 2, x + 3, x + 4) + g;
 }
 
+extern unsigned long GetCurrentProcessId(void), kernel32;
+int mir_pid_nonzero(void) { return GetCurrentProcessId() != 0; }
+
 int mir_big(int x) {
     int a[3000];
     a[0] = x;
@@ -569,6 +572,7 @@ int mir_args(int a, int b, int c, int d, int e, int f);
 int mir_through(int x);
 long long mir_spill(long long *p);
 int mir_big(int x);
+int mir_pid_nonzero(void);
 
 int ext_mix(int a, int b, int c, int d, int e) {
     return a + 2 * b + 3 * c + 4 * d + 5 * e;
@@ -586,6 +590,7 @@ int main(void) {
     }
     if (mir_spill(arr) != want) return 7;
     if (mir_big(20) != 82) return 8;
+    if (!mir_pid_nonzero()) return 9;
     return (a + b) & 0xff;
 }
 `

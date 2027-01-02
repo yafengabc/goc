@@ -241,6 +241,52 @@ func TestEmitX64CalleeSaved(t *testing.T) {
 	}
 }
 
+func TestEmitX64ImportLibraryExtern(t *testing.T) {
+	m := core.NewModule("importlib", core.X86_64Windows())
+	decl, err := m.NewDeclaration("GetCurrentProcessId", core.FuncOf(core.I32, nil, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	decl.ImportLibrary = "kernel32"
+	fn, err := m.NewFunction("main", core.FuncOf(core.I32, nil, false), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	pid := b.Call(decl)
+	thenB := fn.NewBlock("then")
+	elseB := fn.NewBlock("else")
+	b.CondBr(b.ICmp(core.CmpNe, pid, b.ConstInt(0, core.I32)), thenB, elseB)
+	b.SetBlock(thenB)
+	b.Ret(b.ConstInt(42, core.I32))
+	b.SetBlock(elseB)
+	b.Ret(b.ConstInt(7, core.I32))
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	mir, err := LowerModule(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asm, err := EmitModuleWithOptions(mir, EmitOptions{Verify: machine.VerifyFull, Syntax: SyntaxIntel})
+	if err != nil {
+		t.Fatalf("emit Intel: %v\n%s", err, mir)
+	}
+	mustContain(t, asm, "extern GetCurrentProcessId, kernel32", "call GetCurrentProcessId")
+	mir2, err := LowerModule(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	att, err := EmitModuleWithOptions(mir2, EmitOptions{Verify: machine.VerifyFull, Syntax: SyntaxATT})
+	if err != nil {
+		t.Fatalf("emit AT&T: %v", err)
+	}
+	mustContain(t, att, "call GetCurrentProcessId")
+	if strings.Contains(att, "extern ") {
+		t.Fatalf("AT&T output must stay GAS-compatible without goa extern lines:\n%s", att)
+	}
+}
+
 func TestEmitX64LargeFrameStackProbe(t *testing.T) {
 	m := core.NewModule("bigframe", core.X86_64Windows())
 	fn, err := m.NewFunction("big", core.FuncOf(core.I32, []*core.Type{core.I32}, false), []string{"x"})
