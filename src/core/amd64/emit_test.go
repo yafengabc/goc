@@ -432,6 +432,47 @@ func TestEmitX64GEBPointerTypeBoundary(t *testing.T) {
 	mustContain(t, asm, "call use", "ret")
 }
 
+func TestEmitX64FoldsAddressOffsetsAndCompareImmediates(t *testing.T) {
+	m := core.NewModule("foldtarget", core.X86_64Windows())
+	g := m.NewGlobal("g", core.ArrayOf(core.I32, 4), 4)
+	f, err := m.NewFunction("f", core.FuncOf(core.I32, nil, false), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fb := core.NewBuilder(f)
+	base := fb.GlobalAddr(g)
+	ptr := fb.GEP(base, fb.ConstInt(0, core.I32), fb.ConstInt(2, core.I32))
+	fb.Ret(fb.Load(ptr, 4, false))
+
+	h, err := m.NewFunction("h", core.FuncOf(core.I32, []*core.Type{core.I32}, false), []string{"x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hb := core.NewBuilder(h)
+	tb := h.NewBlock("then")
+	eb := h.NewBlock("else")
+	hb.CondBr(hb.ICmp(core.CmpEq, h.Params[0], hb.ConstInt(42, core.I32)), tb, eb)
+	hb.SetBlock(tb)
+	hb.Ret(hb.ConstInt(7, core.I32))
+	hb.SetBlock(eb)
+	hb.Ret(h.Params[0])
+
+	s, err := m.NewFunction("s", core.FuncOf(core.VoidType, []*core.Type{core.I32}, false), []string{"v"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb := core.NewBuilder(s)
+	sbase := sb.GlobalAddr(g)
+	sptr := sb.GEP(sbase, sb.ConstInt(0, core.I32), sb.ConstInt(1, core.I32))
+	sb.Store(sptr, s.Params[0], 4, false)
+	sb.Ret(nil)
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	asm := emitX64(t, m)
+	mustContain(t, asm, "dword [rip+g+8]", "mov [rip+g+4], r", "cmp r", ", 42")
+}
+
 func TestEmitX64Casts(t *testing.T) {
 	m := core.NewModule("casts", core.X86_64Windows())
 	fn, err := m.NewFunction("f", core.FuncOf(core.I64, []*core.Type{core.I32}, false), []string{"x"})

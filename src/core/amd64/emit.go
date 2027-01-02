@@ -201,6 +201,9 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 		if machine.Optimize(fn) > 0 {
 			transformed = true
 		}
+		if x64TargetOpt(fn) > 0 {
+			transformed = true
+		}
 		if FuseCompareBranches(fn) > 0 {
 			transformed = true
 		}
@@ -422,14 +425,18 @@ func (e *asmEmitter) emitLa(dst int, op machine.Operand) {
 		e.emitf("mov %s, 0", regName(dst))
 		return
 	}
-	if op.Offset == 0 {
-		e.emitf("lea %s, [rip+%s]", regName(dst), op.Sym)
-	} else {
-		e.emitf("lea %s, [rip+%s%+d]", regName(dst), op.Sym, op.Offset)
-	}
+	e.emitf("lea %s, %s", regName(dst), ripMem(op.Sym, op.Offset))
 }
 
-// memOperand renders a memory operand: register base+offset or stack slot.
+func ripMem(sym string, off int64) string {
+	if off == 0 {
+		return "[" + "rip+" + sym + "]"
+	}
+	return fmt.Sprintf("[rip+%s%+d]", sym, off)
+}
+
+// memOperand renders a memory operand: register base+offset, stack slot or
+// RIP-relative symbol+offset.
 func (e *asmEmitter) memOperand(op machine.Operand) (string, error) {
 	switch op.Kind {
 	case machine.OpndPhys:
@@ -445,6 +452,11 @@ func (e *asmEmitter) memOperand(op machine.Operand) (string, error) {
 			return "", fmt.Errorf("invalid stack slot %d", op.Slot)
 		}
 		return regMem(RegRSP, e.fn.Slots[op.Slot].Offset+op.Offset), nil
+	case machine.OpndSym:
+		if op.Sym == "" {
+			return "", fmt.Errorf("empty symbol memory operand")
+		}
+		return ripMem(op.Sym, op.Offset), nil
 	}
 	return "", fmt.Errorf("unsupported memory base operand %s", op)
 }
@@ -1107,23 +1119,56 @@ func (e *asmEmitter) emitCall(in *machine.Instr) error {
 	return nil
 }
 
-func (e *asmEmitter) emitCmp(dst int, in *machine.Instr) error {
+// x64CmpDirectImm reports whether an immediate can be encoded directly in the
+// compare instruction at the given MIR width. 32-bit-ish compares normalize
+// through int32 (matching the low 32-bit register operand); 64-bit compares
+// need a sign-extendable imm32.
+func x64CmpDirectImm(imm int64, width int) (int64, bool) {
+	if width > 0 && width <= 32 {
+		return int64(int32(imm)), true
+	}
+	if fitsImm32(imm) {
+		return imm, true
+	}
+	return 0, false
+}
+
+// emitCompareOperands emits one x64 cmp for an MIR compare / fused cmp+jcc.
+func (e *asmEmitter) emitCompareOperands(in *machine.Instr) error {
 	if len(in.Args) != 2 {
-		return fmt.Errorf("cmp needs 2 operands")
+		return fmt.Errorf("%s needs 2 operands", in.Op)
 	}
 	a, err := e.operandReg(in.Args[0], scratch1)
 	if err != nil {
 		return fmt.Errorf("cmp lhs: %w", err)
 	}
+	use32 := in.Width > 0 && in.Width <= 32
+	reg := regName
+	if use32 {
+		reg = reg32Name
+	}
+	if in.Args[1].Kind == machine.OpndImm {
+		if imm, ok := x64CmpDirectImm(in.Args[1].Imm, in.Width); ok {
+			e.emitf("cmp %s, %d", reg(a), imm)
+			return nil
+		}
+	}
 	b, err := e.operandReg(in.Args[1], scratch0)
 	if err != nil {
 		return fmt.Errorf("cmp rhs: %w", err)
+	}
+	e.emitf("cmp %s, %s", reg(a), reg(b))
+	return nil
+}
+
+func (e *asmEmitter) emitCmp(dst int, in *machine.Instr) error {
+	if err := e.emitCompareOperands(in); err != nil {
+		return err
 	}
 	cc, ok := condCC[in.Cond]
 	if !ok {
 		return fmt.Errorf("unsupported cmp condition %s", in.Cond)
 	}
-	e.emitf("cmp %s, %s", regName(a), regName(b))
 	e.emitf("%s al", cc.set)
 	e.emitf("movzx %s, al", regName(dst))
 	return nil
@@ -1161,22 +1206,13 @@ func (e *asmEmitter) emitCondBr(in *machine.Instr) error {
 
 // emitCmpJcc emits the fused compare-and-branch terminator (OpX64CmpJcc).
 func (e *asmEmitter) emitCmpJcc(in *machine.Instr) error {
-	if len(in.Args) != 2 {
-		return fmt.Errorf("x64cmpjcc needs 2 operands")
-	}
 	cc, ok := condCC[in.Cond]
 	if !ok {
 		return fmt.Errorf("unsupported condition %s", in.Cond)
 	}
-	a, err := e.operandReg(in.Args[0], scratch1)
-	if err != nil {
+	if err := e.emitCompareOperands(in); err != nil {
 		return err
 	}
-	b, err := e.operandReg(in.Args[1], scratch0)
-	if err != nil {
-		return err
-	}
-	e.emitf("cmp %s, %s", regName(a), regName(b))
 	e.emitJcc(in.True, in.False, cc.jcc)
 	return nil
 }

@@ -1,0 +1,299 @@
+package amd64
+
+import "goc/core/machine"
+
+// x64TargetOpt runs target-local MIR rewrites before RA: fold constant
+// address offsets and symbol addresses into memory operands, and fold
+// single-use immediate materialisations into compare operands. It only uses
+// target-independent MIR fields (Operand.Offset/Sym/Imm) and the target-private
+// OpX64Lea, so the shared MIR stays free of x64 addressing forms.
+func x64TargetOpt(fn *machine.Function) int {
+	if fn == nil {
+		return 0
+	}
+	total := 0
+	for round := 0; round < 8; round++ {
+		changed := 0
+		changed += x64FoldAddressImm(fn)
+		changed += x64FoldAddressSym(fn)
+		changed += x64FoldLeaIntoMem(fn)
+		changed += x64FoldCompareImm(fn)
+		total += changed
+		if changed == 0 {
+			break
+		}
+	}
+	return total
+}
+
+type x64UseSite struct {
+	bi, ii, arg int
+	phi         bool
+}
+
+// x64UseInfo counts every vreg use (operands and phi incoming values) and
+// records the unique use site for vregs used exactly once.
+func x64UseInfo(fn *machine.Function) (map[int]int, map[int]x64UseSite) {
+	uses := map[int]int{}
+	single := map[int]x64UseSite{}
+	note := func(reg int, site x64UseSite) {
+		if reg < 0 {
+			return
+		}
+		uses[reg]++
+		if uses[reg] == 1 {
+			single[reg] = site
+		} else {
+			delete(single, reg)
+		}
+	}
+	for bi, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for ii, in := range b.Instrs {
+			if in == nil {
+				continue
+			}
+			for ai, a := range in.Args {
+				if a.Kind == machine.OpndReg {
+					note(a.Reg, x64UseSite{bi: bi, ii: ii, arg: ai})
+				}
+			}
+			for _, inc := range in.Phi {
+				if inc.Value.Kind == machine.OpndReg {
+					note(inc.Value.Reg, x64UseSite{bi: bi, ii: ii, phi: true})
+				}
+			}
+		}
+	}
+	return uses, single
+}
+
+func x64RemoveInstrs(fn *machine.Function, removed map[*machine.Instr]bool) {
+	if len(removed) == 0 {
+		return
+	}
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		kept := b.Instrs[:0]
+		for _, in := range b.Instrs {
+			if in != nil && removed[in] {
+				continue
+			}
+			kept = append(kept, in)
+		}
+		b.Instrs = kept
+	}
+}
+
+func x64MemUse(fn *machine.Function, site x64UseSite, dst int, removed map[*machine.Instr]bool) (*machine.Instr, bool) {
+	if site.phi || site.arg != 0 || site.bi < 0 || site.bi >= len(fn.Blocks) {
+		return nil, false
+	}
+	b := fn.Blocks[site.bi]
+	if b == nil || site.ii < 0 || site.ii >= len(b.Instrs) {
+		return nil, false
+	}
+	use := b.Instrs[site.ii]
+	if use == nil || removed[use] {
+		return nil, false
+	}
+	if use.Op != machine.OpLoad && use.Op != machine.OpStore {
+		return nil, false
+	}
+	if len(use.Args) == 0 {
+		return nil, false
+	}
+	addr := use.Args[0]
+	if addr.Kind != machine.OpndReg || addr.Reg != dst {
+		return nil, false
+	}
+	return use, true
+}
+
+// x64FoldAddressImm folds `dst = addimm base, imm` into the sole load/store
+// address use of dst as a base+disp operand.
+func x64FoldAddressImm(fn *machine.Function) int {
+	uses, single := x64UseInfo(fn)
+	removed := map[*machine.Instr]bool{}
+	changes := 0
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in == nil || in.Op != machine.OpAddImm || in.Dst < 0 || len(in.Args) != 2 {
+				continue
+			}
+			if in.Args[0].Kind != machine.OpndReg || in.Args[1].Kind != machine.OpndImm {
+				continue
+			}
+			dst := in.Dst
+			if uses[dst] != 1 {
+				continue
+			}
+			site, ok := single[dst]
+			if !ok {
+				continue
+			}
+			use, ok := x64MemUse(fn, site, dst, removed)
+			if !ok {
+				continue
+			}
+			base := in.Args[0]
+			off := base.Offset + in.Args[1].Imm + use.Args[0].Offset
+			if !fitsImm32(off) {
+				continue
+			}
+			base.Offset = off
+			use.Args[0] = base
+			removed[in] = true
+			changes++
+		}
+	}
+	x64RemoveInstrs(fn, removed)
+	return changes
+}
+
+// x64FoldAddressSym folds `dst = la sym` into the sole load/store address use
+// as a RIP-relative memory operand.
+func x64FoldAddressSym(fn *machine.Function) int {
+	uses, single := x64UseInfo(fn)
+	removed := map[*machine.Instr]bool{}
+	changes := 0
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in == nil || in.Op != machine.OpLa || in.Dst < 0 || len(in.Args) != 1 ||
+				in.Args[0].Kind != machine.OpndSym {
+				continue
+			}
+			dst := in.Dst
+			if uses[dst] != 1 {
+				continue
+			}
+			site, ok := single[dst]
+			if !ok {
+				continue
+			}
+			use, ok := x64MemUse(fn, site, dst, removed)
+			if !ok {
+				continue
+			}
+			sym := in.Args[0]
+			off := sym.Offset + use.Args[0].Offset
+			if !fitsImm32(off) {
+				continue
+			}
+			sym.Offset = off
+			use.Args[0] = sym
+			removed[in] = true
+			changes++
+		}
+	}
+	x64RemoveInstrs(fn, removed)
+	return changes
+}
+
+// x64FoldLeaIntoMem folds a single-use OpX64Lea into the load/store that
+// consumes its result, exposing the same address operand to memOperand.
+func x64FoldLeaIntoMem(fn *machine.Function) int {
+	uses, single := x64UseInfo(fn)
+	removed := map[*machine.Instr]bool{}
+	changes := 0
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in == nil || in.Op != OpX64Lea || in.Dst < 0 || len(in.Args) != 1 {
+				continue
+			}
+			dst := in.Dst
+			if uses[dst] != 1 {
+				continue
+			}
+			site, ok := single[dst]
+			if !ok {
+				continue
+			}
+			use, ok := x64MemUse(fn, site, dst, removed)
+			if !ok {
+				continue
+			}
+			addr := in.Args[0]
+			if addr.Kind == machine.OpndReg && addr.Reg == dst && addr.Offset == 0 {
+				continue
+			}
+			off := addr.Offset + use.Args[0].Offset
+			if !fitsImm32(off) {
+				continue
+			}
+			addr.Offset = off
+			use.Args[0] = addr
+			removed[in] = true
+			changes++
+		}
+	}
+	x64RemoveInstrs(fn, removed)
+	return changes
+}
+
+// x64FoldCompareImm folds a single-use `li reg, imm` into the RHS immediate
+// of a compare / fused compare-branch. 32-bit compares normalize through
+// int32; 64-bit compares require the displacement to fit a sign-extended imm32.
+func x64FoldCompareImm(fn *machine.Function) int {
+	uses, single := x64UseInfo(fn)
+	removed := map[*machine.Instr]bool{}
+	changes := 0
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in == nil || in.Op != machine.OpLi || in.Dst < 0 || len(in.Args) != 1 ||
+				in.Args[0].Kind != machine.OpndImm {
+				continue
+			}
+			dst := in.Dst
+			if uses[dst] != 1 {
+				continue
+			}
+			site, ok := single[dst]
+			if !ok || site.phi || site.arg != 1 || site.bi < 0 || site.bi >= len(fn.Blocks) {
+				continue
+			}
+			ub := fn.Blocks[site.bi]
+			if ub == nil || site.ii < 0 || site.ii >= len(ub.Instrs) {
+				continue
+			}
+			use := ub.Instrs[site.ii]
+			if use == nil || removed[use] {
+				continue
+			}
+			if use.Op != machine.OpCmp && use.Op != OpX64CmpJcc {
+				continue
+			}
+			if len(use.Args) != 2 || use.Args[1].Kind != machine.OpndReg ||
+				use.Args[1].Reg != dst || use.Args[1].Offset != 0 {
+				continue
+			}
+			imm := in.Args[0].Imm
+			if use.Width > 0 && use.Width <= 32 {
+				imm = int64(int32(imm))
+			} else if !fitsImm32(imm) {
+				continue
+			}
+			use.Args[1] = machine.Imm(imm)
+			removed[in] = true
+			changes++
+		}
+	}
+	x64RemoveInstrs(fn, removed)
+	return changes
+}
