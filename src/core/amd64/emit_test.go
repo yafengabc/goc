@@ -381,10 +381,10 @@ func TestEmitX64Casts(t *testing.T) {
 	mustContain(t, asm, "movsxd", "ret")
 }
 
-func TestEmitX64RejectsVariadicSubsets(t *testing.T) {
-	// Variadic functions require a register save area, which is out of scope
-	// for the scalar GPR/XMM emitter.
-	vm := core.NewModule("varreject", core.X86_64Windows())
+func TestEmitX64RejectsSysVVariadic(t *testing.T) {
+	// SysV64 va_list uses gp_offset/fp_offset/overflow/reg-save fields rather
+	// than Win64's flat home area, which is not emitted yet.
+	vm := core.NewModule("varreject", core.X86_64Linux())
 	vfn, err := vm.NewFunction("v", core.FuncOf(core.I64, nil, true), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -398,8 +398,8 @@ func TestEmitX64RejectsVariadicSubsets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("lower variadic: %v", err)
 	}
-	if _, err := EmitModule(vmir); err == nil || !strings.Contains(err.Error(), "variadic") {
-		t.Fatalf("expected explicit variadic rejection, got %v", err)
+	if _, err := EmitModule(vmir); err == nil || !strings.Contains(err.Error(), "SysV64") {
+		t.Fatalf("expected explicit SysV64 variadic rejection, got %v", err)
 	}
 }
 

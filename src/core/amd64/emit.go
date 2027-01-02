@@ -106,13 +106,11 @@ func x64Sym(s string) string {
 }
 
 // checkEmitFunctionSupported rejects functions outside the scalar GPR/XMM
-// subset (variadic frames still need a register save area).
+// subset. Win64 variadic functions are handled via the caller shadow-space
+// home area; SysV variadic definitions are rejected separately.
 func checkEmitFunctionSupported(fn *machine.Function) error {
 	if fn == nil {
 		return nil
-	}
-	if fn.Variadic {
-		return fmt.Errorf("variadic functions are not supported by the x64 GPR/XMM emitter yet")
 	}
 	for _, v := range fn.VRegs {
 		if v == nil {
@@ -187,6 +185,9 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 		}
 		if err := checkEmitFunctionSupported(fn); err != nil {
 			return "", fmt.Errorf("x64 emit @%s: %w", fn.Name, err)
+		}
+		if fn.Variadic && abi.FloatArgRegsIndependent() {
+			return "", fmt.Errorf("x64 emit @%s: variadic functions are not supported on SysV64 yet", fn.Name)
 		}
 		res, err := machine.AllocateRegistersForClasses(fn, x64AllocSpecs(layout))
 		if err != nil {
@@ -487,6 +488,18 @@ func (e *asmEmitter) emitParams(fn *machine.Function, paramColors []int) error {
 	locs, _ := x64LayoutArgs(e.abi, infos)
 	spilled := func(i int) bool { return i < len(fn.ParamSlots) && fn.ParamSlots[i] >= 0 }
 
+	// Variadic Win64 functions read variadic arguments from the contiguous
+	// home-space/stack argument area. Save the four integer argument registers
+	// into the caller-provided shadow home slots before parameter moves can
+	// overwrite them; floating variadic arguments are duplicated into their
+	// matching GP registers by the caller.
+	if fn.Variadic {
+		for i, r := range e.abi.IntArgRegs() {
+			off := e.frame.size + 8 + int64(i)*int64(e.abi.WordBytes())
+			e.emitf("mov [%s+%d], %s", regName(RegRSP), off, regName(r))
+		}
+	}
+
 	// 1. Spilled parameters: save the incoming register (or copy an incoming
 	// stack slot) before any parallel parameter move can overwrite it.
 	for i := range fn.Params {
@@ -680,6 +693,27 @@ func (e *asmEmitter) emitCall(in *machine.Instr) error {
 	for _, cp := range resolveParallel(moves, scratch0) {
 		if err := e.emitInstr(cp); err != nil {
 			return err
+		}
+	}
+	// Win64 variadic ABI: floating-point register arguments also occupy the
+	// matching GP home slot so a variadic callee's flat va_list sees them.
+	if !e.abi.FloatArgRegsIndependent() {
+		argRegs := e.abi.IntArgRegs()
+		for i := range args {
+			loc := locs[i]
+			if loc.onStack || !loc.isFloat() || loc.reg < RegXMM0 {
+				continue
+			}
+			slot := loc.reg - RegXMM0
+			if slot < 0 || slot >= len(argRegs) {
+				continue
+			}
+			gp := argRegs[slot]
+			if loc.bits == 32 {
+				e.emitf("movd %s, %s", reg32Name(gp), xmmName(loc.reg))
+			} else {
+				e.emitf("movq %s, %s", regName(gp), xmmName(loc.reg))
+			}
 		}
 	}
 	if in.Indirect {
@@ -1139,6 +1173,17 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		return e.emitEpilogue(in)
 	case machine.OpUnreachable:
 		e.emitf("ud2")
+		return nil
+	case machine.OpVaStart:
+		d, err := e.dstOf(in)
+		if err != nil {
+			return err
+		}
+		if e.abi.FloatArgRegsIndependent() {
+			return fmt.Errorf("va_start on SysV64 is not supported by the x64 MIR emitter yet")
+		}
+		off := e.frame.size + 8 + in.Size*int64(e.abi.WordBytes())
+		e.emitf("lea %s, [%s+%d]", regName(d), regName(RegRSP), off)
 		return nil
 	case OpX64CmpJcc:
 		return e.emitCmpJcc(in)

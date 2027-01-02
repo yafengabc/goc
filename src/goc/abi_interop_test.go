@@ -641,6 +641,14 @@ float mir_ff(float x, float y) { if (x == 0.0f) return y; return x * y - 1.25f; 
 int mir_fcmp(double a, double b) { if (a < b) return 1; return 0; }
 double mir_uitofp64(unsigned long long x) { if (x == 0) return 0.0; return (double)x; }
 unsigned long long mir_fptoui64(double x) { if (x == 0.0) return 0; return (unsigned long long)x; }
+int mir_vmix(int n, ...) {
+    va_list ap;
+    va_start(ap, n);
+    int s = va_arg(ap, int);
+    double d = va_arg(ap, double);
+    va_end(ap);
+    return s + n + (d > 0.0 ? 1 : 0);
+}
 double mir_fsum(double *p) {
     double v0 = p[0]; double v1 = p[1]; double v2 = p[2]; double v3 = p[3];
     double v4 = p[4]; double v5 = p[5]; double v6 = p[6]; double v7 = p[7];
@@ -657,6 +665,7 @@ float mir_ff(float, float);
 int mir_fcmp(double, double);
 double mir_uitofp64(unsigned long long);
 unsigned long long mir_fptoui64(double);
+int mir_vmix(int, ...);
 double mir_fsum(double *);
 int main(void) {
     if (mir_fadd(1.5, 2.25) != 3.75) return 1;
@@ -668,6 +677,7 @@ int main(void) {
     if (mir_fcmp(2.0, 1.0) != 0) return 6;
     if (mir_uitofp64(9223372036854775808ULL) != 9223372036854775808.0) return 8;
     if (mir_fptoui64(18446744073709549568.0) != 18446744073709549568ULL) return 9;
+    if (mir_vmix(2, 5, 1.5) != 8) return 10;
     double a[12];
     double want = 0.0;
     for (int i = 0; i < 12; i++) { a[i] = (double)i * 0.5 + 0.25; want += a[i]; }
@@ -680,11 +690,13 @@ const abiX64MIRFloatCallerC = `
 double ext_fadd(double, double);
 double ext_fmix(int, double, int, double);
 float ext_ff(float, float);
+int printf(const char *, ...);
 int main(void) {
     if (ext_fadd(1.5, 2.25) != 3.75) return 1;
     if (ext_fmix(2, 1.5, 3, 0.5) != 5.5) return 2;
     float r = ext_ff(2.0f, 3.0f);
     if (r != 4.75f) return 3;
+    if (printf("%.2f\n", 3.25) != 5) return 4;
     return 42;
 }
 `
