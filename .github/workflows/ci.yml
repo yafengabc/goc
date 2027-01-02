@@ -26,7 +26,7 @@ jobs:
           # as a local scratch area. Gating on files the repo does not track
           # means the job can be red for a reason that exists only on one
           # machine, and there is no way to fix it from a commit.
-          out="$(gofmt -l src tools/elfcheck tools/msgboxcheck)"
+          out="$(gofmt -l src tools/elfcheck tools/msgboxcheck tools/goldenguard)"
           if [ -n "$out" ]; then echo "gofmt needed:"; echo "$out"; exit 1; fi
       - name: go vet
         run: |
@@ -48,8 +48,10 @@ jobs:
           # built src/ without a tag (no main declared -> build error).
           (cd src && go build -o ../bin/goc -tags goc .)
           (cd src && go build -o ../bin/gocl -tags gocl .)
+          (cd src && go build -o ../bin/objdump ./cmd/objdump)
           (cd src/goa && go build -o ../../bin/goa ./cmd/goa)
           (cd tools && go build -o ../bin/elfcheck ./elfcheck)
+          (cd tools && go build -o ../bin/goldenguard ./goldenguard)
           # msgboxcheck drives a real Windows dialog box, so it only exists as
           # a Windows program: building it here without GOOS fails with "build
           # constraints exclude all Go files" -- which silently took the whole

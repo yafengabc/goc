@@ -42,10 +42,11 @@ func main() {
 	statsOut := flag.Bool("stats", false, "print per-function MIR stats (including liveness pressure) to stderr")
 	statsJSON := flag.Bool("stats-json", false, "print per-function MIR stats as JSON to stderr")
 	passTrace := flag.Bool("pass-trace", false, "record per-pass deltas for machine.Optimize")
+	dump := flag.Bool("dump", false, "dump module text before and after passes to stderr")
 	fixture := flag.Bool("fixture", false, "use the built-in programmatic fixture instead of files/stdin")
 	flag.Parse()
 	runPasses := *passes || *passTrace
-	wantStats := *statsOut || *statsJSON || *passTrace
+	wantStats := *statsOut || *statsJSON || *passTrace || *dump
 
 	var modules []*machine.Module
 	if *fixture {
@@ -83,6 +84,12 @@ func main() {
 			if err := m.Verify(); err != nil {
 				fail(fmt.Errorf("verify before passes: %w", err))
 			}
+		}
+		if *dump {
+			fmt.Fprintf(os.Stderr, "== mirtool dump module %d before ==\n%s", mi, m.String())
+		}
+		if *dump && !runPasses {
+			fmt.Fprintf(os.Stderr, "== mirtool dump module %d after (no passes) ==\n%s", mi, m.String())
 		}
 		modRep := moduleReport{Index: mi}
 		for _, fn := range m.Functions {
@@ -125,6 +132,9 @@ func main() {
 			if err := m.Verify(); err != nil {
 				fail(fmt.Errorf("verify after passes: %w", err))
 			}
+		}
+		if *dump && runPasses {
+			fmt.Fprintf(os.Stderr, "== mirtool dump module %d after ==\n%s", mi, m.String())
 		}
 		if *printOut {
 			fmt.Print(m.String())

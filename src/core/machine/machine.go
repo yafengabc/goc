@@ -258,6 +258,35 @@ type SwitchCase struct {
 	Dest  int
 }
 
+// SourceLoc is an optional source provenance hint attached to a machine
+// instruction. File/Col may stay empty during early lowering; Line is copied
+// from core.Instr.Line. It is deliberately metadata-only: optimizations may
+// copy it, drop it or leave it zero without changing code semantics. Future
+// DWARF/CodeView emission can consume it without changing the IR shape.
+type SourceLoc struct {
+	File string
+	Line int
+	Col  int
+}
+
+// IsValid reports whether the location carries any source position.
+func (l SourceLoc) IsValid() bool { return l.File != "" || l.Line > 0 || l.Col > 0 }
+
+// String renders "file:line:col" with absent fields omitted.
+func (l SourceLoc) String() string {
+	s := l.File
+	if l.Line > 0 {
+		if s != "" {
+			s += ":"
+		}
+		s += fmt.Sprintf("%d", l.Line)
+		if l.Col > 0 {
+			s += fmt.Sprintf(":%d", l.Col)
+		}
+	}
+	return s
+}
+
 type Instr struct {
 	Op         Op
 	Dst        int // virtual register id, or -1
@@ -275,12 +304,13 @@ type Instr struct {
 	Default    int // OpSwitch
 	Cases      []SwitchCase
 	Phi        []PhiIncoming
-	Callee     string // OpCall direct callee
-	Indirect   bool   // OpCall: Args[0] is the target
-	Size       int64  // OpAlloca
-	Align      int64  // OpAlloca
-	Unsigned   bool   // OpDiv/OpRem signedness selector
-	Text       string // optional annotation
+	Callee     string    // OpCall direct callee
+	Indirect   bool      // OpCall: Args[0] is the target
+	Size       int64     // OpAlloca
+	Align      int64     // OpAlloca
+	Unsigned   bool      // OpDiv/OpRem signedness selector
+	Text       string    // optional annotation
+	Loc        SourceLoc // optional source location hint (metadata only)
 }
 
 type Block struct {
@@ -668,49 +698,56 @@ func (m *Module) verifyLight() error {
 				return fmt.Errorf("func @%s: block b%d lacks terminator", f.Name, bi)
 			}
 			seenNonPhi := false
-			for _, in := range b.Instrs {
+			for ii, in := range b.Instrs {
+				where := func() string {
+					s := fmt.Sprintf("func @%s: b%d:%d", f.Name, bi, ii)
+					if in != nil && in.Loc.IsValid() {
+						s += " (" + in.Loc.String() + ")"
+					}
+					return s
+				}
 				if in == nil {
-					return fmt.Errorf("func @%s: nil instruction in b%d", f.Name, bi)
+					return fmt.Errorf("func @%s: b%d:%d nil instruction", f.Name, bi, ii)
 				}
 				if in.Op == OpPhi {
 					if seenNonPhi {
-						return fmt.Errorf("func @%s: phi after non-phi in b%d", f.Name, bi)
+						return fmt.Errorf("%s: phi after non-phi", where())
 					}
 					for _, inc := range in.Phi {
 						if inc.Block < 0 || inc.Block >= len(f.Blocks) {
-							return fmt.Errorf("func @%s: phi bad block %d", f.Name, inc.Block)
+							return fmt.Errorf("%s: phi bad block %d", where(), inc.Block)
 						}
 						if err := checkReg(inc.Value); err != nil {
-							return fmt.Errorf("func @%s: %w", f.Name, err)
+							return fmt.Errorf("%s: %w", where(), err)
 						}
 					}
 				} else {
 					seenNonPhi = true
 				}
 				if in.Dst >= 0 && in.Dst >= len(f.VRegs) {
-					return fmt.Errorf("func @%s: bad dst v%d", f.Name, in.Dst)
+					return fmt.Errorf("%s: bad dst v%d", where(), in.Dst)
 				}
 				for _, a := range in.Args {
 					if err := checkReg(a); err != nil {
-						return fmt.Errorf("func @%s: %w", f.Name, err)
+						return fmt.Errorf("%s: %w", where(), err)
 					}
 				}
 				switch in.Op {
 				case OpBr:
 					if in.Target < 0 || in.Target >= len(f.Blocks) {
-						return fmt.Errorf("func @%s: bad br target %d", f.Name, in.Target)
+						return fmt.Errorf("%s: bad br target %d", where(), in.Target)
 					}
 				case OpCondBr:
 					if in.True < 0 || in.True >= len(f.Blocks) || in.False < 0 || in.False >= len(f.Blocks) {
-						return fmt.Errorf("func @%s: bad condbr target", f.Name)
+						return fmt.Errorf("%s: bad condbr target", where())
 					}
 				case OpSwitch:
 					if in.Default < 0 || in.Default >= len(f.Blocks) {
-						return fmt.Errorf("func @%s: bad switch default target %d", f.Name, in.Default)
+						return fmt.Errorf("%s: bad switch default target %d", where(), in.Default)
 					}
 					for _, c := range in.Cases {
 						if c.Dest < 0 || c.Dest >= len(f.Blocks) {
-							return fmt.Errorf("func @%s: bad switch case target %d", f.Name, c.Dest)
+							return fmt.Errorf("%s: bad switch case target %d", where(), c.Dest)
 						}
 					}
 				}

@@ -91,6 +91,7 @@ type lowerer struct {
 	vreg     map[*core.Value]int
 	blockIdx map[*core.Block]int
 	cur      *machine.Block
+	curLine  int
 	prelude  []*machine.Instr
 }
 
@@ -238,14 +239,14 @@ func (l *lowerer) regOperand(v *core.Value) (int, error) {
 		in := newInstr(machine.OpLi)
 		in.Dst = r.ID
 		in.Args = []machine.Operand{machine.Imm(op.Imm)}
-		l.cur.Instrs = append(l.cur.Instrs, in)
+		l.emit(in)
 		return r.ID, nil
 	case machine.OpndSym:
 		r := l.mir.NewVReg(machine.GPR64, 64, false, true, "")
 		in := newInstr(machine.OpLa)
 		in.Dst = r.ID
 		in.Args = []machine.Operand{op}
-		l.cur.Instrs = append(l.cur.Instrs, in)
+		l.emit(in)
 		return r.ID, nil
 	}
 	return 0, fmt.Errorf("cannot materialize operand %s", op)
@@ -257,6 +258,9 @@ func (l *lowerer) temp(bits int, signed, ptr bool) int {
 }
 
 func (l *lowerer) emit(in *machine.Instr) {
+	if in != nil && !in.Loc.IsValid() && l.curLine > 0 {
+		in.Loc.Line = l.curLine
+	}
 	l.cur.Instrs = append(l.cur.Instrs, in)
 }
 
@@ -725,6 +729,7 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 		if in == nil {
 			continue
 		}
+		l.curLine = in.Line
 		switch in.Op {
 		case core.OpAdd, core.OpSub, core.OpMul, core.OpUDiv, core.OpSDiv,
 			core.OpURem, core.OpSRem, core.OpAnd, core.OpOr, core.OpXor,

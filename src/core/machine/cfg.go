@@ -240,7 +240,7 @@ func verifyFunctionStrong(m *Module, f *Function, ops *OpTable) error {
 			}
 			if in.Dst >= 0 {
 				if in.Dst >= len(f.VRegs) {
-					return fmt.Errorf("func @%s: b%d bad def v%d", f.Name, bi, in.Dst)
+					return fmt.Errorf("func @%s: b%d:%d bad def v%d", f.Name, bi, ii, in.Dst)
 				}
 				if _, dup := defs[in.Dst]; dup {
 					return fmt.Errorf("func @%s: duplicate definition of v%d in b%d", f.Name, in.Dst, bi)
@@ -249,10 +249,10 @@ func verifyFunctionStrong(m *Module, f *Function, ops *OpTable) error {
 			}
 			if in.HasDstHi {
 				if in.Dst < 0 {
-					return fmt.Errorf("func @%s: b%d has pair dst without primary dst", f.Name, bi)
+					return fmt.Errorf("func @%s: b%d:%d has pair dst without primary dst", f.Name, bi, ii)
 				}
 				if in.DstHi < 0 || in.DstHi >= len(f.VRegs) {
-					return fmt.Errorf("func @%s: b%d bad def v%d", f.Name, bi, in.DstHi)
+					return fmt.Errorf("func @%s: b%d:%d bad def v%d", f.Name, bi, ii, in.DstHi)
 				}
 				if _, dup := defs[in.DstHi]; dup {
 					return fmt.Errorf("func @%s: duplicate definition of v%d in b%d", f.Name, in.DstHi, bi)
@@ -314,11 +314,11 @@ func verifyFunctionStrong(m *Module, f *Function, ops *OpTable) error {
 	for bi, b := range f.Blocks {
 		for ii, in := range b.Instrs {
 			if in == nil {
-				return fmt.Errorf("func @%s: nil instruction in b%d", f.Name, bi)
+				return fmt.Errorf("func @%s: b%d:%d nil instruction", f.Name, bi, ii)
 			}
 			if in.Op == OpPhi {
 				if ii != 0 && b.Instrs[ii-1] != nil && b.Instrs[ii-1].Op != OpPhi {
-					return fmt.Errorf("func @%s: phi after non-phi in b%d", f.Name, bi)
+					return fmt.Errorf("func @%s: b%d:%d phi after non-phi", f.Name, bi, ii)
 				}
 				predSet := map[int]bool{}
 				for _, p := range cfg.Preds[bi] {
@@ -327,150 +327,150 @@ func verifyFunctionStrong(m *Module, f *Function, ops *OpTable) error {
 				seen := map[int]bool{}
 				for _, inc := range in.Phi {
 					if err := checkTarget(inc.Block); err != nil {
-						return fmt.Errorf("func @%s: b%d phi: %w", f.Name, bi, err)
+						return fmt.Errorf("func @%s: b%d:%d phi: %w", f.Name, bi, ii, err)
 					}
 					if !predSet[inc.Block] {
-						return fmt.Errorf("func @%s: b%d phi incoming from non-predecessor b%d", f.Name, bi, inc.Block)
+						return fmt.Errorf("func @%s: b%d:%d phi incoming from non-predecessor b%d", f.Name, bi, ii, inc.Block)
 					}
 					if seen[inc.Block] {
-						return fmt.Errorf("func @%s: b%d phi duplicate incoming from b%d", f.Name, bi, inc.Block)
+						return fmt.Errorf("func @%s: b%d:%d phi duplicate incoming from b%d", f.Name, bi, ii, inc.Block)
 					}
 					seen[inc.Block] = true
 					if err := checkUse(inc.Value, bi, ii, inc.Block); err != nil {
-						return fmt.Errorf("func @%s: b%d phi: %w", f.Name, bi, err)
+						return fmt.Errorf("func @%s: b%d:%d phi: %w", f.Name, bi, ii, err)
 					}
 				}
 				if len(seen) != len(predSet) {
-					return fmt.Errorf("func @%s: b%d phi incoming blocks do not match predecessors", f.Name, bi)
+					return fmt.Errorf("func @%s: b%d:%d phi incoming blocks do not match predecessors", f.Name, bi, ii)
 				}
 				continue
 			}
 			for _, a := range in.Args {
 				if err := checkUse(a, bi, ii, -1); err != nil {
-					return fmt.Errorf("func @%s: b%d: %w", f.Name, bi, err)
+					return fmt.Errorf("func @%s: b%d:%d: %w", f.Name, bi, ii, err)
 				}
 			}
 			// OpInfo-driven operand/result checks shared by all targets.
 			info, ok := ops.Lookup(in.Op)
 			if !ok {
-				return fmt.Errorf("func @%s: b%d op %s not in target op table %q", f.Name, bi, in.Op, ops.Name())
+				return fmt.Errorf("func @%s: b%d:%d op %s not in target op table %q", f.Name, bi, ii, in.Op, ops.Name())
 			}
 			if info.NArgs >= 0 && len(in.Args) != info.NArgs {
-				return fmt.Errorf("func @%s: b%d %s needs %d operands, got %d", f.Name, bi, in.Op, info.NArgs, len(in.Args))
+				return fmt.Errorf("func @%s: b%d:%d %s needs %d operands, got %d", f.Name, bi, ii, in.Op, info.NArgs, len(in.Args))
 			}
 			if info.HasResult {
 				if in.Dst < 0 {
-					return fmt.Errorf("func @%s: b%d %s missing result", f.Name, bi, in.Op)
+					return fmt.Errorf("func @%s: b%d:%d %s missing result", f.Name, bi, ii, in.Op)
 				}
 			} else if in.Op != OpCall && in.Dst != -1 {
-				return fmt.Errorf("func @%s: b%d %s must not define a result", f.Name, bi, in.Op)
+				return fmt.Errorf("func @%s: b%d:%d %s must not define a result", f.Name, bi, ii, in.Op)
 			}
 			switch in.Op {
 			case OpCmp:
 				if in.Width != 0 && (in.Width < 8 || in.Width > 64) {
-					return fmt.Errorf("func @%s: b%d cmp bad width %d", f.Name, bi, in.Width)
+					return fmt.Errorf("func @%s: b%d:%d cmp bad width %d", f.Name, bi, ii, in.Width)
 				}
 			case OpSelect:
 				if in.Args[0].Kind != OpndReg || in.Args[0].Offset != 0 {
-					return fmt.Errorf("func @%s: b%d select condition must be a vreg", f.Name, bi)
+					return fmt.Errorf("func @%s: b%d:%d select condition must be a vreg", f.Name, bi, ii)
 				}
 			case OpBr:
 				if err := checkTarget(in.Target); err != nil {
-					return fmt.Errorf("func @%s: b%d: %w", f.Name, bi, err)
+					return fmt.Errorf("func @%s: b%d:%d: %w", f.Name, bi, ii, err)
 				}
 			case OpCondBr:
 				if in.Args[0].Kind != OpndReg || in.Args[0].Offset != 0 {
-					return fmt.Errorf("func @%s: b%d condbr condition must be a vreg", f.Name, bi)
+					return fmt.Errorf("func @%s: b%d:%d condbr condition must be a vreg", f.Name, bi, ii)
 				}
 				if err := checkTarget(in.True); err != nil {
-					return fmt.Errorf("func @%s: b%d: %w", f.Name, bi, err)
+					return fmt.Errorf("func @%s: b%d:%d: %w", f.Name, bi, ii, err)
 				}
 				if err := checkTarget(in.False); err != nil {
-					return fmt.Errorf("func @%s: b%d: %w", f.Name, bi, err)
+					return fmt.Errorf("func @%s: b%d:%d: %w", f.Name, bi, ii, err)
 				}
 			case OpSwitch:
 				if err := checkTarget(in.Default); err != nil {
-					return fmt.Errorf("func @%s: b%d: %w", f.Name, bi, err)
+					return fmt.Errorf("func @%s: b%d:%d: %w", f.Name, bi, ii, err)
 				}
 				for _, c := range in.Cases {
 					if err := checkTarget(c.Dest); err != nil {
-						return fmt.Errorf("func @%s: b%d: %w", f.Name, bi, err)
+						return fmt.Errorf("func @%s: b%d:%d: %w", f.Name, bi, ii, err)
 					}
 				}
 			case OpLa:
 				if len(in.Args) == 1 && in.Args[0].Kind == OpndSym {
 					if _, ok := m.LookupSymbol(in.Args[0].Sym); !ok {
-						return fmt.Errorf("func @%s: b%d la references unknown symbol %q", f.Name, bi, in.Args[0].Sym)
+						return fmt.Errorf("func @%s: b%d:%d la references unknown symbol %q", f.Name, bi, ii, in.Args[0].Sym)
 					}
 				}
 			case OpCall:
 				if !in.Indirect && in.Callee == "" {
-					return fmt.Errorf("func @%s: b%d direct call without callee", f.Name, bi)
+					return fmt.Errorf("func @%s: b%d:%d direct call without callee", f.Name, bi, ii)
 				}
 				if in.Indirect && len(in.Args) == 0 {
-					return fmt.Errorf("func @%s: b%d indirect call without target", f.Name, bi)
+					return fmt.Errorf("func @%s: b%d:%d indirect call without target", f.Name, bi, ii)
 				}
 				if !in.Indirect {
 					callee := m.Function(in.Callee)
 					if callee == nil {
-						return fmt.Errorf("func @%s: b%d call to undeclared symbol %q", f.Name, bi, in.Callee)
+						return fmt.Errorf("func @%s: b%d:%d call to undeclared symbol %q", f.Name, bi, ii, in.Callee)
 					}
 					if callee.Variadic {
 						if len(in.Args) < len(callee.ParamBits) {
-							return fmt.Errorf("func @%s: b%d call @%s: got %d args, need at least %d",
-								f.Name, bi, callee.Name, len(in.Args), len(callee.ParamBits))
+							return fmt.Errorf("func @%s: b%d:%d call @%s: got %d args, need at least %d",
+								f.Name, bi, ii, callee.Name, len(in.Args), len(callee.ParamBits))
 						}
 					} else if len(in.Args) != len(callee.ParamBits) {
-						return fmt.Errorf("func @%s: b%d call @%s: got %d args, want %d",
-							f.Name, bi, callee.Name, len(in.Args), len(callee.ParamBits))
+						return fmt.Errorf("func @%s: b%d:%d call @%s: got %d args, want %d",
+							f.Name, bi, ii, callee.Name, len(in.Args), len(callee.ParamBits))
 					}
 					for ai := 0; ai < len(callee.ParamBits) && ai < len(in.Args); ai++ {
 						arg := in.Args[ai]
 						if arg.Kind != OpndReg || arg.Offset != 0 {
-							return fmt.Errorf("func @%s: b%d call @%s arg %d: expected a vreg",
-								f.Name, bi, callee.Name, ai)
+							return fmt.Errorf("func @%s: b%d:%d call @%s arg %d: expected a vreg",
+								f.Name, bi, ii, callee.Name, ai)
 						}
 						v := f.VRegs[arg.Reg]
 						wantPtr := ai < len(callee.ParamPtr) && callee.ParamPtr[ai]
 						if wantPtr != v.Ptr || (!wantPtr && v.Bits != callee.ParamBits[ai]) {
-							return fmt.Errorf("func @%s: b%d call @%s arg %d: type mismatch (got ptr=%v bits=%d, want ptr=%v bits=%d)",
-								f.Name, bi, callee.Name, ai, v.Ptr, v.Bits, wantPtr, callee.ParamBits[ai])
+							return fmt.Errorf("func @%s: b%d:%d call @%s arg %d: type mismatch (got ptr=%v bits=%d, want ptr=%v bits=%d)",
+								f.Name, bi, ii, callee.Name, ai, v.Ptr, v.Bits, wantPtr, callee.ParamBits[ai])
 						}
 					}
 					if callee.RetWords > 0 {
 						if !in.HasDstHi {
-							return fmt.Errorf("func @%s: b%d call @%s needs pair destination", f.Name, bi, callee.Name)
+							return fmt.Errorf("func @%s: b%d:%d call @%s needs pair destination", f.Name, bi, ii, callee.Name)
 						}
 						if callee.RetWords != 2 || callee.RetBits != 64 || callee.RetPtr {
-							return fmt.Errorf("func @%s: b%d call @%s unsupported legalized return layout (words=%d bits=%d ptr=%v)",
-								f.Name, bi, callee.Name, callee.RetWords, callee.RetBits, callee.RetPtr)
+							return fmt.Errorf("func @%s: b%d:%d call @%s unsupported legalized return layout (words=%d bits=%d ptr=%v)",
+								f.Name, bi, ii, callee.Name, callee.RetWords, callee.RetBits, callee.RetPtr)
 						}
 						for _, id := range []int{in.Dst, in.DstHi} {
 							if id < 0 {
-								return fmt.Errorf("func @%s: b%d call @%s missing pair result", f.Name, bi, callee.Name)
+								return fmt.Errorf("func @%s: b%d:%d call @%s missing pair result", f.Name, bi, ii, callee.Name)
 							}
 							v := f.VRegs[id]
 							if v.Ptr || v.Bits != 32 {
-								return fmt.Errorf("func @%s: b%d call @%s pair result v%d must be 32-bit non-pointer (got ptr=%v bits=%d)",
-									f.Name, bi, callee.Name, id, v.Ptr, v.Bits)
+								return fmt.Errorf("func @%s: b%d:%d call @%s pair result v%d must be 32-bit non-pointer (got ptr=%v bits=%d)",
+									f.Name, bi, ii, callee.Name, id, v.Ptr, v.Bits)
 							}
 						}
 					} else {
 						if in.HasDstHi {
-							return fmt.Errorf("func @%s: b%d call @%s has pair destination but single return", f.Name, bi, callee.Name)
+							return fmt.Errorf("func @%s: b%d:%d call @%s has pair destination but single return", f.Name, bi, ii, callee.Name)
 						}
 						if callee.RetBits == 0 {
 							if in.Dst >= 0 {
-								return fmt.Errorf("func @%s: b%d call to void @%s defines v%d", f.Name, bi, callee.Name, in.Dst)
+								return fmt.Errorf("func @%s: b%d:%d call to void @%s defines v%d", f.Name, bi, ii, callee.Name, in.Dst)
 							}
 						} else {
 							if in.Dst < 0 {
-								return fmt.Errorf("func @%s: b%d call @%s missing result", f.Name, bi, callee.Name)
+								return fmt.Errorf("func @%s: b%d:%d call @%s missing result", f.Name, bi, ii, callee.Name)
 							}
 							v := f.VRegs[in.Dst]
 							if v.Ptr != callee.RetPtr || (!v.Ptr && v.Bits != callee.RetBits) {
-								return fmt.Errorf("func @%s: b%d call @%s result type mismatch (got ptr=%v bits=%d, want ptr=%v bits=%d)",
-									f.Name, bi, callee.Name, v.Ptr, v.Bits, callee.RetPtr, callee.RetBits)
+								return fmt.Errorf("func @%s: b%d:%d call @%s result type mismatch (got ptr=%v bits=%d, want ptr=%v bits=%d)",
+									f.Name, bi, ii, callee.Name, v.Ptr, v.Bits, callee.RetPtr, callee.RetBits)
 							}
 						}
 					}
@@ -478,38 +478,38 @@ func verifyFunctionStrong(m *Module, f *Function, ops *OpTable) error {
 			case OpRet:
 				if f.RetWords > 0 {
 					if len(in.Args) != f.RetWords {
-						return fmt.Errorf("func @%s: b%d ret needs %d words, got %d", f.Name, bi, f.RetWords, len(in.Args))
+						return fmt.Errorf("func @%s: b%d:%d ret needs %d words, got %d", f.Name, bi, ii, f.RetWords, len(in.Args))
 					}
 					for _, arg := range in.Args {
 						if arg.Kind != OpndReg || arg.Offset != 0 {
-							return fmt.Errorf("func @%s: b%d ret word must be a vreg", f.Name, bi)
+							return fmt.Errorf("func @%s: b%d:%d ret word must be a vreg", f.Name, bi, ii)
 						}
 						v := f.VRegs[arg.Reg]
 						if v.Ptr || v.Bits != 32 {
-							return fmt.Errorf("func @%s: b%d ret word v%d must be 32-bit non-pointer (got ptr=%v bits=%d)",
-								f.Name, bi, arg.Reg, v.Ptr, v.Bits)
+							return fmt.Errorf("func @%s: b%d:%d ret word v%d must be 32-bit non-pointer (got ptr=%v bits=%d)",
+								f.Name, bi, ii, arg.Reg, v.Ptr, v.Bits)
 						}
 					}
 				} else if f.RetBits == 0 {
 					if len(in.Args) != 0 {
-						return fmt.Errorf("func @%s: b%d void ret has value", f.Name, bi)
+						return fmt.Errorf("func @%s: b%d:%d void ret has value", f.Name, bi, ii)
 					}
 				} else if len(in.Args) != 1 {
-					return fmt.Errorf("func @%s: b%d ret needs value", f.Name, bi)
+					return fmt.Errorf("func @%s: b%d:%d ret needs value", f.Name, bi, ii)
 				} else {
 					arg := in.Args[0]
 					if arg.Kind != OpndReg || arg.Offset != 0 {
-						return fmt.Errorf("func @%s: b%d ret value must be a vreg", f.Name, bi)
+						return fmt.Errorf("func @%s: b%d:%d ret value must be a vreg", f.Name, bi, ii)
 					}
 					v := f.VRegs[arg.Reg]
 					if v.Ptr != f.RetPtr || (!v.Ptr && v.Bits != f.RetBits) {
-						return fmt.Errorf("func @%s: b%d ret type mismatch (got ptr=%v bits=%d, want ptr=%v bits=%d)",
-							f.Name, bi, v.Ptr, v.Bits, f.RetPtr, f.RetBits)
+						return fmt.Errorf("func @%s: b%d:%d ret type mismatch (got ptr=%v bits=%d, want ptr=%v bits=%d)",
+							f.Name, bi, ii, v.Ptr, v.Bits, f.RetPtr, f.RetBits)
 					}
 				}
 			}
 			if !in.Op.IsTerminator() && in.Op != OpPhi && ii == len(b.Instrs)-1 {
-				return fmt.Errorf("func @%s: b%d last instruction is not a terminator", f.Name, bi)
+				return fmt.Errorf("func @%s: b%d:%d last instruction is not a terminator", f.Name, bi, ii)
 			}
 		}
 	}

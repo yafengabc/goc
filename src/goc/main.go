@@ -468,6 +468,18 @@ func optimizeCoreForMIRWithStats(mod *core.Module, collector *statsCollector) er
 // path and the multi-file one (which parses each .c separately and merges the
 // translation units before calling this).
 func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error) {
+	if cfg.targetErr != "" {
+		return "", errors.New(cfg.targetErr)
+	}
+	if cfg.rir8 || cfg.emitBytecode {
+		return "", errors.New("goc: RIR8 bytecode output is not implemented yet (planned for P3; use -emit-ir/-emit-mir/-emit-asm/-emit-disasm for now)")
+	}
+	if cfg.emitDisasm && !cfg.riscv32 {
+		return "", errors.New("goc: -emit-disasm currently supports -target rv32 only (RIR8 disassembler arrives with P3)")
+	}
+	if cfg.riscv32 && !(cfg.emitRiscvAsm || cfg.emitRiscvMIR || cfg.coreIR) {
+		return "", errors.New("goc: -target rv32 currently supports -emit-ir, -emit-mir, -emit-asm and -emit-disasm (native RV32 object/link emission is not implemented yet)")
+	}
 	// An object file is one translation unit of several, so it is checked as
 	// one: main may live in a sibling, and the link is what settles the entry.
 	check := frontend.Check
@@ -484,7 +496,13 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 	}
 	coreUnit := coreUnitLabel(cfg.inputs[0])
 	if cfg.coreIR {
-		mod, err := GenCoreModuleUnit(prog, cfg.linux, coreUnit)
+		var mod *core.Module
+		var err error
+		if cfg.riscv32 {
+			mod, err = GenCoreModuleTarget(prog, core.RV32(), coreUnit)
+		} else {
+			mod, err = GenCoreModuleUnit(prog, cfg.linux, coreUnit)
+		}
 		if err != nil {
 			return "", fmt.Errorf("core IR: %w", err)
 		}
@@ -508,6 +526,7 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 		if err := optimizeCoreForMIRWithStats(mod, collector); err != nil {
 			return "", err
 		}
+		dumpStage(cfg, "core", "riscv32", mod.String())
 		mir, err := riscv.LowerModuleWithOptions(mod, riscv.LowerOptions{Verify: cfg.mirVerify})
 		if err != nil {
 			return "", fmt.Errorf("riscv MIR: %w", err)
@@ -515,6 +534,7 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 		collector.addMIRStage("after-lower", mir, nil)
 		reports := optimizeMIRModuleForStats(mir, cfg, "riscv-mir-opt", false)
 		collector.addMIRStage("after-opt", mir, reports)
+		dumpStage(cfg, "mir", "riscv32", mir.String())
 		var text string
 		if collector != nil {
 			res, err := riscv.EmitModuleWithStats(mir, riscv.EmitOptions{Verify: cfg.mirVerify})
@@ -528,6 +548,13 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 			if err != nil {
 				return "", fmt.Errorf("riscv asm: %w", err)
 			}
+		}
+		if cfg.emitDisasm {
+			dis, derr := riscv.Disassemble(text)
+			if derr != nil {
+				return "", fmt.Errorf("rv32 disasm: %w", derr)
+			}
+			text = dis
 		}
 		collector.flush()
 		if cfg.outFile != "" && !isDir(cfg.outFile) {
@@ -549,6 +576,7 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 		if err := optimizeCoreForMIRWithStats(mod, collector); err != nil {
 			return "", err
 		}
+		dumpStage(cfg, "core", "riscv32", mod.String())
 		mir, err := riscv.LowerModuleWithOptions(mod, riscv.LowerOptions{Verify: cfg.mirVerify})
 		if err != nil {
 			return "", fmt.Errorf("riscv MIR: %w", err)
@@ -561,6 +589,7 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 				return "", fmt.Errorf("riscv MIR verify after passes: %w", err)
 			}
 		}
+		dumpStage(cfg, "mir", "riscv32", mir.String())
 		collector.flush()
 		text := mir.String()
 		if cfg.outFile != "" && !isDir(cfg.outFile) {
@@ -586,6 +615,7 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 		if err := optimizeCoreForMIRWithStats(mod, collector); err != nil {
 			return "", err
 		}
+		dumpStage(cfg, "core", ti.Name, mod.String())
 		mir, err := amd64.LowerModuleWithOptions(mod, amd64.LowerOptions{Verify: cfg.mirVerify})
 		if err != nil {
 			return "", fmt.Errorf("x64 MIR: %w", err)
@@ -598,6 +628,7 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 				return "", fmt.Errorf("x64 MIR verify after passes: %w", err)
 			}
 		}
+		dumpStage(cfg, "mir", ti.Name, mir.String())
 		collector.flush()
 		text := mir.String()
 		if cfg.outFile != "" && !isDir(cfg.outFile) {
@@ -616,6 +647,7 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 		if err != nil {
 			return "", fmt.Errorf("core IR: %w", err)
 		}
+		dumpStage(cfg, "core", "x86_64", mod.String())
 		collector.addCoreStage("initial", mod)
 		opts := CoreX64Options{
 			Relocatable: cfg.mode == "object",
@@ -905,6 +937,20 @@ func runCmd(args []string) int {
 	return code
 }
 
+// dumpStage prints a deterministic stage snapshot to stderr for -dump.
+func dumpStage(cfg buildCfg, stage, label, text string) {
+	if cfg.dumpStages == "" {
+		return
+	}
+	if cfg.dumpStages != "all" && cfg.dumpStages != stage {
+		return
+	}
+	if !strings.HasSuffix(text, "\n") {
+		text += "\n"
+	}
+	fmt.Fprintf(os.Stderr, "== goc dump %s @%s ==\n%s", stage, label, text)
+}
+
 // buildCfg holds the result of parsing the command line.
 type buildCfg struct {
 	mode   string // link (default) | object (-c) | asm | preprocess | run
@@ -927,6 +973,12 @@ type buildCfg struct {
 	riscvMIROpt    bool                // -riscv-mir-opt: run MachineIR passes with stats
 	emitX64MIR     bool                // -emit-x64-mir: lower for x64 and dump MachineIR
 	x64MIROpt      bool                // -x64-mir-opt: run MachineIR passes with stats
+	riscv32        bool                // -target rv32: RV32 target for unified -emit-* selectors
+	rir8           bool                // -target rir8: reserved bytecode target (P3)
+	emitDisasm     bool                // -emit-disasm: RV32 disassembly text
+	emitBytecode   bool                // -emit-bytecode: RIR8 bytecode output (P3, explicit error for now)
+	dumpStages     string              // -dump[=core|mir|all]: deterministic stage dumps to stderr
+	targetErr      string              // invalid -target diagnostic, reported after parsing
 	mirVerify      machine.VerifyLevel // -mir-verify=off|light|full (production CLI default: light)
 	coreX64        bool                // -core-x64: use the new core IR + x64 backend (M2 initial)
 	coreNoPeephole bool                // -core-no-peephole: disable final asm peephole (diagnostics)
@@ -986,6 +1038,7 @@ func parseArgs(args []string) (buildCfg, bool) {
 	cfg := buildCfg{mode: "link", mirVerify: machine.VerifyLight}
 	self := filepath.Base(os.Args[0])
 	isCC := self == "cc" || self == "cc.exe" || strings.HasPrefix(self, "cc.")
+	wantEmitMIR, wantEmitASM, wantEmitObj, wantEmitDisasm := false, false, false, false
 
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
@@ -1052,8 +1105,51 @@ func parseArgs(args []string) (buildCfg, bool) {
 			cfg.dumpIR = true
 			continue
 		}
-		if arg == "-emit-core-ir" || arg == "--emit-core-ir" {
+		if arg == "-emit-core-ir" || arg == "--emit-core-ir" || arg == "-emit-ir" || arg == "--emit-ir" {
 			cfg.coreIR = true
+			continue
+		}
+		if arg == "-emit-mir" || arg == "--emit-mir" {
+			wantEmitMIR = true
+			continue
+		}
+		if arg == "-emit-asm" || arg == "--emit-asm" {
+			wantEmitASM = true
+			continue
+		}
+		if arg == "-emit-obj" || arg == "--emit-obj" {
+			wantEmitObj = true
+			continue
+		}
+		if arg == "-emit-disasm" || arg == "--emit-disasm" {
+			cfg.emitDisasm = true
+			wantEmitDisasm = true
+			continue
+		}
+		if arg == "-emit-bytecode" || arg == "--emit-bytecode" {
+			cfg.emitBytecode = true
+			continue
+		}
+		if arg == "-verify-mir" || arg == "--verify-mir" {
+			cfg.mirVerify = machine.VerifyFull
+			continue
+		}
+		if arg == "-dump" || strings.HasPrefix(arg, "-dump=") || arg == "--dump" || strings.HasPrefix(arg, "--dump=") {
+			val := ""
+			if eq := strings.IndexByte(arg, '='); eq >= 0 {
+				val = arg[eq+1:]
+			}
+			switch val {
+			case "", "all", "core+mir":
+				cfg.dumpStages = "all"
+			case "core", "ir":
+				cfg.dumpStages = "core"
+			case "mir":
+				cfg.dumpStages = "mir"
+			default:
+				fmt.Fprintf(os.Stderr, "goc: bad -dump selector %q (want core|mir|all)\n", val)
+				os.Exit(1)
+			}
 			continue
 		}
 		if arg == "-core-x64" || arg == "--core-x64" {
@@ -1163,8 +1259,19 @@ func parseArgs(args []string) (buildCfg, bool) {
 		case "-I":
 			cfg.incDirs = append(cfg.incDirs, takeVal(val))
 		case "-target":
-			v := takeVal(val)
-			cfg.linux = v == "linux" || v == "elf"
+			v := strings.ToLower(takeVal(val))
+			switch v {
+			case "win", "win64", "windows", "pe", "x64", "x86_64", "x86_64-windows", "windows-x64":
+				cfg.linux, cfg.riscv32, cfg.rir8 = false, false, false
+			case "linux", "linux64", "elf", "elf64", "x86_64-linux", "linux-x64":
+				cfg.linux, cfg.riscv32, cfg.rir8 = true, false, false
+			case "rv32", "riscv", "riscv32", "rv32im":
+				cfg.linux, cfg.riscv32, cfg.rir8 = false, true, false
+			case "rir8", "rir8v2", "rir8/v2":
+				cfg.linux, cfg.riscv32, cfg.rir8 = false, false, true
+			default:
+				cfg.targetErr = fmt.Sprintf("goc: unsupported -target %q (want win64|linux64|rv32|rir8)", v)
+			}
 		case "-rt", "-rtdiag":
 			// Compile-time optional diagnostic runtime: instruments malloc/free
 			// with a heap-object tracker, redzone OOB detection and (on Windows)
@@ -1195,6 +1302,29 @@ func parseArgs(args []string) (buildCfg, bool) {
 			// Any other -flag: accept and ignore (covers -Wl,--foo, -fsanitize,
 			// and anything future gcc adds) so foreign build commands don't break.
 		}
+	}
+	// Resolve the target-independent stage selectors after every flag has been
+	// parsed, so `-emit-mir -target rv32` and `-target rv32 -emit-mir` mean the
+	// same thing.
+	if wantEmitMIR {
+		if cfg.riscv32 {
+			cfg.emitRiscvMIR = true
+		} else {
+			cfg.emitX64MIR = true
+		}
+	}
+	if wantEmitASM {
+		if cfg.riscv32 {
+			cfg.emitRiscvAsm = true
+		} else {
+			cfg.mode = "asm"
+		}
+	}
+	if wantEmitObj {
+		cfg.mode = "object"
+	}
+	if wantEmitDisasm && cfg.riscv32 {
+		cfg.emitRiscvAsm = true
 	}
 	return cfg, isCC
 }
@@ -1295,7 +1425,17 @@ Options:
   -o <file>       output file (gcc semantics) or directory (legacy)
   -D<name>[=val]  predefine a macro (val defaults to 1)
   -I<dir>         add a header search directory
-  -target linux   emit a Linux ELF64 instead of a Windows PE32+
+  -target win64|linux64|rv32|rir8
+                  select the target (default win64; rir8 is reserved for P3)
+  -emit-ir        dump typed Core SSA IR (-emit-core-ir alias)
+  -emit-mir       dump target MachineIR (x64 or rv32 by -target)
+  -emit-asm       emit target assembly text (-S for x64, RV32 asm for rv32)
+  -emit-obj       emit a relocatable object (-c alias)
+  -emit-disasm    emit RV32 disassembly text (rv32 target; RIR8 in P3)
+  -emit-bytecode  RIR8 bytecode output (not implemented yet; P3)
+  -verify-mir     run full MachineIR verifier when a MIR path is used
+  -dump[=core|mir|all]
+                  dump deterministic Core/MIR stage snapshots to stderr
   -stats          print layered Core/MIR/RA/frame statistics to stderr
   -stats-json     print layered statistics as JSON to stderr
   -pass-trace     record per-pass MachineIR deltas (with -stats/-stats-json)
