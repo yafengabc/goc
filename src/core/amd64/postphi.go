@@ -204,6 +204,74 @@ func x64CoalesceBarrier(in *machine.Instr) bool {
 	return false
 }
 
+// x64FoldCallReturns retargets a call result directly into the ABI return
+// register when the call is immediately followed by a return of that same
+// value. The emitter would otherwise move rax/xmm0 into the allocated result
+// color and immediately move it back, so setting the vreg color removes both
+// copies. The transform is limited to a single direct return use and never
+// touches parameters or multi-register results.
+func x64FoldCallReturns(fn *machine.Function, color map[int]int) int {
+	if fn == nil || color == nil {
+		return 0
+	}
+	params := map[int]bool{}
+	for _, p := range fn.Params {
+		params[p] = true
+	}
+	uses := map[int]int{}
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in == nil {
+				continue
+			}
+			for _, a := range in.Args {
+				if a.Kind == machine.OpndReg {
+					uses[a.Reg]++
+				}
+			}
+		}
+	}
+	changes := 0
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for ii := 0; ii+1 < len(b.Instrs); ii++ {
+			call, ret := b.Instrs[ii], b.Instrs[ii+1]
+			if call == nil || ret == nil || call.Op != machine.OpCall || call.Dst < 0 ||
+				call.HasPhysDst || call.HasDstHi || params[call.Dst] {
+				continue
+			}
+			if ret.Op != machine.OpRet || len(ret.Args) != 1 ||
+				ret.Args[0].Kind != machine.OpndReg || ret.Args[0].Reg != call.Dst ||
+				ret.Args[0].Offset != 0 {
+				continue
+			}
+			if uses[call.Dst] != 1 || call.Dst >= len(fn.VRegs) || fn.VRegs[call.Dst] == nil {
+				continue
+			}
+			var target int
+			switch fn.VRegs[call.Dst].Class {
+			case machine.GPR64:
+				target = RegRAX
+			case machine.FPR32, machine.FPR64:
+				target = RegXMM0
+			default:
+				continue
+			}
+			if color[call.Dst] == target {
+				continue
+			}
+			color[call.Dst] = target
+			changes++
+		}
+	}
+	return changes
+}
+
 // x64CoalescePhiCopies retargets a producer directly into the destination of a
 // later physical phi copy in the same block when no intervening instruction
 // touches either register and the producer's old physical register is dead

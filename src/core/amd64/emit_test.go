@@ -495,6 +495,37 @@ func TestEmitX64ShiftLeaMaskAndZeroTest(t *testing.T) {
 	}
 }
 
+func TestEmitX64CommutativeBinaryAliasesSecondSource(t *testing.T) {
+	fn := &machine.Function{
+		Name: "f",
+		VRegs: []*machine.VReg{
+			{ID: 0, Class: machine.GPR64, Bits: 32, Signed: true},
+			{ID: 1, Class: machine.GPR64, Bits: 32, Signed: true},
+			{ID: 2, Class: machine.GPR64, Bits: 32, Signed: true},
+		},
+	}
+	e := &asmEmitter{
+		fn:    fn,
+		color: map[int]int{0: RegR8, 1: RegR9, 2: RegR8},
+		abi:   newX64ABI(core.X86_64Windows()),
+		frame: &x64Frame{saveOffsets: map[int]int64{}, allocaOffsets: map[*machine.Instr]int64{}},
+	}
+	in := &machine.Instr{
+		Op: machine.OpMul, Dst: 0, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+		Args: []machine.Operand{machine.Reg(1), machine.Reg(2)},
+	}
+	if err := e.emitInstr(in); err != nil {
+		t.Fatal(err)
+	}
+	asm := e.b.String()
+	if !strings.Contains(asm, "imul r8d, r9d") || !strings.Contains(asm, "movsxd r8, r8d") {
+		t.Fatalf("commutative alias did not emit direct imul:\n%s", asm)
+	}
+	if strings.Contains(asm, "mov ") || strings.Contains(asm, "r10") {
+		t.Fatalf("commutative alias unnecessarily used a move/scratch:\n%s", asm)
+	}
+}
+
 func TestEmitX64FoldsMultiplyImmediate(t *testing.T) {
 	m := core.NewModule("mulimm", core.X86_64Windows())
 	fn, err := m.NewFunction("f", core.FuncOf(core.I32, []*core.Type{core.I32}, false), []string{"x"})

@@ -280,6 +280,7 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 		if err := eliminatePhis(fn, res.Color); err != nil {
 			return "", fmt.Errorf("x64 phi elimination @%s: %w", fn.Name, err)
 		}
+		x64FoldCallReturns(fn, res.Color)
 		x64CoalescePhiCopies(fn, res.Color)
 		fr, err := layoutFrame(fn, res.Color, abi)
 		if err != nil {
@@ -485,8 +486,19 @@ func memWithWidth(mem string, bits int) string {
 	return mem
 }
 
+func x64CommutativeALU(mnem string) bool {
+	switch mnem {
+	case "add", "imul", "and", "or", "xor":
+		return true
+	}
+	return false
+}
+
 // emitBinary handles the x64 two-address ALU ops dst = a OP b. The second
-// source is preserved through scratch when it aliases dst.
+// source is preserved through scratch when it aliases dst. For commutative
+// ops, when only the second source aliases dst, the instruction already has
+// the needed value in dst and can operate on the first source directly,
+// avoiding a scratch save and source move.
 func (e *asmEmitter) emitBinary(in *machine.Instr, a, b machine.Operand, mnem string) error {
 	d, err := e.dstOf(in)
 	if err != nil {
@@ -501,7 +513,15 @@ func (e *asmEmitter) emitBinary(in *machine.Instr, a, b machine.Operand, mnem st
 		return err
 	}
 	bits, signed := e.dstWidthSigned(in)
+	commute := x64CommutativeALU(mnem)
 	if bits <= 32 {
+		if br == d && ar != d && commute {
+			e.emitf("%s %s, %s", mnem, reg32Name(d), reg32Name(ar))
+			if signed {
+				e.emitf("movsxd %s, %s", regName(d), reg32Name(d))
+			}
+			return nil
+		}
 		if br == d {
 			e.emitf("mov %s, %s", reg32Name(scratch1), reg32Name(br))
 			br = scratch1
@@ -513,6 +533,10 @@ func (e *asmEmitter) emitBinary(in *machine.Instr, a, b machine.Operand, mnem st
 		if signed {
 			e.emitf("movsxd %s, %s", regName(d), reg32Name(d))
 		}
+		return nil
+	}
+	if br == d && ar != d && commute {
+		e.emitf("%s %s, %s", mnem, regName(d), regName(ar))
 		return nil
 	}
 	if br == d {

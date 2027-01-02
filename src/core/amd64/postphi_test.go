@@ -66,6 +66,50 @@ func TestX64CoalescePhiCopies(t *testing.T) {
 	}
 }
 
+func TestX64FoldCallReturns(t *testing.T) {
+	fn := &machine.Function{Name: "wrap", Entry: 0}
+	fn.VRegs = []*machine.VReg{
+		{ID: 0, Class: machine.GPR64, Bits: 64},
+		{ID: 1, Class: machine.FPR64, Bits: 64},
+	}
+	color := map[int]int{0: RegR8, 1: RegXMM1}
+	b := fn.NewBlock("b0")
+	b.Instrs = []*machine.Instr{
+		{Op: machine.OpCall, Dst: 0, Callee: "ext", Slot: -1, Target: -1, True: -1, False: -1, Default: -1},
+		{Op: machine.OpRet, Dst: -1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+			Args: []machine.Operand{machine.Reg(0)}},
+		{Op: machine.OpCall, Dst: 1, Callee: "fext", Slot: -1, Target: -1, True: -1, False: -1, Default: -1},
+		{Op: machine.OpRet, Dst: -1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+			Args: []machine.Operand{machine.Reg(1)}},
+	}
+	if got := x64FoldCallReturns(fn, color); got != 2 {
+		t.Fatalf("changes = %d, want 2", got)
+	}
+	if color[0] != RegRAX || color[1] != RegXMM0 {
+		t.Fatalf("colors = r%d/xmm%d, want rax/xmm0", color[0], color[1])
+	}
+}
+
+func TestX64FoldCallReturnsKeepsExtraUse(t *testing.T) {
+	fn := &machine.Function{Name: "wrap2", Entry: 0}
+	fn.VRegs = []*machine.VReg{{ID: 0, Class: machine.GPR64, Bits: 64}}
+	color := map[int]int{0: RegR8}
+	b := fn.NewBlock("b0")
+	b.Instrs = []*machine.Instr{
+		{Op: machine.OpCall, Dst: 0, Callee: "ext", Slot: -1, Target: -1, True: -1, False: -1, Default: -1},
+		{Op: machine.OpAddImm, Dst: 0, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+			Args: []machine.Operand{machine.Reg(0), machine.Imm(1)}},
+		{Op: machine.OpRet, Dst: -1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+			Args: []machine.Operand{machine.Reg(0)}},
+	}
+	if got := x64FoldCallReturns(fn, color); got != 0 {
+		t.Fatalf("changes = %d, want 0", got)
+	}
+	if color[0] != RegR8 {
+		t.Fatalf("color = r%d, want r%d", color[0], RegR8)
+	}
+}
+
 func TestX64CoalescePhiCopiesKeepsLiveSource(t *testing.T) {
 	fn, color := postPhiTestFunc()
 	b := postPhiTestBlock(fn)
