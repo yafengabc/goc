@@ -72,6 +72,47 @@ func TestMachineFoldSharedEpilogues(t *testing.T) {
 	}
 }
 
+func TestMachineLayoutBlocksReducesJumps(t *testing.T) {
+	m := NewModule("layout", "test")
+	m.Info = NewTargetInfo("test", 64, 64)
+	fn := &Function{Name: "f", Entry: 0, RetBits: 0}
+	m.Functions = append(m.Functions, fn)
+	cond := fn.NewVReg(GPR64, 1, false, false, "c")
+	b0 := fn.NewBlock("entry")
+	b1 := fn.NewBlock("header")
+	b2 := fn.NewBlock("body")
+	b3 := fn.NewBlock("target")
+	b4 := fn.NewBlock("stub")
+	b0.Instrs = []*Instr{
+		{Op: OpLi, Dst: cond.ID, Slot: -1, Target: -1, True: -1, False: -1, Default: -1, Args: []Operand{Imm(1)}},
+		{Op: OpBr, Dst: -1, Slot: -1, Target: b1.Index, True: -1, False: -1, Default: -1},
+	}
+	b1.Instrs = []*Instr{
+		{Op: OpCondBr, Dst: -1, Slot: -1, Args: []Operand{Reg(cond.ID)}, Target: -1, True: b4.Index, False: b2.Index, Default: -1},
+	}
+	b2.Instrs = []*Instr{{Op: OpBr, Dst: -1, Slot: -1, Target: b1.Index, True: -1, False: -1, Default: -1}}
+	b3.Instrs = []*Instr{{Op: OpRet, Dst: -1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1}}
+	b4.Instrs = []*Instr{{Op: OpBr, Dst: -1, Slot: -1, Target: b3.Index, True: -1, False: -1, Default: -1}}
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	order := []int{0, 1, 2, 3, 4}
+	before := layoutOrderCost(fn, order)
+	if n := LayoutBlocks(fn); n == 0 {
+		t.Fatalf("LayoutBlocks made no change (cost=%d):\n%s", before, fn)
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify after LayoutBlocks: %v\n%s", err, fn)
+	}
+	if b4.Index >= b3.Index {
+		t.Fatalf("stub b4=%d not placed before its target b3=%d\n%s", b4.Index, b3.Index, fn)
+	}
+	after := layoutOrderCost(fn, []int{0, 1, 2, 3, 4})
+	if after >= before {
+		t.Fatalf("layout cost did not drop: before=%d after=%d\n%s", before, after, fn)
+	}
+}
+
 func TestMachineGlobalCSE(t *testing.T) {
 	m := NewModule("gcse", "test")
 	m.Info = NewTargetInfo("test", 64, 64)
