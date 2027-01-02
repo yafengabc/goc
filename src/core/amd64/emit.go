@@ -196,7 +196,7 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 	transformed := false
 	internal := map[string]bool{}
 	for _, f := range m.Functions {
-		if f != nil && !f.External {
+		if f != nil && !f.External && !f.Variadic {
 			internal[f.Name] = true
 		}
 	}
@@ -1277,6 +1277,61 @@ func (e *asmEmitter) slotArgInfo(op machine.Operand) (mem string, bits int, sign
 	return mem, bits, signed, nil
 }
 
+// emitTailCall moves up to four register arguments into their ABI locations
+// and jumps directly to the callee. The caller's shadow space and stack
+// alignment are inherited by the callee, so no frame or return sequence is
+// emitted. Slot/stack arguments and variadic targets are excluded by the
+// tail-call folding pass.
+func (e *asmEmitter) emitTailCall(in *machine.Instr) error {
+	if in.Callee == "" {
+		return fmt.Errorf("x64tailcall missing callee")
+	}
+	if len(in.Args) == 0 {
+		e.emitf("jmp %s", x64Sym(in.Callee))
+		return nil
+	}
+	if len(in.Args) > 4 {
+		return fmt.Errorf("x64tailcall too many arguments (%d)", len(in.Args))
+	}
+	infos := make([]x64ArgInfo, len(in.Args))
+	for i, a := range in.Args {
+		cls, bits := e.operandClassBits(a)
+		infos[i] = x64ArgInfo{class: cls, bits: bits}
+	}
+	locs, _ := x64LayoutArgs(e.abi, infos)
+	var moves []parallelMove
+	for i, a := range in.Args {
+		loc := locs[i]
+		if loc.onStack || loc.reg < 0 {
+			return fmt.Errorf("x64tailcall arg %d requires a stack slot", i)
+		}
+		var src machine.Operand
+		switch a.Kind {
+		case machine.OpndReg, machine.OpndPhys:
+			r, err := e.regOf(a)
+			if err != nil {
+				return err
+			}
+			src = machine.Phys(r)
+		case machine.OpndImm, machine.OpndSym:
+			if loc.isFloat() {
+				return fmt.Errorf("x64tailcall arg %d: float operand %s must be in a register", i, a)
+			}
+			src = a
+		default:
+			return fmt.Errorf("x64tailcall arg %d: unsupported operand %s", i, a)
+		}
+		moves = append(moves, parallelMove{dst: loc.reg, src: src})
+	}
+	for _, cp := range resolveParallel(moves, scratch0) {
+		if err := e.emitInstr(cp); err != nil {
+			return err
+		}
+	}
+	e.emitf("jmp %s", x64Sym(in.Callee))
+	return nil
+}
+
 func (e *asmEmitter) emitCall(in *machine.Instr) error {
 	args := in.Args
 	var targetOp machine.Operand
@@ -2298,11 +2353,7 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 	case OpX64MulMem:
 		return e.emitMulMem(in)
 	case OpX64TailCall:
-		if in.Callee == "" {
-			return fmt.Errorf("x64tailcall missing callee")
-		}
-		e.emitf("jmp %s", x64Sym(in.Callee))
-		return nil
+		return e.emitTailCall(in)
 	case OpX64CmpJcc:
 		return e.emitCmpJcc(in)
 	case OpX64Cmp:

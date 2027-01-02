@@ -186,7 +186,7 @@ func x64CoalesceBarrier(in *machine.Instr) bool {
 		machine.OpVaStart, machine.OpAlloca,
 		machine.OpBr, machine.OpCondBr, machine.OpSwitch, machine.OpRet,
 		machine.OpUnreachable, OpX64CmpJcc, OpX64Jcc, OpX64CmpLoadJcc,
-		OpX64BitTestBranch, OpX64InlineAsm:
+		OpX64BitTestBranch, OpX64TailCall, OpX64InlineAsm:
 		return true
 	}
 	return false

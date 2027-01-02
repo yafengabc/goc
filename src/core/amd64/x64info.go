@@ -385,7 +385,7 @@ func registerX64PrivateOps(ti *machine.TargetInfo) {
 	ti.Ops.Register(OpX64CmpLoadJcc, machine.OpInfo{Name: "x64cmploadjcc", NArgs: 2, Terminator: true})
 	ti.Ops.Register(OpX64CmpSelect, machine.OpInfo{Name: "x64cmpsel", NArgs: 4, HasResult: true, Pure: true})
 	ti.Ops.Register(OpX64MulMem, machine.OpInfo{Name: "x64mulmem", NArgs: 2, HasResult: true})
-	ti.Ops.Register(OpX64TailCall, machine.OpInfo{Name: "x64tailcall", NArgs: 0, Terminator: true})
+	ti.Ops.Register(OpX64TailCall, machine.OpInfo{Name: "x64tailcall", NArgs: -1, Terminator: true})
 	ti.Ops.Register(OpX64Lea, machine.OpInfo{Name: "x64lea", NArgs: 1, HasResult: true, Pure: true, Movable: true})
 	ti.Ops.Register(OpX64LeaIdx, machine.OpInfo{Name: "x64leaidx", NArgs: 4, HasResult: true, Pure: true, Movable: true})
 	for op, name := range map[machine.Op]string{

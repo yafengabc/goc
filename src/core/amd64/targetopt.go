@@ -40,6 +40,14 @@ func x64TargetOpt(fn *machine.Function) int {
 // internal callee). The callee inherits the caller's return address and stack
 // alignment, so the wrapper needs no frame, call, or epilogue. Only internal
 // callees known in the module are considered.
+func x64TailCallArgOK(a machine.Operand) bool {
+	switch a.Kind {
+	case machine.OpndReg, machine.OpndPhys, machine.OpndImm, machine.OpndSym:
+		return true
+	}
+	return false
+}
+
 func x64FoldTailCalls(fn *machine.Function, internal map[string]bool) int {
 	if fn == nil || fn.External || fn.Variadic || fn.RetWords > 1 || len(fn.Params) != 0 {
 		return 0
@@ -55,13 +63,19 @@ func x64FoldTailCalls(fn *machine.Function, internal map[string]bool) int {
 		}
 		only, onlyIdx = b, i
 	}
-	if only == nil || len(only.Instrs) != 2 {
+	if only == nil || len(only.Instrs) < 2 {
 		return 0
 	}
-	call, ret := only.Instrs[0], only.Instrs[1]
+	n := len(only.Instrs)
+	call, ret := only.Instrs[n-2], only.Instrs[n-1]
 	if call == nil || ret == nil || call.Op != machine.OpCall || call.Indirect || call.Callee == "" ||
-		call.Dst < 0 || call.HasPhysDst || call.HasDstHi || len(call.Args) != 0 {
+		call.Dst < 0 || call.HasPhysDst || call.HasDstHi || len(call.Args) > 4 {
 		return 0
+	}
+	for _, a := range call.Args {
+		if !x64TailCallArgOK(a) {
+			return 0
+		}
 	}
 	if call.Callee == fn.Name || !internal[call.Callee] {
 		return 0
@@ -70,13 +84,48 @@ func x64FoldTailCalls(fn *machine.Function, internal map[string]bool) int {
 		ret.Args[0].Reg != call.Dst || ret.Args[0].Offset != 0 {
 		return 0
 	}
+	// Any instructions before the call must be simple straight-line setup
+	// that does not require a stack frame or prior call/ABI side effects.
+	seen := map[int]bool{}
+	for _, in := range only.Instrs[:n-2] {
+		if in == nil {
+			return 0
+		}
+		if in.IsTerminator() {
+			return 0
+		}
+		switch in.Op {
+		case machine.OpCall, machine.OpAlloca, machine.OpVaStart, machine.OpPhi, OpX64InlineAsm, OpX64TailCall:
+			return 0
+		}
+		if in.Dst >= 0 && !in.HasPhysDst {
+			seen[in.Dst] = true
+		}
+		for _, a := range in.Args {
+			if a.Kind == machine.OpndReg {
+				seen[a.Reg] = true
+			}
+		}
+	}
+	for _, a := range call.Args {
+		if a.Kind == machine.OpndReg {
+			seen[a.Reg] = true
+		}
+	}
+	if len(seen) > 4 || len(fn.VRegs) > 5 {
+		return 0
+	}
 	// Target-specific terminators use Target >= 0 to carry the terminator
-	// shape required by the shared verifier/CFG; point it at the block itself
-	// (the emitter's tailcall always jumps to the external callee symbol).
-	only.Instrs = []*machine.Instr{{
+	// shape required by the shared verifier/CFG; point it at the block itself.
+	tail := &machine.Instr{
 		Op: OpX64TailCall, Dst: -1, Slot: -1, Target: onlyIdx, True: -1, False: -1, Default: -1,
 		Callee: call.Callee, Loc: call.Loc,
-	}}
+	}
+	if len(call.Args) > 0 {
+		tail.Args = append([]machine.Operand(nil), call.Args...)
+	}
+	kept := append([]*machine.Instr(nil), only.Instrs[:n-2]...)
+	only.Instrs = append(kept, tail)
 	return 1
 }
 
@@ -100,7 +149,7 @@ func x64TailCallAliasTarget(fn *machine.Function) string {
 		return ""
 	}
 	in := only.Instrs[0]
-	if in == nil || in.Op != OpX64TailCall || in.Callee == "" {
+	if in == nil || in.Op != OpX64TailCall || in.Callee == "" || len(in.Args) != 0 {
 		return ""
 	}
 	return in.Callee
@@ -159,6 +208,19 @@ func x64UseReadsLow32Only(fn *machine.Function, in *machine.Instr, arg int) bool
 		return arg == 0 && x64InstrResultBits(fn, in) <= 32
 	case OpX64MulMem:
 		return arg == 0 && x64InstrResultBits(fn, in) <= 32
+	case machine.OpCall, OpX64TailCall:
+		// Scalar <=32-bit call arguments are passed in the low bits of the
+		// ABI register/stack slot; upper bits are unspecified by the ABI and
+		// our callee prologues normalize incoming narrow parameters.
+		if arg < 0 || arg >= len(in.Args) {
+			return false
+		}
+		a := in.Args[arg]
+		if a.Kind != machine.OpndReg || a.Reg < 0 || a.Reg >= len(fn.VRegs) || fn.VRegs[a.Reg] == nil {
+			return false
+		}
+		vr := fn.VRegs[a.Reg]
+		return vr.Class == machine.GPR64 && vr.Bits > 0 && vr.Bits <= 32
 	}
 	return false
 }
@@ -589,7 +651,7 @@ func x64FoldLoadMulBarrier(in *machine.Instr) bool {
 	case machine.OpStore, machine.OpCall, machine.OpVaStart, machine.OpAlloca,
 		machine.OpBr, machine.OpCondBr, machine.OpSwitch, machine.OpRet,
 		machine.OpUnreachable, OpX64CmpJcc, OpX64Jcc, OpX64BitTestBranch,
-		OpX64CmpLoadJcc, OpX64InlineAsm:
+		OpX64CmpLoadJcc, OpX64TailCall, OpX64InlineAsm:
 		return true
 	}
 	if in.Op.IsTargetSpecific() {

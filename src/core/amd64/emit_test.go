@@ -1166,6 +1166,32 @@ func TestEmitX64FoldsWrapperTailCall(t *testing.T) {
 	}
 }
 
+func TestEmitX64TailCallWithArguments(t *testing.T) {
+	m := core.NewModule("tailargs", core.X86_64Windows())
+	g, err := m.NewFunction("g", core.FuncOf(core.I32, []*core.Type{core.I32}, false), []string{"x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gb := core.NewBuilder(g)
+	gb.Ret(gb.Add(g.Params[0], gb.ConstInt(1, core.I32)))
+	f, err := m.NewFunction("f", core.FuncOf(core.I32, nil, false), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fb := core.NewBuilder(f)
+	fb.Ret(fb.Call(g, fb.ConstInt(41, core.I32)))
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	asm := emitX64(t, m)
+	if !strings.Contains(asm, "jmp g\n") || !strings.Contains(asm, "\tmov rcx, ") {
+		t.Fatalf("argument tail call was not emitted:\n%s", asm)
+	}
+	if strings.Contains(asm, "call g") || strings.Contains(asm, "sub rsp") {
+		t.Fatalf("argument tail call kept call/frame sequence:\n%s", asm)
+	}
+}
+
 func TestEmitX64UnsupportedOpIsExplicit(t *testing.T) {
 	// OpMulhu is not produced by x64 lowering, so emitting it must be an
 	// explicit error rather than a silently wrong encoding.
