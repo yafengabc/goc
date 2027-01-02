@@ -1,6 +1,7 @@
 package amd64
 
 import (
+	"goc/core"
 	"goc/core/machine"
 )
 
@@ -177,6 +178,29 @@ func x64InstrPhysAccess(in *machine.Instr, color map[int]int) (reads, writes uin
 	return reads, writes
 }
 
+// x64CallArgClobber reports whether an instruction between an argument
+// producer and its call writes the ABI argument register implicitly (for
+// example an intervening call clobbers all caller-saved arg registers).
+func x64CallArgClobber(in *machine.Instr, q int) bool {
+	if in == nil {
+		return false
+	}
+	switch in.Op {
+	case machine.OpCall, OpX64TailCall, OpX64InlineAsm, machine.OpVaStart:
+		return true
+	case machine.OpDiv, machine.OpRem:
+		return q == RegRAX || q == RegRDX
+	case machine.OpShl, machine.OpShr, machine.OpSar:
+		return q == RegRCX
+	case machine.OpAlloca:
+		return q == RegRAX || q == scratch0 || q == scratch1
+	case OpX64FCmp:
+		// emitFCmp still uses fixed al/cl for composite predicate ops.
+		return q == RegRAX || q == RegRCX
+	}
+	return false
+}
+
 func x64CoalesceBarrier(in *machine.Instr) bool {
 	if in == nil {
 		return true
@@ -333,6 +357,185 @@ func x64InstrDstPhys(in *machine.Instr, color map[int]int) (int, bool) {
 		return c, ok
 	}
 	return 0, false
+}
+
+// x64CoalesceCallArgs retargets single-use argument producers into the ABI
+// argument register that the emitter would otherwise copy them into. This
+// removes the argument move for calls and tail calls (for example a load that
+// feeds a tail-called fib(input_n) can write directly into rcx). The pass is
+// conservative: the producer stays in the same block, the destination register
+// must not be live in between or used by another argument, and the old color
+// must be dead after a non-tail call.
+func x64CoalesceCallArgs(fn *machine.Function, color map[int]int, abi core.TargetABI) int {
+	if fn == nil || color == nil || abi == nil {
+		return 0
+	}
+	params := map[int]bool{}
+	for _, p := range fn.Params {
+		params[p] = true
+	}
+	uses := map[int]int{}
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in == nil {
+				continue
+			}
+			for _, a := range in.Args {
+				if a.Kind == machine.OpndReg {
+					uses[a.Reg]++
+				}
+			}
+		}
+	}
+	changes := 0
+	for {
+		lv := x64ComputePhysLive(fn, color)
+		did := false
+		for bi, b := range fn.Blocks {
+			if b == nil {
+				continue
+			}
+			for ci, in := range b.Instrs {
+				if in == nil {
+					continue
+				}
+				var args []machine.Operand
+				isTail := false
+				switch in.Op {
+				case OpX64TailCall:
+					if len(in.Args) == 0 {
+						continue
+					}
+					args = in.Args
+					isTail = true
+				case machine.OpCall:
+					if in.Indirect || len(in.Args) == 0 || len(in.Args) > 4 {
+						continue
+					}
+					args = in.Args
+				default:
+					continue
+				}
+				infos := make([]x64ArgInfo, len(args))
+				argOK := true
+				for i, a := range args {
+					switch a.Kind {
+					case machine.OpndReg, machine.OpndPhys:
+					case machine.OpndImm, machine.OpndSym:
+					default:
+						argOK = false
+					}
+					if !argOK {
+						break
+					}
+					cls, bits := x64OperandClassBits(fn, a)
+					infos[i] = x64ArgInfo{class: cls, bits: bits}
+				}
+				if !argOK {
+					continue
+				}
+				locs, _ := x64LayoutArgs(abi, infos)
+				for ai, a := range args {
+					if a.Kind != machine.OpndReg {
+						continue
+					}
+					v := a.Reg
+					if v < 0 || v >= len(fn.VRegs) || fn.VRegs[v] == nil || params[v] || uses[v] != 1 {
+						continue
+					}
+					loc := locs[ai]
+					if loc.onStack || loc.isFloat() || loc.reg < 0 {
+						continue
+					}
+					q := loc.reg
+					if q < 0 || q >= RegXMM0 || q == RegRSP || q == scratch0 || q == scratch1 {
+						continue
+					}
+					p, ok := color[v]
+					if !ok || p == q || p < 0 || p >= RegXMM0 {
+						continue
+					}
+					pi := -1
+					for k := ci - 1; k >= 0; k-- {
+						pin := b.Instrs[k]
+						if pin != nil && !pin.HasPhysDst && pin.Dst == v {
+							pi = k
+							break
+						}
+					}
+					if pi < 0 {
+						continue
+					}
+					prod := b.Instrs[pi]
+					if prod == nil || !x64CoalesceableOp(prod.Op) || prod.HasDstHi || prod.HasPhysDst {
+						continue
+					}
+					if bi >= len(lv.liveAfter) || pi >= len(lv.liveAfter[bi]) || lv.liveAfter[bi][pi].Has(q) {
+						continue
+					}
+					if !isTail && ci < len(lv.liveAfter[bi]) && lv.liveAfter[bi][ci].Has(p) {
+						continue
+					}
+					conflict := false
+					for aj, other := range args {
+						if aj == ai {
+							continue
+						}
+						switch other.Kind {
+						case machine.OpndReg:
+							if c2, ok := color[other.Reg]; ok && (c2 == q || c2 == p) {
+								conflict = true
+							}
+						case machine.OpndPhys:
+							if other.Phys == q || other.Phys == p {
+								conflict = true
+							}
+						}
+						if conflict {
+							break
+						}
+					}
+					if conflict {
+						continue
+					}
+					bad := false
+					mask := (uint32(1) << uint(p)) | (uint32(1) << uint(q))
+					for k := pi + 1; k < ci; k++ {
+						mid := b.Instrs[k]
+						if x64CallArgClobber(mid, q) {
+							bad = true
+							break
+						}
+						reads, writes := x64InstrPhysAccess(mid, color)
+						if (reads|writes)&mask != 0 {
+							bad = true
+							break
+						}
+					}
+					if bad {
+						continue
+					}
+					color[v] = q
+					changes++
+					did = true
+					break
+				}
+				if did {
+					break
+				}
+			}
+			if did {
+				break
+			}
+		}
+		if !did {
+			break
+		}
+	}
+	return changes
 }
 
 // x64CoalescePhiCopies retargets a producer directly into the destination of a

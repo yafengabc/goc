@@ -349,6 +349,7 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 		}
 		x64FoldCallResults(fn, res.Color)
 		x64CoalescePhiCopies(fn, res.Color)
+		x64CoalesceCallArgs(fn, res.Color, abi)
 		fr, err := layoutFrame(fn, res.Color, abi)
 		if err != nil {
 			return "", err

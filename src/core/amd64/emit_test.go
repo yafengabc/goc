@@ -1184,7 +1184,7 @@ func TestEmitX64TailCallWithArguments(t *testing.T) {
 		t.Fatal(err)
 	}
 	asm := emitX64(t, m)
-	if !strings.Contains(asm, "jmp g\n") || !strings.Contains(asm, "\tmov rcx, ") {
+	if !strings.Contains(asm, "jmp g\n") || !strings.Contains(asm, "\tmov ecx, 41\n") {
 		t.Fatalf("argument tail call was not emitted:\n%s", asm)
 	}
 	if strings.Contains(asm, "call g") || strings.Contains(asm, "sub rsp") {
