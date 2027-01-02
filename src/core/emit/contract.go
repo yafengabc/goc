@@ -49,8 +49,11 @@ type AssemblyDialect uint8
 const (
 	// DialectGAS is GNU assembler syntax (used by the RV32 GNU as adapter).
 	DialectGAS AssemblyDialect = iota
-	// DialectIntel is Intel syntax (used by the x64 goa adapter).
+	// DialectIntel is Intel/NASM syntax (used by goa's own syntax and the
+	// legacy x64 adapter).
 	DialectIntel
+	// DialectATT is x86 GAS AT&T syntax compatible with gcc/clang -S output.
+	DialectATT
 )
 
 func (d AssemblyDialect) String() string {
@@ -59,6 +62,8 @@ func (d AssemblyDialect) String() string {
 		return "gas"
 	case DialectIntel:
 		return "intel"
+	case DialectATT:
+		return "att"
 	}
 	return fmt.Sprintf("dialect%d", d)
 }
@@ -474,7 +479,7 @@ func (a *Artifact) Validate() error {
 		if len(a.Object) != 0 {
 			return fmt.Errorf("assembly artifact must not carry object bytes")
 		}
-		if a.AssemblyDialect > DialectIntel {
+		if a.AssemblyDialect > DialectATT {
 			return fmt.Errorf("assembly artifact has invalid dialect %d", a.AssemblyDialect)
 		}
 		if a.ObjectFormat != ObjectFormatUnknown {
@@ -490,7 +495,7 @@ func (a *Artifact) Validate() error {
 		if a.ObjectFormat > ObjectELF64 {
 			return fmt.Errorf("object artifact has invalid object format %d", a.ObjectFormat)
 		}
-		if a.AssemblyDialect > DialectIntel {
+		if a.AssemblyDialect > DialectATT {
 			return fmt.Errorf("object artifact has invalid assembly dialect %d", a.AssemblyDialect)
 		}
 	default:

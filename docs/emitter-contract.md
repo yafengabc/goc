@@ -6,7 +6,7 @@
 
 | `OutputKind` | 语义 | 谁决定最终字节/偏移 | 已适配实现 |
 |---|---|---|---|
-| `OutputAssembly` | 汇编文本（`Artifact.Text`） | 外部汇编器/链接器：分支偏移与松弛、伪指令展开、最终编码 | RV32 GNU asm（`riscv.Emitter`）；x64 Intel asm（`X64Emitter`） |
+| `OutputAssembly` | 汇编文本（`Artifact.Text`） | 外部汇编器/链接器：分支偏移与松弛、伪指令展开、最终编码 | RV32 GNU asm（`riscv.Emitter`）；x64 Intel asm（legacy `X64Emitter`）与 x64 MIR AT&T/GAS asm（`amd64.EmitOptions{Syntax: SyntaxATT}`） |
 | `OutputObject` | 可重定位对象（`Artifact.Object` + `ObjectFormat`） | 对象写入器/汇编器：生成节、符号、重定位；链接仍在外层 | x64 COFF 经 `goa.AssembleObject`（`X64Emitter`）；RV32 内置对象输出显式报未实现 |
 
 `Request` 明确输入边界：`Machine`（MachineIR，RV32 及 P2 x64 MIR）与 `Core`（旧 x64 Core IR → goa 链路，直到 P2 parity）二选一；`TargetOptions` 留给适配器类型化选项。`Capabilities` 声明支持的输出类型、方言、对象格式、常量池/运行时 helper，并预留 `SourceLocations`/`UnwindMetadata`/`Disassembler` 扩展点（当前均为 false）。

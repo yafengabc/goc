@@ -8,10 +8,22 @@ import (
 	"goc/core/machine"
 )
 
+// OutputSyntax selects the textual assembly dialect emitted by x64 MIR.
+type OutputSyntax uint8
+
+const (
+	// SyntaxIntel emits goa's Intel/NASM-flavoured syntax (default).
+	SyntaxIntel OutputSyntax = iota
+	// SyntaxATT emits GAS/GNU as AT&T syntax compatible with gcc/clang -S.
+	SyntaxATT
+)
+
 // EmitOptions controls x64 assembly emission behavior.
 type EmitOptions struct {
 	// Verify selects pre-emission verification. EmitModule defaults to full.
 	Verify machine.VerifyLevel
+	// Syntax selects Intel (default) or AT&T/GAS assembly text.
+	Syntax OutputSyntax
 }
 
 // EmitModule emits Intel-syntax x86-64 assembly (goa dialect) for the GPR64
@@ -184,7 +196,15 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 		}
 		out.WriteString(e.b.String())
 	}
-	return out.String(), nil
+	text := out.String()
+	switch opts.Syntax {
+	case SyntaxIntel:
+		return text, nil
+	case SyntaxATT:
+		return intelToATT(text, m)
+	default:
+		return "", fmt.Errorf("x64 emission: unsupported output syntax %d", opts.Syntax)
+	}
 }
 
 type asmEmitter struct {

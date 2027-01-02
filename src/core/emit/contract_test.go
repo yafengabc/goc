@@ -143,6 +143,17 @@ func (f *fakeEmitter) Emit(req Request) (*Artifact, error) {
 	return art, nil
 }
 
+func TestAssemblyDialects(t *testing.T) {
+	if DialectGAS.String() != "gas" || DialectIntel.String() != "intel" || DialectATT.String() != "att" {
+		t.Fatalf("dialect names = %s/%s/%s", DialectGAS, DialectIntel, DialectATT)
+	}
+	a := validAssemblyArtifact()
+	a.AssemblyDialect = DialectATT
+	if err := a.Validate(); err != nil {
+		t.Fatalf("ATT assembly artifact rejected: %v", err)
+	}
+}
+
 func TestCapabilitiesAndRun(t *testing.T) {
 	caps := Capabilities{
 		Assembly:         true,

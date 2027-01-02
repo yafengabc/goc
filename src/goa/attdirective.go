@@ -22,6 +22,19 @@ import (
 // emit. It mirrors Assemble() so the caller can treat an LLVM .s file exactly
 // like a hand-written .asm.
 func attAssemble(a *Assembler, src string) error {
+	return attAssembleOnce(a, src, nil)
+}
+
+// AssembleATT parses AT&T/GAS source. Like Assemble it runs the branch
+// relaxation loop when autoRelax is enabled, so the same short-branch selection
+// applies to LLVM/gcc AT&T input and goa-syntax input.
+func (a *Assembler) AssembleATT(src string) error {
+	return a.runRelaxLoop(src, func(b *Assembler, short map[relaxKey]bool) error {
+		return attAssembleOnce(b, src, short)
+	})
+}
+
+func attAssembleOnce(a *Assembler, src string, short map[relaxKey]bool) error {
 	lines := strings.Split(src, "\n")
 
 	// Pass 1: externs. goc's C code calls Win32/Libc entry points that LLVM
@@ -46,7 +59,10 @@ func attAssemble(a *Assembler, src string) error {
 	st := &attState{}
 	a.attAlias = attDefaultAliases()
 	a.attMode = true
+	a.relaxSet = short
 	for i, raw := range lines {
+		a.curLine = i + 1
+		a.lineJumpIdx = 0
 		ln := strings.TrimSpace(stripATTComment(raw))
 		if ln == "" {
 			continue
@@ -329,7 +345,14 @@ func (s *attState) directive(a *Assembler, name, rest, ln string) error {
 		// nothing on the machine-generated path and makes hand-written stubs
 		// behave the way the rest of goa does.
 		if name := strings.TrimSpace(rest); name != "" {
-			a.entry = strings.TrimSuffix(strings.Fields(name)[0], ":")
+			sym := strings.TrimSuffix(strings.Fields(name)[0], ":")
+			// `.globl` is an export directive in GAS, not an entry-point
+			// selector. Preserve an explicit goa `global _start`/earlier
+			// entry; only fall back to the exported symbol when no entry was
+			// nominated yet (or when it is _start itself).
+			if a.entry == "" || sym == "_start" {
+				a.entry = sym
+			}
 		}
 		return nil
 	case ".local", ".protected", ".hidden", ".weak", ".private":

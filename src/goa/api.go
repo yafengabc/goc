@@ -59,10 +59,11 @@ func AssembleFile(srcPath, outPath, format string) (int64, error) {
 // get to see the real code rather than a pre-linked blob.
 func AssembleATT(src, outPath string, elf bool) (int64, error) {
 	a := NewAssembler()
+	a.autoRelax = true
 	if elf {
 		a.target = targetELF
 	}
-	if err := attAssemble(a, src); err != nil {
+	if err := a.AssembleATT(src); err != nil {
 		return 0, err
 	}
 	return a.writeImage(outPath, elf)
@@ -107,7 +108,6 @@ type AssembleOpts struct {
 // function and an extern one are the same label goa is asked to define -- so they
 // have to be handed in rather than recovered.
 func AssembleObject(src, outPath string, elf bool, opts AssembleOpts) (int64, error) {
-	libSyms := opts.LibSyms
 	a := NewAssembler()
 	a.autoRelax = true
 	a.staticSyms = opts.InternalSyms
@@ -117,6 +117,27 @@ func AssembleObject(src, outPath string, elf bool, opts AssembleOpts) (int64, er
 	if err := a.Assemble(src); err != nil {
 		return 0, err
 	}
+	return writeObjectImage(a, outPath, elf, opts)
+}
+
+// AssembleATTObject is AssembleObject for AT&T/GAS source input. It reuses the
+// same AT&T front end and object writers as AssembleATT/AssembleObject, with
+// symbol classification and short-branch relaxation enabled.
+func AssembleATTObject(src, outPath string, elf bool, opts AssembleOpts) (int64, error) {
+	a := NewAssembler()
+	a.autoRelax = true
+	a.staticSyms = opts.InternalSyms
+	if elf {
+		a.target = targetELF
+	}
+	if err := a.AssembleATT(src); err != nil {
+		return 0, err
+	}
+	return writeObjectImage(a, outPath, elf, opts)
+}
+
+func writeObjectImage(a *Assembler, outPath string, elf bool, opts AssembleOpts) (int64, error) {
+	libSyms := opts.LibSyms
 	img := a.LinkImage()
 	// The object's own name, so a link that finds two units defining the same
 	// symbol can say which two rather than "an earlier object".

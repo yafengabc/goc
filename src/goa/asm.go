@@ -655,14 +655,22 @@ func applyFixup(s *Section, f Fixup, target, sym2, base int) error {
 // ---------------------------------------------------------------------------
 
 func (a *Assembler) Assemble(src string) error {
+	return a.runRelaxLoop(src, func(b *Assembler, short map[relaxKey]bool) error {
+		return b.assembleOnce(src, short)
+	})
+}
+
+// runRelaxLoop runs one source-pass function, optionally iterating the
+// short-branch relaxation until no more local jumps can shrink.
+func (a *Assembler) runRelaxLoop(src string, pass func(*Assembler, map[relaxKey]bool) error) error {
 	if !a.autoRelax {
-		return a.assembleOnce(src, nil)
+		return pass(a, nil)
 	}
 	short := map[relaxKey]bool{}
 	var last *Assembler
 	for iter := 0; iter < 32; iter++ {
 		b := a.newRelaxPass(short)
-		if err := b.assembleOnce(src, short); err != nil {
+		if err := pass(b, short); err != nil {
 			return err
 		}
 		added := false
