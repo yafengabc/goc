@@ -260,6 +260,48 @@ func TestEmitX64Casts(t *testing.T) {
 	mustContain(t, asm, "movsxd", "ret")
 }
 
+func TestEmitX64RejectsFloatAndVariadicSubsets(t *testing.T) {
+	// The GPR scalar emitter must refuse XMM-float functions until the XMM ABI
+	// path is implemented, rather than assigning FPR vregs GPR colors.
+	fm := core.NewModule("floatreject", core.X86_64Windows())
+	fn, err := fm.NewFunction("id", core.FuncOf(core.F32, []*core.Type{core.F32}, false), []string{"x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	b.Ret(fn.Params[0])
+	if err := fm.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	mir, err := LowerModule(fm)
+	if err != nil {
+		t.Fatalf("lower float: %v", err)
+	}
+	if _, err := EmitModule(mir); err == nil || !strings.Contains(err.Error(), "floating-point register class") {
+		t.Fatalf("expected explicit float rejection, got %v", err)
+	}
+
+	// Variadic functions require a register save area, which is out of scope
+	// for the GPR emitter.
+	vm := core.NewModule("varreject", core.X86_64Windows())
+	vfn, err := vm.NewFunction("v", core.FuncOf(core.I64, nil, true), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vb := core.NewBuilder(vfn)
+	vb.Ret(vb.ConstInt(0, core.I64))
+	if err := vm.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	vmir, err := LowerModule(vm)
+	if err != nil {
+		t.Fatalf("lower variadic: %v", err)
+	}
+	if _, err := EmitModule(vmir); err == nil || !strings.Contains(err.Error(), "variadic") {
+		t.Fatalf("expected explicit variadic rejection, got %v", err)
+	}
+}
+
 func TestEmitX64UnsupportedOpIsExplicit(t *testing.T) {
 	// OpMulhu is not produced by x64 lowering, so emitting it must be an
 	// explicit error rather than a silently wrong encoding.

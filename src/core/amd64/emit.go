@@ -104,6 +104,29 @@ func x64Sym(s string) string {
 	return b.String()
 }
 
+// checkEmitFunctionSupported rejects functions outside the GPR64 scalar subset
+// before register allocation. Floating-point/XMM values and variadic frames
+// need target ABI handling (XMM argument banks, register save areas) that this
+// emitter does not implement yet, so refuse them explicitly instead of
+// allocating them as GPRs and emitting wrong code.
+func checkEmitFunctionSupported(fn *machine.Function) error {
+	if fn == nil {
+		return nil
+	}
+	if fn.Variadic {
+		return fmt.Errorf("variadic functions are not supported by the x64 GPR emitter yet")
+	}
+	for _, v := range fn.VRegs {
+		if v == nil {
+			continue
+		}
+		if v.Class == machine.FPR32 || v.Class == machine.FPR64 {
+			return fmt.Errorf("floating-point register class %s is not supported by the x64 GPR emitter yet", v.Class)
+		}
+	}
+	return nil
+}
+
 func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 	if m == nil {
 		return "", fmt.Errorf("nil machine module")
@@ -142,6 +165,9 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 	for _, fn := range m.Functions {
 		if fn == nil || fn.External {
 			continue
+		}
+		if err := checkEmitFunctionSupported(fn); err != nil {
+			return "", fmt.Errorf("x64 emit @%s: %w", fn.Name, err)
 		}
 		res, err := machine.AllocateRegisters(fn, x64AllocSpec(layout))
 		if err != nil {
