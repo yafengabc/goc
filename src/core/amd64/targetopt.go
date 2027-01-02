@@ -80,6 +80,32 @@ func x64FoldTailCalls(fn *machine.Function, internal map[string]bool) int {
 	return 1
 }
 
+// x64TailCallAliasTarget returns the callee of a function whose entire body
+// was folded to a single OpX64TailCall, or "" for any other function.
+func x64TailCallAliasTarget(fn *machine.Function) string {
+	if fn == nil || fn.External || fn.Variadic || fn.RetWords > 1 || len(fn.Params) != 0 {
+		return ""
+	}
+	var only *machine.Block
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		if only != nil {
+			return ""
+		}
+		only = b
+	}
+	if only == nil || len(only.Instrs) != 1 {
+		return ""
+	}
+	in := only.Instrs[0]
+	if in == nil || in.Op != OpX64TailCall || in.Callee == "" {
+		return ""
+	}
+	return in.Callee
+}
+
 // x64SignExtendProducer reports whether the emitter canonicalizes this op's
 // 32-bit result by consulting its destination vreg's Signed flag. Only these
 // producers can drop the trailing movsxd by marking the result unsigned when

@@ -739,6 +739,43 @@ func TestX64LeafAllowsExtraGPR(t *testing.T) {
 	}
 }
 
+func TestEmitX64SmallI32ImmediateUses32BitMove(t *testing.T) {
+	newEmitter := func(reg int) *asmEmitter {
+		fn := &machine.Function{
+			Name: "f",
+			VRegs: []*machine.VReg{
+				{ID: 0, Class: machine.GPR64, Bits: 32, Signed: true},
+			},
+		}
+		return &asmEmitter{
+			fn:    fn,
+			color: map[int]int{0: reg},
+			abi:   newX64ABI(core.X86_64Windows()),
+			frame: &x64Frame{saveOffsets: map[int]int64{}, allocaOffsets: map[*machine.Instr]int64{}},
+		}
+	}
+	emitLi := func(reg int, imm int64) string {
+		e := newEmitter(reg)
+		in := &machine.Instr{
+			Op: machine.OpLi, Dst: 0, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+			Args: []machine.Operand{machine.Imm(imm)},
+		}
+		if err := e.emitInstr(in); err != nil {
+			t.Fatal(err)
+		}
+		return e.b.String()
+	}
+	if asm := emitLi(RegRDX, 512); !strings.Contains(asm, "mov edx, 512") {
+		t.Fatalf("legacy register non-negative i32 constant should use 32-bit mov:\n%s", asm)
+	}
+	if asm := emitLi(RegR9, 512); !strings.Contains(asm, "mov r9, 512") || strings.Contains(asm, "mov r9d") {
+		t.Fatalf("high register constant should keep 64-bit textual form:\n%s", asm)
+	}
+	if asm := emitLi(RegRDX, -1); !strings.Contains(asm, "mov rdx, -1") {
+		t.Fatalf("negative i32 constant must sign-extend with 64-bit mov:\n%s", asm)
+	}
+}
+
 func TestEmitX64AndMaskSkipsRedundantSignExtend(t *testing.T) {
 	newEmitter := func() *asmEmitter {
 		fn := &machine.Function{
@@ -1081,11 +1118,11 @@ func TestEmitX64FoldsWrapperTailCall(t *testing.T) {
 		t.Fatal(err)
 	}
 	asm := emitX64(t, m)
-	if !strings.Contains(asm, "\tjmp bench_main\n") {
-		t.Fatalf("internal wrapper was not tail-called:\n%s", asm)
+	if !strings.Contains(asm, "main:\nbench_main:\n") {
+		t.Fatalf("internal wrapper was not aliased to its callee:\n%s", asm)
 	}
-	if strings.Contains(asm, "call bench_main") {
-		t.Fatalf("internal wrapper still emits a call:\n%s", asm)
+	if strings.Contains(asm, "jmp bench_main") || strings.Contains(asm, "call bench_main") {
+		t.Fatalf("aliased wrapper still emits a jump/call body:\n%s", asm)
 	}
 	if !strings.Contains(asm, "call ext") {
 		t.Fatalf("external wrapper must keep its call:\n%s", asm)

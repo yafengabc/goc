@@ -268,9 +268,66 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 		return "", fmt.Errorf("x64 globals: %w", err)
 	}
 
+	// Pure tail-call wrappers can be emitted as extra labels on the final
+	// internal callee instead of a function body containing a single jmp.
+	rawAlias := map[string]string{}
+	byName := map[string]*machine.Function{}
+	for _, fn := range m.Functions {
+		if fn != nil {
+			byName[fn.Name] = fn
+		}
+	}
+	for _, fn := range m.Functions {
+		if fn == nil {
+			continue
+		}
+		target := x64TailCallAliasTarget(fn)
+		if target == "" {
+			continue
+		}
+		tf := byName[target]
+		if tf == nil || tf.External || len(tf.Params) != 0 || tf.RetBits != fn.RetBits {
+			continue
+		}
+		rawAlias[fn.Name] = target
+	}
+	aliasSkip := map[string]bool{}
+	aliasLabels := map[string][]string{}
+	for _, fn := range m.Functions {
+		if fn == nil {
+			continue
+		}
+		if _, ok := rawAlias[fn.Name]; !ok {
+			continue
+		}
+		cur := rawAlias[fn.Name]
+		seen := map[string]bool{fn.Name: true}
+		cycle := false
+		for {
+			if seen[cur] {
+				cycle = true
+				break
+			}
+			seen[cur] = true
+			next, ok := rawAlias[cur]
+			if !ok {
+				break
+			}
+			cur = next
+		}
+		if cycle {
+			continue
+		}
+		if tf := byName[cur]; tf == nil || tf.External || len(tf.Params) != 0 || tf.RetBits != fn.RetBits {
+			continue
+		}
+		aliasSkip[fn.Name] = true
+		aliasLabels[cur] = append(aliasLabels[cur], fn.Name)
+	}
+
 	out.WriteString("section .text\n")
 	for _, fn := range m.Functions {
-		if fn == nil || fn.External {
+		if fn == nil || fn.External || aliasSkip[fn.Name] {
 			continue
 		}
 		if err := checkEmitFunctionSupported(fn); err != nil {
@@ -306,6 +363,9 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 			return "", fmt.Errorf("x64 unwind metadata @%s: %w", fn.Name, err)
 		}
 		e := &asmEmitter{m: m, fn: fn, color: res.Color, frame: fr, abi: abi}
+		for _, alias := range aliasLabels[fn.Name] {
+			fmt.Fprintf(&e.b, "%s:\n", x64Sym(alias))
+		}
 		fmt.Fprintf(&e.b, "%s:\n", x64Sym(fn.Name))
 		if err := e.emitPrologue(fn, res.ParamColors); err != nil {
 			return "", fmt.Errorf("x64 emit @%s: %w", fn.Name, err)
@@ -415,7 +475,11 @@ func (e *asmEmitter) operandReg(op machine.Operand, tmp int) (int, error) {
 func (e *asmEmitter) emitLoadOperand(dst int, op machine.Operand) error {
 	switch op.Kind {
 	case machine.OpndImm:
-		e.emitf("mov %s, %d", regName(dst), op.Imm)
+		if dst >= 0 && dst < RegR8 && op.Imm >= 0 && op.Imm <= 0x7fffffff {
+			e.emitf("mov %s, %d", reg32Name(dst), op.Imm)
+		} else {
+			e.emitf("mov %s, %d", regName(dst), op.Imm)
+		}
 	case machine.OpndSym:
 		e.emitLa(dst, op)
 	case machine.OpndPhys, machine.OpndReg:
@@ -1994,7 +2058,16 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		if cls, _ := e.dstClassBits(in); cls == machine.FPR32 || cls == machine.FPR64 {
 			return fmt.Errorf("li on XMM destination is not supported; use x64fconst")
 		}
-		e.emitf("mov %s, %d", regName(d), in.Args[0].Imm)
+		imm := in.Args[0].Imm
+		// A non-negative int32 constant has the same 64-bit value after
+		// zero-extension, so a 32-bit register move encodes shorter. Keep
+		// r8-r15 on the 64-bit form so the Intel/AT&T textual representations
+		// do not grow a byte.
+		if d >= 0 && d < RegR8 && imm >= 0 && imm <= 0x7fffffff {
+			e.emitf("mov %s, %d", reg32Name(d), imm)
+			return nil
+		}
+		e.emitf("mov %s, %d", regName(d), imm)
 		return nil
 	case machine.OpLa:
 		d, err := e.dstOf(in)
