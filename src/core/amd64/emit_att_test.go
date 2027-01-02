@@ -130,6 +130,7 @@ func TestEmitX64GlobalsMixedRelocs(t *testing.T) {
 func TestIntelToATTSSEForms(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"imul r8d, r9d, 37", "imull $37, %r9d, %r8d"},
+		{"cmovne r8, r9", "cmovneq %r9, %r8"},
 		{"lea r8, [r9+r10*4+8]", "leaq 8(%r9,%r10,4), %r8"},
 		{"lea r8d, [r9+r10]", "leal (%r9,%r10), %r8d"},
 		{"movsd xmm0, qword [rsp+8]", "movsd 8(%rsp), %xmm0"},

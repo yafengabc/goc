@@ -569,5 +569,20 @@ func intelInstrToATT(line string) (string, error) {
 		}
 		return mnem + " " + ops[0].text, nil
 	}
+	if strings.HasPrefix(mnem, "cmov") {
+		if err := need(2); err != nil {
+			return "", err
+		}
+		dst, src := ops[0], ops[1]
+		bits := dst.bits
+		if bits == 0 {
+			bits = src.bits
+		}
+		suf, err := attSizeSuffix(bits)
+		if err != nil {
+			return "", fmt.Errorf("AT&T conversion %q: %w", line, err)
+		}
+		return fmt.Sprintf("%s%s %s, %s", mnem, suf, src.text, dst.text), nil
+	}
 	return "", fmt.Errorf("AT&T conversion: unsupported instruction %q", line)
 }

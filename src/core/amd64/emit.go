@@ -1466,6 +1466,39 @@ func (e *asmEmitter) emitBitTestBranch(in *machine.Instr) error {
 // emitCmpLoadJcc emits `cmp reg, [mem]` followed by the conditional branch.
 // The load width equals the compare width (32 or 64), so no extension is
 // needed and the memory read stays in the flag-setting instruction.
+// emitCmpSelect emits cmp + mov/mov/cmovcc for a fused compare-select. The
+// compare sets flags, the two operand loads do not touch flags, and the cmov
+// chooses the true value when the original comparison condition holds.
+func (e *asmEmitter) emitCmpSelect(in *machine.Instr) error {
+	if len(in.Args) != 4 {
+		return fmt.Errorf("x64cmpsel needs 4 operands")
+	}
+	ci := &machine.Instr{Op: machine.OpCmp, Cond: in.Cond, Width: in.Width, Args: in.Args[:2]}
+	if err := e.emitCompareOperands(ci); err != nil {
+		return err
+	}
+	cc, ok := condCC[in.Cond]
+	if !ok {
+		return fmt.Errorf("unsupported condition %s", in.Cond)
+	}
+	d, err := e.dstOf(in)
+	if err != nil {
+		return err
+	}
+	if d == scratch0 || d == scratch1 {
+		return fmt.Errorf("x64cmpsel destination cannot be a scratch register")
+	}
+	if err := e.emitLoadOperandClass(scratch0, in.Args[2]); err != nil {
+		return err
+	}
+	if err := e.emitLoadOperandClass(d, in.Args[3]); err != nil {
+		return err
+	}
+	cmov := "cmov" + strings.TrimPrefix(cc.jcc, "j")
+	e.emitf("%s %s, %s", cmov, regName(d), regName(scratch0))
+	return nil
+}
+
 func (e *asmEmitter) emitCmpLoadJcc(in *machine.Instr) error {
 	if len(in.Args) != 2 {
 		return fmt.Errorf("x64cmploadjcc needs 2 operands")
@@ -1552,6 +1585,14 @@ func invertJcc(jcc string) string {
 	return jcc
 }
 
+func x64SelectGPROperand(op machine.Operand) bool {
+	switch op.Kind {
+	case machine.OpndReg, machine.OpndPhys, machine.OpndImm, machine.OpndSym:
+		return true
+	}
+	return false
+}
+
 func (e *asmEmitter) emitSelect(dst int, in *machine.Instr) error {
 	if len(in.Args) != 3 {
 		return fmt.Errorf("select needs 3 operands")
@@ -1559,6 +1600,26 @@ func (e *asmEmitter) emitSelect(dst int, in *machine.Instr) error {
 	cond, err := e.regOf(in.Args[0])
 	if err != nil {
 		return fmt.Errorf("select condition: %w", err)
+	}
+	dcls, _ := e.dstClassBits(in)
+	tcls, _ := e.operandClassBits(in.Args[1])
+	fcls, _ := e.operandClassBits(in.Args[2])
+	isFloat := func(c machine.RegClass) bool { return c == machine.FPR32 || c == machine.FPR64 }
+	// Branchless GPR form: test cond; load true into scratch; load false into
+	// dst; cmovnz dst, scratch. Reserved scratch regs are outside the palette,
+	// and mov/lea do not disturb the flags set by test.
+	if !isFloat(dcls) && !isFloat(tcls) && !isFloat(fcls) &&
+		x64SelectGPROperand(in.Args[1]) && x64SelectGPROperand(in.Args[2]) &&
+		cond != scratch0 && cond != scratch1 && dst != scratch0 && dst != scratch1 {
+		e.emitf("test %s, %s", reg32Name(cond), reg32Name(cond))
+		if err := e.emitLoadOperandClass(scratch0, in.Args[1]); err != nil {
+			return err
+		}
+		if err := e.emitLoadOperandClass(dst, in.Args[2]); err != nil {
+			return err
+		}
+		e.emitf("cmovne %s, %s", regName(dst), regName(scratch0))
+		return nil
 	}
 	lElse := e.newLabel("sel_else")
 	lEnd := e.newLabel("sel_end")
@@ -1990,6 +2051,8 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		return e.emitBitTestBranch(in)
 	case OpX64CmpLoadJcc:
 		return e.emitCmpLoadJcc(in)
+	case OpX64CmpSelect:
+		return e.emitCmpSelect(in)
 	case OpX64CmpJcc:
 		return e.emitCmpJcc(in)
 	case OpX64Cmp:

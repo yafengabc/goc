@@ -404,6 +404,25 @@ func TestEmitX64SharesReturnEpilogue(t *testing.T) {
 	mustContain(t, asm, "add rsp,", "jmp ")
 }
 
+func TestEmitX64BranchlessSelect(t *testing.T) {
+	m := core.NewModule("selcmov", core.X86_64Windows())
+	fn, err := m.NewFunction("f", core.FuncOf(core.I64, []*core.Type{core.I64, core.I64}, false), []string{"a", "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	cond := b.ICmp(core.CmpSlt, fn.Params[0], fn.Params[1])
+	b.Ret(b.Select(cond, fn.Params[0], fn.Params[1]))
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	asm := emitX64(t, m)
+	mustContain(t, asm, "cmp ", "cmovl ")
+	if strings.Contains(asm, "sel_else") || strings.Contains(asm, "sel_end") {
+		t.Fatalf("select still emitted a branch:\n%s", asm)
+	}
+}
+
 func TestEmitX64FoldsLoadCompareBranch(t *testing.T) {
 	m := core.NewModule("loadcmp", core.X86_64Windows())
 	g := m.NewGlobal("g", core.ArrayOf(core.I32, 4), 4)

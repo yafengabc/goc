@@ -18,6 +18,7 @@ func x64TargetOpt(fn *machine.Function) int {
 		changed += x64FoldAddressSym(fn)
 		changed += x64FoldLeaIntoMem(fn)
 		changed += x64FoldCompareImm(fn)
+		changed += x64FoldCmpSelect(fn)
 		changed += x64FoldMulImm(fn)
 		changed += x64FoldStoreImm(fn)
 		changed += x64FoldLoadCmpBranch(fn)
@@ -247,6 +248,63 @@ func x64FoldLeaIntoMem(fn *machine.Function) int {
 		}
 	}
 	x64RemoveInstrs(fn, removed)
+	return changes
+}
+
+// x64FoldCmpSelect fuses an adjacent single-use comparison and OpSelect into
+// OpX64CmpSelect, emitted as cmp + mov/cmovcc without materialising a 0/1
+// condition or branching.
+func x64FoldCmpSelect(fn *machine.Function) int {
+	uses, _ := x64UseInfo(fn)
+	changes := 0
+	for _, b := range fn.Blocks {
+		if b == nil || len(b.Instrs) < 2 {
+			continue
+		}
+		out := make([]*machine.Instr, 0, len(b.Instrs))
+		for i := 0; i < len(b.Instrs); {
+			in := b.Instrs[i]
+			if i+1 < len(b.Instrs) && in != nil && in.Op == machine.OpCmp && in.Dst >= 0 &&
+				len(in.Args) == 2 && uses[in.Dst] == 1 {
+				sel := b.Instrs[i+1]
+				if sel != nil && sel.Op == machine.OpSelect && sel.Dst >= 0 && len(sel.Args) == 3 &&
+					sel.Args[0].Kind == machine.OpndReg && sel.Args[0].Reg == in.Dst &&
+					sel.Args[0].Offset == 0 && sel.Dst < len(fn.VRegs) && fn.VRegs[sel.Dst] != nil &&
+					fn.VRegs[sel.Dst].Class == machine.GPR64 &&
+					x64SelectGPROperand(sel.Args[1]) && x64SelectGPROperand(sel.Args[2]) {
+					okClasses := true
+					for _, op := range []machine.Operand{in.Args[0], in.Args[1], sel.Args[1], sel.Args[2]} {
+						if op.Kind != machine.OpndReg {
+							continue
+						}
+						if op.Reg < 0 || op.Reg >= len(fn.VRegs) || fn.VRegs[op.Reg] == nil ||
+							fn.VRegs[op.Reg].Class != machine.GPR64 {
+							okClasses = false
+							break
+						}
+					}
+					if okClasses {
+						ns := &machine.Instr{
+							Op: OpX64CmpSelect, Dst: sel.Dst, Cond: in.Cond, Width: in.Width,
+							Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+							Args: []machine.Operand{in.Args[0], in.Args[1], sel.Args[1], sel.Args[2]},
+							Loc:  in.Loc,
+						}
+						if !ns.Loc.IsValid() {
+							ns.Loc = sel.Loc
+						}
+						out = append(out, ns)
+						changes++
+						i += 2
+						continue
+					}
+				}
+			}
+			out = append(out, in)
+			i++
+		}
+		b.Instrs = out
+	}
 	return changes
 }
 
