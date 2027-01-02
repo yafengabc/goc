@@ -26,7 +26,7 @@ jobs:
           # as a local scratch area. Gating on files the repo does not track
           # means the job can be red for a reason that exists only on one
           # machine, and there is no way to fix it from a commit.
-          out="$(gofmt -l src tools/elfcheck tools/msgboxcheck tools/goldenguard tools/testmatrix)"
+          out="$(gofmt -l src tools/elfcheck tools/msgboxcheck tools/goldenguard tools/testmatrix tools/rv32qemu)"
           if [ -n "$out" ]; then echo "gofmt needed:"; echo "$out"; exit 1; fi
       - name: go vet
         run: |
@@ -67,6 +67,21 @@ jobs:
           # Linux: smoke emits x64 MIR + RV32 asm/disasm (no execution), then
           # snapshot checks the 15 bench cases against linux-amd64.json.
           ./bin/testmatrix -categories smoke,snapshot
+      - name: install RISC-V cross toolchain and QEMU (best effort)
+        # Optional external RV32 cross-check: if the runner's package index or
+        # universe repository does not provide them, the qemu matrix cell skips
+        # explicitly instead of failing the build.
+        continue-on-error: true
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-riscv64-unknown-elf qemu-system-misc
+      - name: test matrix qemu RV32 cross-check
+        run: |
+          # Assembles/links goc's RV32 assembly with a freestanding start/link
+          # script, runs the ELF under qemu-system-riscv32 (virt) and compares
+          # main's return value with the in-repo rv32run interpreter. Missing
+          # external tools are reported as skip by testmatrix.
+          ./bin/testmatrix -categories qemu
       - name: core race tests and fuzz smoke
         run: |
           (cd src/core && go test -race ./...)

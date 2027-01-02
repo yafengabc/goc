@@ -138,7 +138,7 @@ Cells 顺序固定为执行顺序（`build:goc` 在最前，若需要）；文�
 
 CI（`.github/workflows/ci.yml`）：
 
-- Linux job：`gofmt -l` 检查含 `tools/testmatrix`；`go vet ./...`（`tools` 模块覆盖）；构建 `bin/testmatrix`；运行 `testmatrix -categories smoke,snapshot`（Linux 上跳过 Windows-only golden）。
+- Linux job：`gofmt -l` 检查含 `tools/testmatrix`、`tools/rv32qemu`；`go vet ./...`（`tools` 模块覆盖）；构建 `bin/testmatrix`；运行 `testmatrix -categories smoke,snapshot`（Linux 上跳过 Windows-only golden）；随后以 best-effort 安装 `gcc-riscv64-unknown-elf` 与 `qemu-system-misc` 并运行 `testmatrix -categories qemu`（工具缺失时该 cell 自动 skip，不使 CI 变红）。
 - Windows job：`tools` 的 `go test ./...` 自动运行 testmatrix 单测；额外构建并运行 `bin/testmatrix.exe -categories smoke,snapshot`，对 PE 与 RV32 汇编基线做门禁。
 
 本地已执行的结果（Windows）：`unit` 8 pass/1 skip（`unit:goc-full` 默认跳过）、`smoke`（含 build cell）9 pass、`golden`（含 build）2 pass 且 `core-x64 golden: pass=82 fail=0 skip=0`（约 334s）、`diff+abi` 联合运行 4 pass（build、`diff:core-interp` 1.3s、`diff:goc-interp` 约 35s、`abi:cross-toolchain` 约 34s）、`snapshot` Windows/Linux 基线均 `ok`；回归注入用例（人为调低 `arith.x64_text_bytes`）得到 `1 regression(s)`、`fail=1`、退出码 1。Linux 侧需在 Linux 环境确认 `smoke,snapshot`（工作树跨平台逻辑已按 Linux 路径设计，本机 Windows 交叉验证了 `-x64-target linux64` 的 ELF 快照）。
