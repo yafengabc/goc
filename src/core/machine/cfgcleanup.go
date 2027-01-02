@@ -226,6 +226,94 @@ func retKey(args []Operand) string {
 	return "?"
 }
 
+// FoldReturnBlocks merges every return block of a function into one shared
+// epilogue block. When the return operands differ, the shared block receives a
+// phi per returned word; identical operands are reused directly. Source return
+// blocks become unconditional branches to the shared block. The function is
+// left in valid SSA form, so register allocation and phi elimination handle the
+// join normally. Callers decide whether the target's epilogue is large enough
+// to amortise the extra branches (see the RV32/x64 emission pipelines).
+// It returns the number of source returns folded (0 when fewer than two return
+// blocks exist).
+func FoldReturnBlocks(fn *Function) int {
+	if fn == nil || len(fn.Blocks) == 0 {
+		return 0
+	}
+	var rets []*Block
+	maxArgs := -1
+	for _, b := range fn.Blocks {
+		if b == nil || len(b.Instrs) == 0 {
+			continue
+		}
+		last := b.Instrs[len(b.Instrs)-1]
+		if last == nil || last.Op != OpRet {
+			continue
+		}
+		if maxArgs < 0 {
+			maxArgs = len(last.Args)
+		}
+		if len(last.Args) != maxArgs {
+			return 0
+		}
+		good := true
+		for _, a := range last.Args {
+			if a.Kind != OpndReg || a.Offset != 0 {
+				good = false
+				break
+			}
+		}
+		if !good {
+			return 0
+		}
+		rets = append(rets, b)
+	}
+	if len(rets) < 2 {
+		return 0
+	}
+	for _, b := range rets {
+		for _, a := range b.Instrs[len(b.Instrs)-1].Args {
+			if a.Reg < 0 || a.Reg >= len(fn.VRegs) || fn.VRegs[a.Reg] == nil {
+				return 0
+			}
+		}
+	}
+	nb := fn.NewBlock(fmt.Sprintf("shared_ret%d", len(fn.Blocks)))
+	newArgs := make([]Operand, 0, maxArgs)
+	for ai := 0; ai < maxArgs; ai++ {
+		first := rets[0].Instrs[len(rets[0].Instrs)-1].Args[ai]
+		same := true
+		for _, b := range rets[1:] {
+			if b.Instrs[len(b.Instrs)-1].Args[ai] != first {
+				same = false
+				break
+			}
+		}
+		if same {
+			newArgs = append(newArgs, first)
+			continue
+		}
+		v := fn.VRegs[first.Reg]
+		nv := fn.NewVReg(v.Class, v.Bits, v.Signed, v.Ptr, v.Name+"_ret")
+		ph := &Instr{Op: OpPhi, Dst: nv.ID, Slot: -1, Target: -1, True: -1, False: -1, Default: -1}
+		for _, b := range rets {
+			a := b.Instrs[len(b.Instrs)-1].Args[ai]
+			ph.Phi = append(ph.Phi, PhiIncoming{Block: b.Index, Value: a})
+		}
+		nb.Instrs = append(nb.Instrs, ph)
+		newArgs = append(newArgs, Reg(nv.ID))
+	}
+	nb.Instrs = append(nb.Instrs, &Instr{
+		Op: OpRet, Dst: -1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+		Args: newArgs,
+	})
+	for _, b := range rets {
+		b.Instrs[len(b.Instrs)-1] = &Instr{
+			Op: OpBr, Dst: -1, Slot: -1, Target: nb.Index, True: -1, False: -1, Default: -1,
+		}
+	}
+	return len(rets) - 1
+}
+
 // FoldSharedEpilogues replaces multiple return blocks that return the same
 // value (or all return void) with branches to one shared return block. This is
 // target-independent CFG structure; targets whose epilogue sequence is larger

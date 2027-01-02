@@ -125,6 +125,52 @@ func checkEmitFunctionSupported(fn *machine.Function) error {
 	return nil
 }
 
+// x64ShouldFoldReturnBlocks reports whether merging multiple return blocks is
+// likely to shrink the function. A frameless function whose epilogue is a bare
+// ret would grow by one jump per extra return, so folding is limited to cases
+// with a frame/outgoing area, stack objects, varargs/inline-asm save areas, or
+// Win64 callee-saved XMM slots. The exact post-RA frame is not needed: these
+// conditions are conservative (they never fold a bare-ret-only function).
+func x64ShouldFoldReturnBlocks(fn *machine.Function, abi core.TargetABI) bool {
+	if fn == nil {
+		return false
+	}
+	rets := 0
+	worth := fn.Variadic || len(fn.Slots) > 0
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in == nil {
+				continue
+			}
+			switch in.Op {
+			case machine.OpRet:
+				rets++
+			case machine.OpCall, machine.OpAlloca, machine.OpVaStart, OpX64InlineAsm:
+				worth = true
+			}
+		}
+	}
+	if rets < 2 {
+		return false
+	}
+	if worth {
+		return true
+	}
+	// Any XMM value forces the two Win64 callee-saved scratch slots to be
+	// saved/restored around the body.
+	if !abi.FloatArgRegsIndependent() {
+		for _, v := range fn.VRegs {
+			if v != nil && (v.Class == machine.FPR32 || v.Class == machine.FPR64) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 	if m == nil {
 		return "", fmt.Errorf("nil machine module")
@@ -136,6 +182,33 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 	abi := newX64ABI(layout)
 	if err := m.VerifyLevel(opts.Verify); err != nil {
 		return "", fmt.Errorf("x64 emission pre-verify: %w", err)
+	}
+
+	// x64 target selection: fuse a single-use compare with its immediately
+	// following conditional branch into OpX64CmpJcc (target-private EFLAGS
+	// form), then share one epilogue for multiple return blocks when the
+	// target's epilogue is costlier than a jump (frame setup/restore,
+	// callee-saved restores, or Win64 XMM save slots). The shared return block
+	// receives a phi for differing return values, so the function stays in
+	// valid SSA form.
+	transformed := false
+	for _, fn := range m.Functions {
+		if fn == nil || fn.External {
+			continue
+		}
+		if FuseCompareBranches(fn) > 0 {
+			transformed = true
+		}
+		if x64ShouldFoldReturnBlocks(fn, abi) {
+			if machine.FoldReturnBlocks(fn) > 0 {
+				transformed = true
+			}
+		}
+	}
+	if transformed && opts.Verify == machine.VerifyFull {
+		if err := m.Verify(); err != nil {
+			return "", fmt.Errorf("x64 emission post-selection verify: %w", err)
+		}
 	}
 
 	var out strings.Builder
@@ -1109,11 +1182,11 @@ func (e *asmEmitter) emitJcc(t, f int, jcc string) {
 	falseL := blockLabel(e.fn.Name, f)
 	switch {
 	case t == e.nextBlock:
-		e.emitf("j%s %s", invertJcc(jcc), falseL)
+		e.emitf("%s %s", invertJcc(jcc), falseL)
 	case f == e.nextBlock:
-		e.emitf("j%s %s", jcc, trueL)
+		e.emitf("%s %s", jcc, trueL)
 	default:
-		e.emitf("j%s %s", jcc, trueL)
+		e.emitf("%s %s", jcc, trueL)
 		e.emitf("jmp %s", falseL)
 	}
 }

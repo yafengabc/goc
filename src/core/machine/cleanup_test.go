@@ -72,6 +72,100 @@ func TestMachineFoldSharedEpilogues(t *testing.T) {
 	}
 }
 
+func TestMachineFoldReturnBlocksWithPhi(t *testing.T) {
+	m := NewModule("retphi", "test")
+	m.Info = NewTargetInfo("test", 64, 64)
+	fn := &Function{Name: "f", Entry: 0, RetBits: 64, ParamBits: []int{64}, ParamPtr: []bool{false}}
+	m.Functions = append(m.Functions, fn)
+	p := fn.NewVReg(GPR64, 64, true, false, "p")
+	x := fn.NewVReg(GPR64, 64, true, false, "x")
+	y := fn.NewVReg(GPR64, 64, true, false, "y")
+	cond := fn.NewVReg(GPR64, 1, false, false, "cond")
+	fn.Params = []int{p.ID}
+	entry := fn.NewBlock("entry")
+	b1 := fn.NewBlock("b1")
+	b2 := fn.NewBlock("b2")
+	entry.Instrs = []*Instr{
+		{Op: OpCmp, Dst: cond.ID, Cond: CondNe, Width: 64, Args: []Operand{Reg(p.ID), Imm(0)}},
+		{Op: OpCondBr, Dst: -1, Args: []Operand{Reg(cond.ID)}, True: b1.Index, False: b2.Index},
+	}
+	b1.Instrs = []*Instr{
+		{Op: OpLi, Dst: x.ID, Args: []Operand{Imm(1)}},
+		{Op: OpRet, Dst: -1, Args: []Operand{Reg(x.ID)}},
+	}
+	b2.Instrs = []*Instr{
+		{Op: OpLi, Dst: y.ID, Args: []Operand{Imm(2)}},
+		{Op: OpRet, Dst: -1, Args: []Operand{Reg(y.ID)}},
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	if n := FoldReturnBlocks(fn); n != 1 {
+		t.Fatalf("FoldReturnBlocks = %d, want 1", n)
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify after FoldReturnBlocks: %v\n%s", err, fn)
+	}
+	rets, phis, brs := 0, 0, 0
+	var shared *Block
+	for _, b := range fn.Blocks {
+		for _, in := range b.Instrs {
+			switch in.Op {
+			case OpRet:
+				rets++
+				shared = b
+			case OpPhi:
+				phis++
+				if len(in.Phi) != 2 {
+					t.Fatalf("shared phi incoming = %d, want 2", len(in.Phi))
+				}
+			case OpBr:
+				if in.Target == len(fn.Blocks)-1 {
+					brs++
+				}
+			}
+		}
+	}
+	if rets != 1 || phis != 1 || brs != 2 || shared != fn.Blocks[len(fn.Blocks)-1] {
+		t.Fatalf("after fold: rets=%d phis=%d shared-brs=%d\n%s", rets, phis, brs, fn)
+	}
+}
+
+func TestMachineFoldReturnBlocksSameValueNoPhi(t *testing.T) {
+	m := NewModule("retsame", "test")
+	m.Info = NewTargetInfo("test", 64, 64)
+	fn := &Function{Name: "f", Entry: 0, RetBits: 64}
+	m.Functions = append(m.Functions, fn)
+	x := fn.NewVReg(GPR64, 64, true, false, "x")
+	cond := fn.NewVReg(GPR64, 1, false, false, "cond")
+	entry := fn.NewBlock("entry")
+	b1 := fn.NewBlock("b1")
+	b2 := fn.NewBlock("b2")
+	entry.Instrs = []*Instr{
+		{Op: OpLi, Dst: x.ID, Args: []Operand{Imm(7)}},
+		{Op: OpLi, Dst: cond.ID, Args: []Operand{Imm(1)}},
+		{Op: OpCondBr, Dst: -1, Args: []Operand{Reg(cond.ID)}, True: b1.Index, False: b2.Index},
+	}
+	b1.Instrs = []*Instr{{Op: OpRet, Dst: -1, Args: []Operand{Reg(x.ID)}}}
+	b2.Instrs = []*Instr{{Op: OpRet, Dst: -1, Args: []Operand{Reg(x.ID)}}}
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	if n := FoldReturnBlocks(fn); n != 1 {
+		t.Fatalf("FoldReturnBlocks = %d, want 1", n)
+	}
+	for _, b := range fn.Blocks {
+		for _, in := range b.Instrs {
+			if in.Op == OpPhi {
+				t.Fatalf("same-value returns should not need a phi\n%s", fn)
+			}
+		}
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify: %v\n%s", err, fn)
+	}
+}
+
 func TestMachineCleanupSpillSlots(t *testing.T) {
 	m := NewModule("slot", "test")
 	m.Info = NewTargetInfo("test", 32, 32)

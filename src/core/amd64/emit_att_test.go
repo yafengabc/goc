@@ -253,7 +253,7 @@ func TestEmitX64ATTBranchMemoryAndCall(t *testing.T) {
 	asm := emitX64ATT(t, m)
 	for _, want := range []string{
 		".section .data", ".quad g", ".section .bss", ".space 8",
-		"cmpq ", "setl %al", "testq ", "call callee", "(%r",
+		"cmpq ", "jge ", "call callee", "(%r",
 	} {
 		if !strings.Contains(asm, want) {
 			t.Fatalf("ATT assembly missing %q:\n%s", want, asm)
@@ -297,7 +297,7 @@ func TestEmitX64ATTBranchMemoryAndCall(t *testing.T) {
 		t.Fatal(err)
 	}
 	lAsm := emitX64ATT(t, ml)
-	for _, want := range []string{"%r", "jz ", "jmp ", "ret"} {
+	for _, want := range []string{"%r", "jge ", "jmp ", "ret"} {
 		if !strings.Contains(lAsm, want) {
 			t.Fatalf("ATT loop missing %q:\n%s", want, lAsm)
 		}

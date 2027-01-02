@@ -134,7 +134,12 @@ func TestEmitX64Branch(t *testing.T) {
 		t.Fatal(err)
 	}
 	asm := emitX64(t, m)
-	mustContain(t, asm, "cmp ", "setl", "test ", "j")
+	// The compare feeds only the branch, so x64 selection fuses it into a
+	// direct EFLAGS cmp+jcc instead of materialising a 0/1 condition.
+	mustContain(t, asm, "cmp ", "jge ", "ret")
+	if strings.Contains(asm, "setl") || strings.Contains(asm, "test ") {
+		t.Fatalf("compare/branch was not fused:\n%s", asm)
+	}
 }
 
 func TestEmitX64LoopPhiElimination(t *testing.T) {
@@ -360,6 +365,43 @@ func TestEmitX64FloatScalar(t *testing.T) {
 		t.Fatalf("emit AT&T: %v", err)
 	}
 	mustContain(t, att, "cvtss2sd %xmm", "ucomisd %xmm", "seta %al", "cvtsi2sd", "addsd %xmm")
+}
+
+func TestEmitX64SharesReturnEpilogue(t *testing.T) {
+	m := core.NewModule("retfold", core.X86_64Windows())
+	fn, err := m.NewFunction("f", core.FuncOf(core.I32, []*core.Type{core.I32}, false), []string{"a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	slot := b.Alloca(core.I32, 4)
+	b.Store(slot, fn.Params[0], 4, false)
+	v := b.Load(slot, 4, false)
+	cond := b.ICmp(core.CmpSgt, fn.Params[0], b.ConstInt(0, core.I32))
+	tb := fn.NewBlock("then")
+	eb := fn.NewBlock("else")
+	b.CondBr(cond, tb, eb)
+	b.SetBlock(tb)
+	b.Ret(v)
+	b.SetBlock(eb)
+	b.Ret(b.Add(v, b.ConstInt(1, core.I32)))
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	asm := emitX64(t, m)
+	rets := 0
+	for _, ln := range strings.Split(asm, "\n") {
+		if strings.TrimSpace(ln) == "ret" {
+			rets++
+		}
+	}
+	if rets != 1 {
+		t.Fatalf("expected one shared epilogue ret, got %d:\n%s", rets, asm)
+	}
+	if strings.Contains(asm, "phi") {
+		t.Fatalf("phi survived emission:\n%s", asm)
+	}
+	mustContain(t, asm, "add rsp,", "jmp ")
 }
 
 func TestEmitX64Casts(t *testing.T) {
