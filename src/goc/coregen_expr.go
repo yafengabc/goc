@@ -2306,8 +2306,53 @@ func (fg *funcGen) evalVaCopy(x *frontend.Call) (*core.Value, *frontend.Type, er
 // directly at the callee's contiguous a0..a7 save area followed by incoming
 // stack arguments, using 4-byte slots (8-byte for 64-bit integer values).
 func (fg *funcGen) evalVaArg32(apAddr, cursor *core.Value, ct *core.Type, ft *frontend.Type) (*core.Value, *frontend.Type, error) {
+	idxT := fg.cg.ptrIndexCoreType()
+	align8 := func(v *core.Value) *core.Value {
+		ip := fg.b.PtrToInt(v, idxT)
+		ip = fg.b.Add(ip, fg.b.ConstInt(7, idxT))
+		ip = fg.b.And(ip, fg.b.ConstInt(-8, idxT))
+		return fg.b.IntToPtr(ip, v.Type)
+	}
 	if isAggregateFrontendType(ft) {
-		return nil, nil, fmt.Errorf("va_arg of aggregate type %s is not implemented on 32-bit targets yet", typeName(ft))
+		// Variadic aggregates follow the same lowered convention as the
+		// caller's aggregateVarArg: 1/2/4/8-byte aggregates are stored as raw
+		// integer bits in a slot (8-byte aggregates are 8-byte aligned);
+		// larger aggregates carry a pointer to a caller-made copy which is
+		// copied into a fresh callee temporary.
+		rawT, small, err := fg.cg.dllRawAggType(ct)
+		if err != nil {
+			return nil, nil, err
+		}
+		tmp := fg.b.Alloca(ct, 0)
+		if small {
+			step := int64(4)
+			if rawT.Bits == 64 {
+				step = 8
+				cursor = align8(cursor)
+			}
+			slotPtr := fg.b.BitCast(cursor, core.PtrTo(rawT))
+			raw := fg.b.Load(slotPtr, 0, false)
+			next := fg.b.GEP(cursor, fg.b.ConstInt(step, idxT))
+			if raw == nil || next == nil {
+				return nil, nil, fg.b.Err()
+			}
+			fg.b.Store(apAddr, next, 0, false)
+			ptr := fg.b.BitCast(tmp, core.PtrTo(rawT))
+			fg.b.Store(ptr, raw, 0, false)
+			return tmp, ft, nil
+		}
+		slotPtr := fg.b.BitCast(cursor, core.PtrTo(core.U32))
+		raw := fg.b.Load(slotPtr, 0, false)
+		next := fg.b.GEP(cursor, fg.b.ConstInt(4, idxT))
+		if raw == nil || next == nil {
+			return nil, nil, fg.b.Err()
+		}
+		fg.b.Store(apAddr, next, 0, false)
+		src := fg.b.IntToPtr(raw, core.PtrTo(ct))
+		if err := fg.emitAggregateCopy(tmp, src, ct); err != nil {
+			return nil, nil, err
+		}
+		return tmp, ft, nil
 	}
 	var loadT *core.Type
 	step := int64(4)
@@ -2326,14 +2371,11 @@ func (fg *funcGen) evalVaArg32(apAddr, cursor *core.Value, ct *core.Type, ft *fr
 	default:
 		loadT = core.I32
 	}
-	idxT := fg.cg.ptrIndexCoreType()
 	if twoWord {
 		// 64-bit va_arg values are 8-byte aligned; insert the same padding
-		// word that call lowering inserts for an odd argument word index.
-		ip := fg.b.PtrToInt(cursor, idxT)
-		ip = fg.b.Add(ip, fg.b.ConstInt(7, idxT))
-		ip = fg.b.And(ip, fg.b.ConstInt(-8, idxT))
-		cursor = fg.b.IntToPtr(ip, cursor.Type)
+		// word that call lowering inserts for an odd variadic argument word
+		// index.
+		cursor = align8(cursor)
 	}
 	slotPtr := fg.b.BitCast(cursor, core.PtrTo(loadT))
 	raw := fg.b.Load(slotPtr, 0, false)

@@ -99,6 +99,22 @@ type lowerer struct {
 	fixedWords int // machine words occupied by fixed parameters (RV32 va_start)
 }
 
+// callFunctionType resolves the callee function type for a call instruction
+// so argument lowering can distinguish fixed from variadic arguments.
+func callFunctionType(in *core.Instr) *core.Type {
+	if in == nil {
+		return nil
+	}
+	if in.Callee != nil && in.Callee.Type != nil && in.Callee.Type.Kind == core.FuncKind {
+		return in.Callee.Type
+	}
+	if in.Indirect != nil && in.Indirect.Type != nil && in.Indirect.Type.IsPtr() &&
+		in.Indirect.Type.Elem != nil && in.Indirect.Type.Elem.Kind == core.FuncKind {
+		return in.Indirect.Type.Elem
+	}
+	return nil
+}
+
 func isWide(t *core.Type) bool {
 	if t == nil || t.Bits != 64 {
 		return false
@@ -128,23 +144,21 @@ func lowerFunction(fn *core.Function, tl core.TargetLowering) (*machine.Function
 		hi:       map[*core.Value]int{},
 		blockIdx: map[*core.Block]int{},
 	}
-	paramWordIndex := 0
 	for i, p := range fn.Params {
 		if i >= len(sig.Params) {
 			return nil, fmt.Errorf("param %d: missing legalized parameter", i)
+		}
+		for k := 0; k < sig.Params[i].PadBefore; k++ {
+			pad := l.mir.NewVReg(machine.GPR32, 32, false, false, "")
+			l.mir.Params = append(l.mir.Params, pad.ID)
+			l.mir.ParamBits = append(l.mir.ParamBits, 32)
+			l.mir.ParamPtr = append(l.mir.ParamPtr, false)
 		}
 		lt := sig.Params[i].Legal
 		if lt.Kind == core.LegalPair {
 			words := lt.WordWidths()
 			if len(words) != 2 {
 				return nil, fmt.Errorf("param %d: unexpected pair width count %d", i, len(words))
-			}
-			if paramWordIndex%2 != 0 {
-				pad := l.mir.NewVReg(machine.GPR32, 32, false, false, "")
-				l.mir.Params = append(l.mir.Params, pad.ID)
-				l.mir.ParamBits = append(l.mir.ParamBits, 32)
-				l.mir.ParamPtr = append(l.mir.ParamPtr, false)
-				paramWordIndex++
 			}
 			lo := l.mir.NewVReg(machine.GPR32, words[0], false, false, p.Name)
 			hi := l.mir.NewVReg(machine.GPR32, words[1], false, false, "")
@@ -153,7 +167,6 @@ func lowerFunction(fn *core.Function, tl core.TargetLowering) (*machine.Function
 			l.mir.Params = append(l.mir.Params, lo.ID, hi.ID)
 			l.mir.ParamBits = append(l.mir.ParamBits, words[0], words[1])
 			l.mir.ParamPtr = append(l.mir.ParamPtr, false, false)
-			paramWordIndex += 2
 			continue
 		}
 		v := l.mir.NewVReg(machine.GPR32, lt.Bits, lt.Signed, lt.Ptr, p.Name)
@@ -161,7 +174,6 @@ func lowerFunction(fn *core.Function, tl core.TargetLowering) (*machine.Function
 		l.mir.Params = append(l.mir.Params, v.ID)
 		l.mir.ParamBits = append(l.mir.ParamBits, lt.Bits)
 		l.mir.ParamPtr = append(l.mir.ParamPtr, lt.Ptr)
-		paramWordIndex++
 	}
 	l.fixedWords = len(l.mir.Params)
 	for _, v := range fn.Values {
@@ -1151,13 +1163,37 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 			} else {
 				return fmt.Errorf("call without callee")
 			}
+			// Fixed parameters follow the RISC-V ILP32 psABI: two-word
+			// scalars use consecutive registers, may split low-word-in-last-
+			// register/high-word-on-stack, and when fully on the stack are
+			// aligned to 8 bytes (inserting a padding word after an odd stack
+			// word). Variadic two-word arguments are aligned to an even slot
+			// (8 bytes) in the flat a0..a7/stack stream before they are placed.
+			nArgRegs := 8
+			if abi := l.tl.ABI(); abi != nil {
+				nArgRegs = len(abi.IntArgRegs())
+			}
+			fixedCount := len(in.Args)
+			variadic := false
+			if ft := callFunctionType(in); ft != nil {
+				fixedCount = len(ft.Params)
+				variadic = ft.Variadic
+			}
 			argWordIndex := 0
+			argIndex := 0
 			for _, a := range in.Args {
 				if a == nil || a.Type == nil {
 					return fmt.Errorf("call argument has no type")
 				}
+				isVariadicArg := variadic && argIndex >= fixedCount
 				if isWide(a.Type) {
-					if argWordIndex%2 != 0 {
+					needPad := false
+					if isVariadicArg {
+						needPad = argWordIndex%2 != 0
+					} else if argWordIndex >= nArgRegs && argWordIndex%2 != 0 {
+						needPad = true
+					}
+					if needPad {
 						pad := l.tempLi(0)
 						ci.Args = append(ci.Args, machine.Reg(pad))
 						argWordIndex++
@@ -1168,6 +1204,7 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 					}
 					ci.Args = append(ci.Args, machine.Reg(lo), machine.Reg(hi))
 					argWordIndex += 2
+					argIndex++
 					continue
 				}
 				if _, err := l.tl.LegalizeType(a.Type); err != nil {
@@ -1179,6 +1216,7 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 				}
 				ci.Args = append(ci.Args, machine.Reg(r))
 				argWordIndex++
+				argIndex++
 			}
 			l.emit(ci)
 		case core.OpCondBr:

@@ -267,6 +267,68 @@ int main(void) {
 	}
 }
 
+func TestCoreRiscvAsmRunAggregateVaArg(t *testing.T) {
+	src := `
+#include <stdarg.h>
+struct S8 { int a; int b; };
+struct S4 { int a; };
+struct S1 { char a; };
+struct S2 { short a; };
+struct L { long long x; int y; };
+union U8 { long long x; int y; };
+int sumv(int n, ...) {
+    va_list ap; int i; int r = 0;
+    struct S8 s8; struct S4 s4; struct S1 s1; struct S2 s2; struct L l; union U8 u;
+    va_start(ap, n);
+    for (i = 0; i < n; i++) {
+        int k = va_arg(ap, int);
+        if (k == 0) { s8 = va_arg(ap, struct S8); r += s8.a * 3 + s8.b; }
+        else if (k == 1) { s4 = va_arg(ap, struct S4); r += s4.a; }
+        else if (k == 2) { s1 = va_arg(ap, struct S1); r += s1.a; }
+        else if (k == 3) { s2 = va_arg(ap, struct S2); r += s2.a; }
+        else if (k == 4) { l = va_arg(ap, struct L); r += (int)l.x + l.y; }
+        else if (k == 5) { u = va_arg(ap, union U8); r += (int)u.x + u.y; }
+        else { r += va_arg(ap, double) > 2.0 ? 7 : 1; }
+    }
+    va_end(ap);
+    return r;
+}
+int main(void) {
+    struct S8 a; struct S4 b; struct S1 c; struct S2 d; struct L e; union U8 f;
+    a.a = 10; a.b = 20; b.a = 5; c.a = 3; d.a = 4; e.x = 1000LL; e.y = 6; f.x = 2000LL; f.y = 9;
+    return sumv(8, 0, a, 1, b, 2, c, 3, d, 4, e, 5, f, 6, 3.5, 7, 0.5);
+}`
+	if got := runRiscvCoreSrc(t, src); got != 1094 {
+		t.Fatalf("rv32 aggregate va_arg program returned %d, want 1094", got)
+	}
+}
+
+func TestCoreRiscvAsmRunVariadicFloatAlignment(t *testing.T) {
+	src := `
+#include <stdarg.h>
+double v1(int a0, ...) { va_list ap; va_start(ap,a0); double d=va_arg(ap,double); va_end(ap); return d; }
+long long v2(int a0, ...) { va_list ap; va_start(ap,a0); long long d=va_arg(ap,long long); va_end(ap); return d; }
+int v3(int a0, ...) {
+    va_list ap; va_start(ap,a0);
+    int a=va_arg(ap,int); int b=va_arg(ap,int); int c=va_arg(ap,int);
+    int d=va_arg(ap,int); int e=va_arg(ap,int); int f=va_arg(ap,int);
+    long long g=va_arg(ap,long long); int h=va_arg(ap,int);
+    va_end(ap);
+    return a+b+c+d+e+f+(int)g+h;
+}
+int main(void) {
+    int r;
+    r = (int)(v1(1, 3.5) * 10.0);
+    r += (int)(v1(1,2,3,4,5,6,7, 3.5) * 10.0);
+    r += (int)(v2(1, 0x1122334455667788LL) & 1023);
+    r += v3(0,1,2,3,4,5,6, 0x1122334455667788LL, 9);
+    return r;
+}`
+	if got := runRiscvCoreSrc(t, src); got != 1432779601 {
+		t.Fatalf("rv32 variadic alignment program returned %d, want 1432779601", got)
+	}
+}
+
 func TestCoreRiscvAsmRunVariadicDefinitions(t *testing.T) {
 	src := `
 typedef char *va_list;

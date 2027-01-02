@@ -122,8 +122,8 @@ func TestLowerRV32RepeatedTruncStaysSSA(t *testing.T) {
 	}
 }
 
-func TestLowerRV32AlignedPairParamsAndCalls(t *testing.T) {
-	m := core.NewModule("align", core.RV32())
+func TestLowerRV32PairParamsAndCalls(t *testing.T) {
+	m := core.NewModule("pairargs", core.RV32())
 	mix, err := m.NewFunction("mix", core.FuncOf(core.I64, []*core.Type{core.I32, core.I64, core.I32}, false), []string{"a", "b", "c"})
 	if err != nil {
 		t.Fatal(err)
@@ -132,13 +132,32 @@ func TestLowerRV32AlignedPairParamsAndCalls(t *testing.T) {
 	a := b.SExt(mix.Params[0], core.I64)
 	c := b.SExt(mix.Params[2], core.I64)
 	b.Ret(b.Add(b.Add(a, mix.Params[1]), c))
+
+	// Eight i32 arguments fill a0..a7, the ninth i32 goes to stack slot 0,
+	// and the following i64 must be 8-byte aligned (padding word at stack 4,
+	// pair at stack 8/12): 8 + 1 + 1 pad + 2 = 12 flat parameter words.
+	stackTypes := []*core.Type{core.I32, core.I32, core.I32, core.I32, core.I32, core.I32, core.I32, core.I32, core.I32, core.I64}
+	stackFn, err := m.NewFunction("stackpair", core.FuncOf(core.I64, stackTypes, false), []string{"p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bs := core.NewBuilder(stackFn)
+	sum := bs.SExt(stackFn.Params[8], core.I64)
+	bs.Ret(bs.Add(bs.Add(sum, stackFn.Params[9]), bs.SExt(stackFn.Params[0], core.I64)))
+
 	main, err := m.NewFunction("main", core.FuncOf(core.I32, nil, false), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	b2 := core.NewBuilder(main)
 	res := b2.Call(mix, b2.ConstInt(5, core.I32), b2.ConstInt(1000000, core.I64), b2.ConstInt(7, core.I32))
-	b2.Ret(b2.Trunc(res, core.I32))
+	callArgs := make([]*core.Value, 0, 10)
+	for i := 0; i < 9; i++ {
+		callArgs = append(callArgs, b2.ConstInt(int64(i+1), core.I32))
+	}
+	callArgs = append(callArgs, b2.ConstInt(1000000, core.I64))
+	res2 := b2.Call(stackFn, callArgs...)
+	b2.Ret(b2.Trunc(b2.Add(res, res2), core.I32))
 	if err := m.Verify(); err != nil {
 		t.Fatalf("core verify: %v", err)
 	}
@@ -150,7 +169,7 @@ func TestLowerRV32AlignedPairParamsAndCalls(t *testing.T) {
 		t.Fatalf("mir verify: %v", err)
 	}
 	mixMF := mir.Function("mix")
-	if mixMF == nil || len(mixMF.Params) != 5 || len(mixMF.ParamBits) != 5 {
+	if mixMF == nil || len(mixMF.Params) != 4 || len(mixMF.ParamBits) != 4 {
 		t.Fatalf("mix params = %+v", mixMF)
 	}
 	for i, b := range mixMF.ParamBits {
@@ -158,20 +177,33 @@ func TestLowerRV32AlignedPairParamsAndCalls(t *testing.T) {
 			t.Fatalf("mix ParamBits[%d] = %d", i, b)
 		}
 	}
+	stackMF := mir.Function("stackpair")
+	if stackMF == nil || len(stackMF.Params) != 12 || len(stackMF.ParamBits) != 12 {
+		t.Fatalf("stackpair params = %+v", stackMF)
+	}
 	mainMF := mir.Function("main")
-	foundCall := false
+	foundMix, foundStack := false, false
 	for _, blk := range mainMF.Blocks {
 		for _, in := range blk.Instrs {
-			if in.Op == machine.OpCall && in.Callee == "mix" {
-				foundCall = true
-				if len(in.Args) != 5 {
-					t.Fatalf("call mix args = %d, want 5 (padding word included)", len(in.Args))
+			if in.Op != machine.OpCall {
+				continue
+			}
+			switch in.Callee {
+			case "mix":
+				foundMix = true
+				if len(in.Args) != 4 {
+					t.Fatalf("call mix args = %d, want 4 (no fixed-arg padding)", len(in.Args))
+				}
+			case "stackpair":
+				foundStack = true
+				if len(in.Args) != 12 {
+					t.Fatalf("call stackpair args = %d, want 12 (stack alignment padding included)", len(in.Args))
 				}
 			}
 		}
 	}
-	if !foundCall {
-		t.Fatalf("call to mix not found")
+	if !foundMix || !foundStack {
+		t.Fatalf("calls found mix=%v stackpair=%v", foundMix, foundStack)
 	}
 	asm, err := EmitModule(mir)
 	if err != nil {
@@ -181,8 +213,9 @@ func TestLowerRV32AlignedPairParamsAndCalls(t *testing.T) {
 	if err != nil {
 		t.Fatalf("run: %v\n%s", err, asm)
 	}
-	if got != 1000012 {
-		t.Fatalf("aligned call returned %d, want 1000012", got)
+	// mix = 5 + 1000000 + 7 = 1000012; stackpair = 1 + 9 + 1000000 = 1000010.
+	if got != 2000022 {
+		t.Fatalf("pair call returned %d, want 2000022", got)
 	}
 }
 

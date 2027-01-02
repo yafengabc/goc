@@ -265,6 +265,12 @@ type LoweredParam struct {
 	Class     ABIClass
 	Locations []ABILocation
 	ByVal     bool
+	// PadBefore is the number of ABI padding words inserted in the flat
+	// machine parameter word stream before this parameter's words. It is
+	// nonzero when a multi-word stack parameter needs extra alignment after
+	// earlier stack parameters (for example an i64/f64 on RV32 that follows a
+	// single 32-bit stack word).
+	PadBefore int
 }
 
 // LoweredSignature is a legalized function signature with ABI locations.
@@ -454,8 +460,18 @@ func (l *Lowering) lowerSignature(ret *Type, paramTypes []*Type, variadic bool) 
 	// Parameters: scalar/pair words are assigned registers first, then stack
 	// slots in declaration order. Aggregate by-value/by-reference lowering is
 	// deliberately rejected until the ABI hook lands.
+	//
+	// Multi-word scalars follow the RISC-V ILP32 psABI shape (shared by the
+	// generic 32-bit ABI): they are not rounded up to an even register pair.
+	// If two argument registers are free they occupy the next pair; if only
+	// one is free the low word uses that register and the high word is passed
+	// on the stack (8-byte aligned); otherwise both words go to an 8-byte
+	// aligned stack slot. Stack alignment padding is reflected in PadBefore so
+	// the flat machine parameter word stream stays consistent with the
+	// emitter's register/stack slot mapping.
 	argRegs := abi.IntArgRegs()
 	regIdx := 0
+	wordIndex := 0
 	stackOff := abi.ShadowBytes()
 	for i, pt := range paramTypes {
 		if pt == nil {
@@ -478,23 +494,40 @@ func (l *Lowering) lowerSignature(ret *Type, paramTypes []*Type, variadic bool) 
 		param := LoweredParam{Type: pt, Legal: lt, Class: cls}
 		words := lt.WordWidths()
 		if len(words) == 2 {
-			// Two-word scalars (i64/f64 on ILP32) must start in an even
-			// register pair; if no aligned pair is available both words go to
-			// an 8-byte aligned stack slot. The flat machine word stream inserts
-			// a padding word for a skipped odd register so callers and callees
-			// stay index-compatible.
-			if regIdx%2 != 0 {
-				regIdx++
-			}
-			if regIdx+2 <= len(argRegs) {
+			switch {
+			case regIdx+2 <= len(argRegs):
 				for w := 0; w < 2; w++ {
 					param.Locations = append(param.Locations, ABILocation{
 						Kind: ABILocationRegister, Reg: argRegs[regIdx], Width: wordBits,
 					})
 					regIdx++
 				}
-			} else {
-				stackOff = roundUp(stackOff, wordBytes*2)
+			case regIdx+1 <= len(argRegs):
+				// Low word in the last register, high word on the stack. With
+				// only scalar parameters this always lands at stack offset 0;
+				// reject an impossible mid-pair padding gap explicitly rather
+				// than emitting a mismatched stream.
+				param.Locations = append(param.Locations, ABILocation{
+					Kind: ABILocationRegister, Reg: argRegs[regIdx], Width: wordBits,
+				})
+				regIdx++
+				aligned := roundUp(stackOff, wordBytes*2)
+				targetWord := int64(len(argRegs)) + aligned/wordBytes
+				if targetWord != int64(wordIndex+1) {
+					return nil, fmt.Errorf("%s: param %d (%s) split register/stack pair would need mid-pair padding (unsupported)", diag, i, pt)
+				}
+				stackOff = aligned
+				param.Locations = append(param.Locations, ABILocation{
+					Kind: ABILocationStack, StackOffset: stackOff, Width: wordBits,
+				})
+				stackOff += wordBytes
+			default:
+				aligned := roundUp(stackOff, wordBytes*2)
+				targetWord := int64(len(argRegs)) + aligned/wordBytes
+				if pad := int(targetWord - int64(wordIndex)); pad > 0 {
+					param.PadBefore = pad
+				}
+				stackOff = aligned
 				for w := 0; w < 2; w++ {
 					param.Locations = append(param.Locations, ABILocation{
 						Kind: ABILocationStack, StackOffset: stackOff, Width: wordBits,
@@ -502,6 +535,7 @@ func (l *Lowering) lowerSignature(ret *Type, paramTypes []*Type, variadic bool) 
 					stackOff += wordBytes
 				}
 			}
+			wordIndex += param.PadBefore + 2
 		} else {
 			for range words {
 				if regIdx < len(argRegs) {
@@ -517,6 +551,7 @@ func (l *Lowering) lowerSignature(ret *Type, paramTypes []*Type, variadic bool) 
 				})
 				stackOff += wordBytes
 			}
+			wordIndex += len(words)
 		}
 		sig.Params = append(sig.Params, param)
 	}

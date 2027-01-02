@@ -136,15 +136,43 @@ func TestLoweringSignatureLocations(t *testing.T) {
 	if len(sig.Params) != 8 {
 		t.Fatalf("params = %d", len(sig.Params))
 	}
-	if p := sig.Params[1]; p.Legal.Kind != LegalPair || len(p.Locations) != 2 || p.Locations[0].Reg != 12 || p.Locations[1].Reg != 13 {
-		t.Fatalf("rv pair param (even-register aligned) = %+v", p)
+	if p := sig.Params[1]; p.Legal.Kind != LegalPair || len(p.Locations) != 2 || p.Locations[0].Reg != 11 || p.Locations[1].Reg != 12 {
+		t.Fatalf("rv pair param (consecutive registers, ILP32 psABI) = %+v", p)
 	}
 	last := sig.Params[7]
-	if len(last.Locations) != 1 || last.Locations[0].Kind != ABILocationStack || last.Locations[0].StackOffset != 4 {
+	if len(last.Locations) != 1 || last.Locations[0].Kind != ABILocationStack || last.Locations[0].StackOffset != 0 {
 		t.Fatalf("rv stack param = %+v", last)
 	}
 	if sig.StackBytes != 16 {
 		t.Fatalf("rv stack bytes = %d, want 16", sig.StackBytes)
+	}
+
+	// Seven i32 arguments fill a0..a6; an i64 then splits low word in a7 and
+	// high word on the stack. With eight i32 arguments plus one stack i32, a
+	// following i64 must be 8-byte aligned on the stack and insert one
+	// padding word before its parameter words.
+	splitSig, err := rv.LowerSignature(FuncOf(VoidType, []*Type{
+		I32, I32, I32, I32, I32, I32, I32, I64,
+	}, false))
+	if err != nil {
+		t.Fatalf("split signature: %v", err)
+	}
+	sp := splitSig.Params[7]
+	if len(sp.Locations) != 2 || sp.Locations[0].Reg != 17 || sp.Locations[1].Kind != ABILocationStack || sp.Locations[1].StackOffset != 0 || sp.PadBefore != 0 {
+		t.Fatalf("split pair param = %+v", sp)
+	}
+	padSig, err := rv.LowerSignature(FuncOf(VoidType, []*Type{
+		I32, I32, I32, I32, I32, I32, I32, I32, I32, I64,
+	}, false))
+	if err != nil {
+		t.Fatalf("pad signature: %v", err)
+	}
+	pp := padSig.Params[9]
+	if pp.PadBefore != 1 || len(pp.Locations) != 2 || pp.Locations[0].Kind != ABILocationStack || pp.Locations[0].StackOffset != 8 || pp.Locations[1].StackOffset != 12 {
+		t.Fatalf("stack-aligned pair param = %+v", pp)
+	}
+	if padSig.StackBytes != 16 {
+		t.Fatalf("pad stack bytes = %d, want 16", padSig.StackBytes)
 	}
 
 	winLayout := X86_64Windows()

@@ -39,25 +39,24 @@ func LowerExternalFunction(fn *core.Function, tl core.TargetLowering, class mach
 			mf.RetWords = sig.Result.WordCount()
 		}
 	}
-	wordIndex := 0
+	padBits := 32
+	if abi := tl.ABI(); abi != nil && abi.WordBytes() > 0 {
+		padBits = abi.WordBytes() * 8
+	}
 	for _, p := range sig.Params {
+		for k := 0; k < p.PadBefore; k++ {
+			pv := mf.NewVReg(class, padBits, false, false, "")
+			mf.Params = append(mf.Params, pv.ID)
+			mf.ParamBits = append(mf.ParamBits, padBits)
+			mf.ParamPtr = append(mf.ParamPtr, false)
+		}
 		lt := p.Legal
 		if lt.Kind == core.LegalPair {
-			if wordIndex%2 != 0 {
-				// Skipped odd register/stack word for two-word alignment; the
-				// slot is padded in the machine parameter word stream.
-				pv := mf.NewVReg(class, 32, false, false, "")
-				mf.Params = append(mf.Params, pv.ID)
-				mf.ParamBits = append(mf.ParamBits, 32)
-				mf.ParamPtr = append(mf.ParamPtr, false)
-				wordIndex++
-			}
 			for _, w := range lt.WordWidths() {
 				v := mf.NewVReg(class, w, false, false, "")
 				mf.Params = append(mf.Params, v.ID)
 				mf.ParamBits = append(mf.ParamBits, w)
 				mf.ParamPtr = append(mf.ParamPtr, false)
-				wordIndex++
 			}
 			continue
 		}
@@ -65,7 +64,6 @@ func LowerExternalFunction(fn *core.Function, tl core.TargetLowering, class mach
 		mf.Params = append(mf.Params, v.ID)
 		mf.ParamBits = append(mf.ParamBits, lt.Bits)
 		mf.ParamPtr = append(mf.ParamPtr, lt.Ptr)
-		wordIndex++
 	}
 	return mf, nil
 }

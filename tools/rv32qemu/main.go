@@ -29,6 +29,8 @@ type options struct {
 	keep    bool
 	timeout time.Duration
 	oracle  string
+	helperC string
+	expect  string
 	cases   []string
 }
 
@@ -40,6 +42,8 @@ type caseResult struct {
 	Oracle       uint32
 	OracleOutput string
 	HasOracle    bool
+	Expected     uint32
+	HasExpected  bool
 	Match        bool
 	OutputMatch  bool
 	AsmBytes     int
@@ -213,10 +217,23 @@ func runCase(opt options, input string) (*caseResult, error) {
 	if out, err := runCommand(ctx, opt.goc, "-target", "rv32", "-emit-asm", "-O1", "-o", asmPath, input); err != nil {
 		return nil, fmt.Errorf("goc emit-asm: %w\n%s", err, truncate(out, 1000))
 	}
-	if out, err := runCommand(ctx, opt.cc, "-march=rv32im", "-mabi=ilp32",
+	var helperObj string
+	if opt.helperC != "" {
+		helperObj = filepath.Join(dir, "helper.o")
+		if out, err := runCommand(ctx, opt.cc, "-march=rv32im", "-mabi=ilp32", "-O1", "-ffreestanding",
+			"-c", opt.helperC, "-o", helperObj); err != nil {
+			return nil, fmt.Errorf("compile helper C: %w\n%s", err, truncate(out, 1000))
+		}
+	}
+	linkArgs := []string{"-march=rv32im", "-mabi=ilp32",
 		"-nostdlib", "-nostartfiles",
-		"-Wl,-T,"+ldPath, "-Wl,--build-id=none", "-Wl,-e,_start",
-		startPath, runtimePath, asmPath, "-o", elfPath); err != nil {
+		"-Wl,-T," + ldPath, "-Wl,--build-id=none", "-Wl,-e,_start",
+		startPath, runtimePath, asmPath}
+	if helperObj != "" {
+		linkArgs = append(linkArgs, helperObj)
+	}
+	linkArgs = append(linkArgs, "-o", elfPath)
+	if out, err := runCommand(ctx, opt.cc, linkArgs...); err != nil {
 		return nil, fmt.Errorf("assemble/link: %w\n%s", err, truncate(out, 1000))
 	}
 	qemuArgs := []string{"-machine", "virt", "-bios", "none", "-display", "none",
@@ -235,6 +252,17 @@ func runCase(opt options, input string) (*caseResult, error) {
 	}
 	if st, err := os.Stat(elfPath); err == nil {
 		res.ElfBytes = int(st.Size())
+	}
+	if opt.expect != "" {
+		want, err := strconv.ParseUint(opt.expect, 0, 32)
+		if err != nil {
+			return nil, fmt.Errorf("bad -expect value %q: %w", opt.expect, err)
+		}
+		res.HasExpected = true
+		res.Expected = uint32(want)
+		if val != res.Expected {
+			res.Match = false
+		}
 	}
 	if opt.oracle != "" {
 		octx, ocancel := context.WithTimeout(context.Background(), opt.timeout)
@@ -257,6 +285,9 @@ func runCase(opt options, input string) (*caseResult, error) {
 		res.Oracle = oval
 		res.OutputMatch = res.Output == res.OracleOutput
 		res.Match = oval == val && res.OutputMatch
+		if res.HasExpected && val != res.Expected {
+			res.Match = false
+		}
 	}
 	res.DurationMS = float64(time.Since(start).Microseconds()) / 1000.0
 	return res, nil
@@ -283,10 +314,16 @@ func run() int {
 	flag.BoolVar(&opt.keep, "keep", false, "keep intermediate .s/.elf files")
 	flag.DurationVar(&opt.timeout, "timeout", 30*time.Second, "per-case timeout")
 	flag.StringVar(&opt.oracle, "oracle", "", "optional rv32run executable; compare QEMU and oracle return values")
+	flag.StringVar(&opt.helperC, "helper-c", "", "optional companion C helper compiled by the RISC-V cc and linked with the goc assembly (single input only)")
+	flag.StringVar(&opt.expect, "expect", "", "optional expected 32-bit return value (decimal or 0x hex) to assert")
 	flag.Parse()
 	opt.cases = flag.Args()
 	if len(opt.cases) == 0 {
 		fmt.Fprintln(os.Stderr, "rv32qemu: no input C files")
+		return 2
+	}
+	if opt.helperC != "" && len(opt.cases) != 1 {
+		fmt.Fprintln(os.Stderr, "rv32qemu: -helper-c requires exactly one input C file")
 		return 2
 	}
 	opt.goc = resolveDefault(opt.goc, "goc")
@@ -309,12 +346,18 @@ func run() int {
 			status = "mismatch"
 			failed = true
 		}
-		oracle := ""
+		extra := ""
 		if res.HasOracle {
-			oracle = fmt.Sprintf(" oracle=0x%08x out_match=%v match=%v output_bytes=%d", res.Oracle, res.OutputMatch, res.Match, len(res.Output))
+			extra += fmt.Sprintf(" oracle=0x%08x out_match=%v match=%v output_bytes=%d", res.Oracle, res.OutputMatch, res.Match, len(res.Output))
+		}
+		if res.HasExpected {
+			extra += fmt.Sprintf(" expect=0x%08x", res.Expected)
 		}
 		fmt.Printf("qemu: case=%s value=0x%08x status=%s asm=%d elf=%d ms=%.1f%s\n",
-			res.Case, res.Value, status, res.AsmBytes, res.ElfBytes, res.DurationMS, oracle)
+			res.Case, res.Value, status, res.AsmBytes, res.ElfBytes, res.DurationMS, extra)
+		if !res.Match && res.HasExpected && res.Value != res.Expected {
+			fmt.Fprintf(os.Stderr, "rv32qemu: %s return mismatch: qemu=0x%08x expect=0x%08x\n", res.Case, res.Value, res.Expected)
+		}
 		if !res.Match && res.HasOracle {
 			if !res.OutputMatch {
 				fmt.Fprintf(os.Stderr, "rv32qemu: %s output mismatch:\n--- qemu ---\n%s\n--- oracle ---\n%s\n", res.Case, res.Output, res.OracleOutput)

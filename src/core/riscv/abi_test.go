@@ -82,11 +82,11 @@ func TestRV32SignatureLocationsAndDiagnostics(t *testing.T) {
 		t.Fatalf("result locations = %+v", sig.ResultLocations)
 	}
 	if len(sig.Params) != 8 || len(sig.Params[1].Locations) != 2 ||
-		sig.Params[1].Locations[0].Reg != RegA0+2 || sig.Params[1].Locations[1].Reg != RegA0+3 {
-		t.Fatalf("pair param (even-register aligned) = %+v", sig.Params)
+		sig.Params[1].Locations[0].Reg != RegA0+1 || sig.Params[1].Locations[1].Reg != RegA0+2 {
+		t.Fatalf("pair param (consecutive registers) = %+v", sig.Params)
 	}
 	last := sig.Params[7].Locations
-	if len(last) != 1 || last[0].Kind != core.ABILocationStack || last[0].StackOffset != 4 {
+	if len(last) != 1 || last[0].Kind != core.ABILocationStack || last[0].StackOffset != 0 {
 		t.Fatalf("stack param = %+v", last)
 	}
 	if sig.StackBytes != 16 {

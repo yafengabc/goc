@@ -1035,4 +1035,20 @@ func (r *runner) runQEMU() {
 		}
 		return fmt.Sprintf("cases=%d qemu==rv32run", len(cases)), nil
 	})
+	interopMain := filepath.Join(r.root, "tools", "rv32qemu", "testdata", "abi", "main.c")
+	interopHelper := filepath.Join(r.root, "tools", "rv32qemu", "testdata", "abi", "helper.c")
+	if _, err := os.Stat(interopMain); err == nil {
+		r.runCell("qemu:rv32-abi-interop", "rv32", "qemu", "full", func() (string, error) {
+			if out, err := r.exec(filepath.Join(r.root, "tools"), "go", "build", "-o", tool, "./rv32qemu"); err != nil {
+				return out, err
+			}
+			args := []string{"-goc", r.goc, "-cc", cc, "-qemu", qemu,
+				"-helper-c", interopHelper, "-expect", "2801", interopMain}
+			out, err := r.exec(r.root, tool, args...)
+			if err != nil {
+				return out, err
+			}
+			return "goc<->external cc RV32 psABI/varargs interop", nil
+		})
+	}
 }

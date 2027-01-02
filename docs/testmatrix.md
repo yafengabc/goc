@@ -35,6 +35,7 @@ Set-Location ..
 | `abi` | `abi:cross-toolchain` | `src/goc` 的 clang/gcc ABI 互调与 COFF/ELF 互操作测试；缺少外部工具链时由测试自身 skip |
 | `snapshot` | `snapshot:bench` | 编译 `bench/input/*.c` + `bench/toscc/*.c` 共 15 个用例，记录 `.text`/文件/汇编大小与编译耗时；与基线比较大小回退 |
 | `qemu`（可选） | `qemu:rv32-bench` | 用外部 RV32 交叉工具链 + `qemu-system-riscv32` 跑 15 个 bench 用例 + `tools/rv32qemu/testdata/{printf,softfloat}.c`（输出/软浮点返回值对拍，共 17 例），与仓内 `rv32run -host-runtime` 对拍；工具缺失时 skip；不在默认类别列表中 |
+| `qemu`（可选） | `qemu:rv32-abi-interop` | 同一外部工具链下，用 `rv32qemu -helper-c` 将 `tools/rv32qemu/testdata/abi/helper.c` 编译为 gcc 对象并与 goc 生成的 `main.c` 汇编链接，在 QEMU 中验证双向 RV32 ILP32 psABI/varargs/softfloat 互操作（期望返回 2801）；工具缺失时随 `qemu` 跳过 |
 
 默认矩阵为 `x64,rv32` × `off,light,full` × 全部 6 类。Windows 上完整默认矩阵约 7 分钟，主要耗时是 82 个 golden 的编译/执行（本机约 334s）；只跑门禁可先跑 `-categories smoke,snapshot`（约 25s）。
 
