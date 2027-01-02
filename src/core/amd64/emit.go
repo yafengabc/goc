@@ -929,6 +929,31 @@ func (e *asmEmitter) emitAndMask(in *machine.Instr) (bool, error) {
 	return true, nil
 }
 
+// emitAddImmMask8 emits (src + imm8) & 0xff with zero extension. When the
+// destination aliases the source, an in-place byte add is smaller than a
+// 32-bit lea; otherwise the lea form is used to remain three-address.
+func (e *asmEmitter) emitAddImmMask8(in *machine.Instr) error {
+	if len(in.Args) != 2 || in.Args[1].Kind != machine.OpndImm {
+		return fmt.Errorf("x64addimmmask8 malformed")
+	}
+	d, err := e.dstOf(in)
+	if err != nil {
+		return err
+	}
+	ar, err := e.regOf(in.Args[0])
+	if err != nil {
+		return err
+	}
+	imm := int8(in.Args[1].Imm)
+	if d == ar {
+		e.emitf("add %s, %d", reg8Name(d), imm)
+	} else {
+		e.emitf("lea %s, %s", reg32Name(d), regMem(ar, int64(imm)))
+	}
+	e.emitf("movzx %s, %s", reg32Name(d), reg8Name(d))
+	return nil
+}
+
 func (e *asmEmitter) emitImmShift(in *machine.Instr, a machine.Operand, imm int64, mnem string) error {
 	d, err := e.dstOf(in)
 	if err != nil {
@@ -2353,6 +2378,8 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		return e.emitCmpSelect(in)
 	case OpX64MulMem:
 		return e.emitMulMem(in)
+	case OpX64AddImmMask8:
+		return e.emitAddImmMask8(in)
 	case OpX64TailCall:
 		return e.emitTailCall(in)
 	case OpX64CmpJcc:

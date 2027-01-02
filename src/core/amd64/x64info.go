@@ -28,6 +28,8 @@ const (
 	OpX64MulMem
 	// OpX64TailCall jumps to a direct callee, forwarding its return value.
 	OpX64TailCall
+	// OpX64AddImmMask8 computes (src + imm8) & 0xff, zero-extended to 32 bits.
+	OpX64AddImmMask8
 	// OpX64Lea computes an effective address (base + index*scale + disp or
 	// RIP-relative) into a GPR.
 	OpX64Lea
@@ -141,7 +143,7 @@ type X64OpConstraints struct {
 func X64PrivateOps() []machine.Op {
 	return []machine.Op{
 		OpX64CmpJcc, OpX64Cmp, OpX64Jcc, OpX64BitTestBranch, OpX64CmpLoadJcc, OpX64CmpSelect, OpX64MulMem,
-		OpX64TailCall, OpX64Lea, OpX64LeaIdx,
+		OpX64TailCall, OpX64AddImmMask8, OpX64Lea, OpX64LeaIdx,
 		OpX64FAdd, OpX64FSub, OpX64FMul, OpX64FDiv, OpX64FCmp,
 		OpX64FExt, OpX64FTrunc, OpX64IntToFP, OpX64FPToInt, OpX64FConst,
 		OpX64InlineAsm,
@@ -288,6 +290,11 @@ func init() {
 	x64Constraints[OpX64TailCall] = X64OpConstraints{
 		Op: OpX64TailCall, Name: "x64tailcall",
 	}
+	x64Constraints[OpX64AddImmMask8] = X64OpConstraints{
+		Op: OpX64AddImmMask8, Name: "x64addimmmask8",
+		Operands:    []X64OperandConstraint{regConstraint("src"), {Kind: "imm", ImmBits: 8}},
+		ResultClass: X64ClassGPR,
+	}
 	x64Constraints[OpX64CmpJcc] = X64OpConstraints{
 		Op: OpX64CmpJcc, Name: "x64cmpjcc",
 		Operands:   []X64OperandConstraint{gprOrImm("lhs", 32), gprOrImm("rhs", 32)},
@@ -386,6 +393,7 @@ func registerX64PrivateOps(ti *machine.TargetInfo) {
 	ti.Ops.Register(OpX64CmpSelect, machine.OpInfo{Name: "x64cmpsel", NArgs: 4, HasResult: true, Pure: true})
 	ti.Ops.Register(OpX64MulMem, machine.OpInfo{Name: "x64mulmem", NArgs: 2, HasResult: true})
 	ti.Ops.Register(OpX64TailCall, machine.OpInfo{Name: "x64tailcall", NArgs: -1, Terminator: true})
+	ti.Ops.Register(OpX64AddImmMask8, machine.OpInfo{Name: "x64addimmmask8", NArgs: 2, HasResult: true, Pure: true})
 	ti.Ops.Register(OpX64Lea, machine.OpInfo{Name: "x64lea", NArgs: 1, HasResult: true, Pure: true, Movable: true})
 	ti.Ops.Register(OpX64LeaIdx, machine.OpInfo{Name: "x64leaidx", NArgs: 4, HasResult: true, Pure: true, Movable: true})
 	for op, name := range map[machine.Op]string{

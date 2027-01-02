@@ -810,6 +810,47 @@ func TestEmitX64SmallI32ImmediateUses32BitMove(t *testing.T) {
 	}
 }
 
+func TestEmitX64AddImmByteMask(t *testing.T) {
+	newEmitter := func(dst, src int) *asmEmitter {
+		fn := &machine.Function{
+			Name: "f",
+			VRegs: []*machine.VReg{
+				{ID: 0, Class: machine.GPR64, Bits: 32, Signed: true},
+				{ID: 1, Class: machine.GPR64, Bits: 32, Signed: true},
+			},
+		}
+		return &asmEmitter{
+			fn:    fn,
+			color: map[int]int{0: dst, 1: src},
+			abi:   newX64ABI(core.X86_64Windows()),
+			frame: &x64Frame{saveOffsets: map[int]int64{}, allocaOffsets: map[*machine.Instr]int64{}},
+		}
+	}
+	in := &machine.Instr{
+		Op: OpX64AddImmMask8, Dst: 0, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+		Args: []machine.Operand{machine.Reg(1), machine.Imm(11)},
+	}
+	e := newEmitter(RegR8, RegR8)
+	if err := e.emitInstr(in); err != nil {
+		t.Fatal(err)
+	}
+	asm := e.b.String()
+	if !strings.Contains(asm, "add r8b, 11") || !strings.Contains(asm, "movzx r8d, r8b") {
+		t.Fatalf("aliased add/mask did not use byte add:\n%s", asm)
+	}
+	if strings.Contains(asm, "lea ") {
+		t.Fatalf("aliased add/mask should not emit lea:\n%s", asm)
+	}
+	e = newEmitter(RegR9, RegR8)
+	if err := e.emitInstr(in); err != nil {
+		t.Fatal(err)
+	}
+	asm = e.b.String()
+	if !strings.Contains(asm, "lea r9d, [r8+11]") || !strings.Contains(asm, "movzx r9d, r9b") {
+		t.Fatalf("non-aliased add/mask did not use lea form:\n%s", asm)
+	}
+}
+
 func TestEmitX64AndMaskSkipsRedundantSignExtend(t *testing.T) {
 	newEmitter := func() *asmEmitter {
 		fn := &machine.Function{

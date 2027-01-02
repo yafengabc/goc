@@ -20,6 +20,7 @@ func x64TargetOpt(fn *machine.Function) int {
 		changed += x64FoldCompareImm(fn)
 		changed += x64FoldCmpSelect(fn)
 		changed += x64FoldMulImm(fn)
+		changed += x64FoldAddImmMask(fn)
 		changed += x64FoldStoreImm(fn)
 		changed += x64FoldLoadMul(fn)
 		changed += x64FoldLoadCmpBranch(fn)
@@ -207,6 +208,8 @@ func x64UseReadsLow32Only(fn *machine.Function, in *machine.Instr, arg int) bool
 		machine.OpShlImm, machine.OpShrImm, machine.OpSarImm:
 		return arg == 0 && x64InstrResultBits(fn, in) <= 32
 	case OpX64MulMem:
+		return arg == 0 && x64InstrResultBits(fn, in) <= 32
+	case OpX64AddImmMask8:
 		return arg == 0 && x64InstrResultBits(fn, in) <= 32
 	case machine.OpCall, OpX64TailCall:
 		// Scalar <=32-bit call arguments are passed in the low bits of the
@@ -656,7 +659,7 @@ func x64FoldLoadMulBarrier(in *machine.Instr) bool {
 	}
 	if in.Op.IsTargetSpecific() {
 		switch in.Op {
-		case OpX64Lea, OpX64LeaIdx, OpX64CmpSelect, OpX64MulMem:
+		case OpX64Lea, OpX64LeaIdx, OpX64CmpSelect, OpX64MulMem, OpX64AddImmMask8:
 			return false
 		}
 		return true
@@ -899,6 +902,56 @@ func x64FoldMulImm(fn *machine.Function) int {
 		}
 	}
 	x64RemoveInstrs(fn, removed)
+	return changes
+}
+
+// x64FoldAddImmMask fuses the adjacent pattern
+//
+//	v = addimm x, imm8
+//	w = andimm v, 255
+//
+// into OpX64AddImmMask8. The emitter can then use a byte add in place (when
+// dst aliases x) followed by movzx, avoiding the larger 32-bit lea encoding.
+func x64FoldAddImmMask(fn *machine.Function) int {
+	uses, single := x64UseInfo(fn)
+	changes := 0
+	for bi, b := range fn.Blocks {
+		if b == nil || len(b.Instrs) < 2 {
+			continue
+		}
+		out := make([]*machine.Instr, 0, len(b.Instrs))
+		for i := 0; i < len(b.Instrs); {
+			p := b.Instrs[i]
+			if i+1 < len(b.Instrs) && p != nil && p.Op == machine.OpAddImm && p.Dst >= 0 &&
+				len(p.Args) == 2 && p.Args[0].Kind == machine.OpndReg && p.Args[1].Kind == machine.OpndImm {
+				imm := p.Args[1].Imm
+				use, ok := single[p.Dst]
+				if imm >= -128 && imm <= 127 && uses[p.Dst] == 1 && ok && !use.phi &&
+					use.bi == bi && use.ii == i+1 && use.arg == 0 {
+					c := b.Instrs[i+1]
+					if c != nil && c.Op == machine.OpAndImm && c.Dst >= 0 && len(c.Args) == 2 &&
+						c.Args[0].Kind == machine.OpndReg && c.Args[0].Reg == p.Dst &&
+						c.Args[0].Offset == 0 && c.Args[1].Kind == machine.OpndImm && c.Args[1].Imm == 255 {
+						nc := *c
+						nc.Op = OpX64AddImmMask8
+						nc.Args = []machine.Operand{p.Args[0], p.Args[1]}
+						if !nc.Loc.IsValid() {
+							nc.Loc = p.Loc
+						}
+						out = append(out, &nc)
+						changes++
+						i += 2
+						continue
+					}
+				}
+			}
+			if p != nil {
+				out = append(out, p)
+			}
+			i++
+		}
+		b.Instrs = out
+	}
 	return changes
 }
 
