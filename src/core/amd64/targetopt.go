@@ -18,6 +18,7 @@ func x64TargetOpt(fn *machine.Function) int {
 		changed += x64FoldAddressSym(fn)
 		changed += x64FoldLeaIntoMem(fn)
 		changed += x64FoldCompareImm(fn)
+		changed += x64FoldShlAdd(fn)
 		total += changed
 		if changed == 0 {
 			break
@@ -236,6 +237,75 @@ func x64FoldLeaIntoMem(fn *machine.Function) int {
 			}
 			addr.Offset = off
 			use.Args[0] = addr
+			removed[in] = true
+			changes++
+		}
+	}
+	x64RemoveInstrs(fn, removed)
+	return changes
+}
+
+// x64FoldShlAdd folds `scaled = shlimm idx, k` (k 1..3) feeding a single-use
+// `dst = add base, scaled` into the target-private scaled-index LEA
+// `x64leaidx dst, base, idx, 1<<k, 0`. It is legal for both 32- and 64-bit
+// values because the emitter applies the same signed/zero-extension convention
+// as OpAdd; only the low result bits are affected by the shift scale.
+func x64FoldShlAdd(fn *machine.Function) int {
+	uses, single := x64UseInfo(fn)
+	removed := map[*machine.Instr]bool{}
+	changes := 0
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in == nil || in.Op != machine.OpShlImm || in.Dst < 0 || len(in.Args) != 2 {
+				continue
+			}
+			if in.Args[0].Kind != machine.OpndReg || in.Args[1].Kind != machine.OpndImm {
+				continue
+			}
+			k := in.Args[1].Imm
+			if k < 1 || k > 3 {
+				continue
+			}
+			dst := in.Dst
+			if uses[dst] != 1 {
+				continue
+			}
+			site, ok := single[dst]
+			if !ok || site.phi || site.bi < 0 || site.bi >= len(fn.Blocks) {
+				continue
+			}
+			ub := fn.Blocks[site.bi]
+			if ub == nil || site.ii < 0 || site.ii >= len(ub.Instrs) {
+				continue
+			}
+			use := ub.Instrs[site.ii]
+			if use == nil || removed[use] || use.Op != machine.OpAdd || use.Dst < 0 || len(use.Args) != 2 {
+				continue
+			}
+			if site.arg != 0 && site.arg != 1 {
+				continue
+			}
+			scaledArg := use.Args[site.arg]
+			if scaledArg.Kind != machine.OpndReg || scaledArg.Reg != dst || scaledArg.Offset != 0 {
+				continue
+			}
+			base := use.Args[1-site.arg]
+			if base.Kind != machine.OpndReg {
+				continue
+			}
+			disp := base.Offset
+			if !fitsImm32(disp) {
+				continue
+			}
+			base.Offset = 0
+			use.Op = OpX64LeaIdx
+			use.Args = []machine.Operand{
+				base, machine.Reg(in.Args[0].Reg),
+				machine.Imm(int64(1) << uint(k)), machine.Imm(disp),
+			}
 			removed[in] = true
 			changes++
 		}

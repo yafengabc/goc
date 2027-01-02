@@ -21,6 +21,8 @@ const (
 	// OpX64Lea computes an effective address (base + index*scale + disp or
 	// RIP-relative) into a GPR.
 	OpX64Lea
+	// OpX64LeaIdx is a scaled-index LEA: base + index*scale + disp.
+	OpX64LeaIdx
 	// SSE2 scalar floating-point arithmetic (Width/result class select f32/f64).
 	OpX64FAdd
 	OpX64FSub
@@ -128,7 +130,7 @@ type X64OpConstraints struct {
 // X64PrivateOps returns the x64-private opcodes in registration order.
 func X64PrivateOps() []machine.Op {
 	return []machine.Op{
-		OpX64CmpJcc, OpX64Cmp, OpX64Jcc, OpX64Lea,
+		OpX64CmpJcc, OpX64Cmp, OpX64Jcc, OpX64Lea, OpX64LeaIdx,
 		OpX64FAdd, OpX64FSub, OpX64FMul, OpX64FDiv, OpX64FCmp,
 		OpX64FExt, OpX64FTrunc, OpX64IntToFP, OpX64FPToInt, OpX64FConst,
 		OpX64InlineAsm,
@@ -259,6 +261,14 @@ func init() {
 		Operands:     []X64OperandConstraint{{Kind: "addr", RegClass: X64ClassGPR, AddModes: x64LeaModes}},
 		AddressModes: x64LeaModes,
 	}
+	x64Constraints[OpX64LeaIdx] = X64OpConstraints{
+		Op: OpX64LeaIdx, Name: "x64leaidx",
+		Operands: []X64OperandConstraint{
+			regConstraint("base"), regConstraint("index"),
+			{Kind: "imm", ImmBits: 8}, {Kind: "imm", ImmBits: 32},
+		},
+		AddressModes: []X64AddrMode{X64AddrBaseIndexScaleDisp},
+	}
 	xmm := func(name string) X64OperandConstraint {
 		return X64OperandConstraint{Kind: name, RegClass: X64ClassXMM}
 	}
@@ -333,6 +343,7 @@ func registerX64PrivateOps(ti *machine.TargetInfo) {
 	ti.Ops.Register(OpX64Cmp, machine.OpInfo{Name: "x64cmp", NArgs: 2})
 	ti.Ops.Register(OpX64Jcc, machine.OpInfo{Name: "x64jcc", NArgs: 0, Terminator: true})
 	ti.Ops.Register(OpX64Lea, machine.OpInfo{Name: "x64lea", NArgs: 1, HasResult: true, Pure: true, Movable: true})
+	ti.Ops.Register(OpX64LeaIdx, machine.OpInfo{Name: "x64leaidx", NArgs: 4, HasResult: true, Pure: true, Movable: true})
 	for op, name := range map[machine.Op]string{
 		OpX64FAdd: "x64fadd", OpX64FSub: "x64fsub", OpX64FMul: "x64fmul", OpX64FDiv: "x64fdiv",
 	} {

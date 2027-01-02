@@ -404,6 +404,27 @@ func TestEmitX64SharesReturnEpilogue(t *testing.T) {
 	mustContain(t, asm, "add rsp,", "jmp ")
 }
 
+func TestEmitX64FoldsScaledIndexAddress(t *testing.T) {
+	m := core.NewModule("sib", core.X86_64Windows())
+	g := m.NewGlobal("g", core.ArrayOf(core.I32, 16), 4)
+	fn, err := m.NewFunction("f", core.FuncOf(core.I32, []*core.Type{core.I32}, false), []string{"i"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	base := b.GlobalAddr(g)
+	ptr := b.GEP(base, b.ConstInt(0, core.I32), fn.Params[0])
+	b.Ret(b.Load(ptr, 4, false))
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	asm := emitX64(t, m)
+	mustContain(t, asm, "*4]")
+	if strings.Contains(asm, "shl ") {
+		t.Fatalf("scaled index was not folded into LEA:\n%s", asm)
+	}
+}
+
 func TestEmitX64UsesLeaForAddImmediate(t *testing.T) {
 	m := core.NewModule("leaaddimm", core.X86_64Windows())
 	fn, err := m.NewFunction("inc", core.FuncOf(core.I64, []*core.Type{core.I64}, false), []string{"x"})

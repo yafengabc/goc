@@ -525,6 +525,58 @@ func (e *asmEmitter) emitBinary(in *machine.Instr, a, b machine.Operand, mnem st
 	return nil
 }
 
+// emitLeaIdx emits the scaled-index LEA selected by target lowering:
+// dst = base + index*scale + disp (scale 1/2/4/8, disp imm32).
+func (e *asmEmitter) emitLeaIdx(in *machine.Instr) error {
+	if len(in.Args) != 4 {
+		return fmt.Errorf("x64leaidx needs 4 operands")
+	}
+	base, err := e.regOf(in.Args[0])
+	if err != nil {
+		return err
+	}
+	index, err := e.regOf(in.Args[1])
+	if err != nil {
+		return err
+	}
+	if in.Args[2].Kind != machine.OpndImm || in.Args[3].Kind != machine.OpndImm {
+		return fmt.Errorf("x64leaidx scale/disp must be immediates")
+	}
+	scale := in.Args[2].Imm
+	if scale != 1 && scale != 2 && scale != 4 && scale != 8 {
+		return fmt.Errorf("x64leaidx bad scale %d", scale)
+	}
+	disp := in.Args[3].Imm
+	if !fitsImm32(disp) {
+		return fmt.Errorf("x64leaidx displacement %d does not fit imm32", disp)
+	}
+	if index == RegRSP {
+		return fmt.Errorf("x64leaidx cannot use rsp as an index register")
+	}
+	mem := fmt.Sprintf("[%s+%s", regName(base), regName(index))
+	if scale != 1 {
+		mem += fmt.Sprintf("*%d", scale)
+	}
+	if disp != 0 {
+		mem += fmt.Sprintf("%+d", disp)
+	}
+	mem += "]"
+	d, err := e.dstOf(in)
+	if err != nil {
+		return err
+	}
+	bits, signed := e.dstWidthSigned(in)
+	if bits <= 32 {
+		e.emitf("lea %s, %s", reg32Name(d), mem)
+		if signed {
+			e.emitf("movsxd %s, %s", regName(d), reg32Name(d))
+		}
+		return nil
+	}
+	e.emitf("lea %s, %s", regName(d), mem)
+	return nil
+}
+
 // emitAddLea selects x64 LEA for a three-address integer/pointer add. LEA
 // computes dst = a + b without requiring a two-address copy and without
 // touching EFLAGS (the MIR does not read flags from OpAdd). Returns false when
@@ -1783,6 +1835,8 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		}
 		e.emitf("lea %s, %s", regName(d), mem)
 		return nil
+	case OpX64LeaIdx:
+		return e.emitLeaIdx(in)
 	case OpX64FConst:
 		return e.emitFConst(in)
 	case OpX64FAdd, OpX64FSub, OpX64FMul, OpX64FDiv:
