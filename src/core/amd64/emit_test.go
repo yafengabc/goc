@@ -423,6 +423,40 @@ func TestEmitX64BranchlessSelect(t *testing.T) {
 	}
 }
 
+func TestEmitX64CmpSelectReusesImmediate(t *testing.T) {
+	fn := &machine.Function{
+		Name: "f",
+		VRegs: []*machine.VReg{
+			{ID: 0, Class: machine.GPR64, Bits: 32, Signed: true},
+			{ID: 1, Class: machine.GPR64, Bits: 32, Signed: true},
+		},
+	}
+	e := &asmEmitter{
+		fn:    fn,
+		color: map[int]int{0: RegRDX, 1: RegR8},
+		abi:   newX64ABI(core.X86_64Windows()),
+		frame: &x64Frame{saveOffsets: map[int]int64{}, allocaOffsets: map[*machine.Instr]int64{}},
+	}
+	in := &machine.Instr{
+		Op: OpX64CmpSelect, Dst: 0, Cond: machine.CondGt, Width: 32,
+		Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+		Args: []machine.Operand{
+			machine.Reg(1), machine.Imm(512), machine.Imm(512), machine.Reg(1),
+		},
+	}
+	if err := e.emitInstr(in); err != nil {
+		t.Fatal(err)
+	}
+	asm := e.b.String()
+	mustContain(t, asm, "mov edx, 512", "cmp r8d, edx", "cmovle rdx, r8")
+	if strings.Contains(asm, "cmp r8d, 512") {
+		t.Fatalf("compare did not reuse materialized immediate:\n%s", asm)
+	}
+	if strings.Index(asm, "mov edx, 512") > strings.Index(asm, "cmp r8d, edx") {
+		t.Fatalf("immediate load must precede cmp using dst:\n%s", asm)
+	}
+}
+
 func TestEmitX64FoldsLoadMultiplyIntoMemoryOperand(t *testing.T) {
 	m := core.NewModule("loadmul", core.X86_64Windows())
 	fn, err := m.NewFunction("f", core.FuncOf(core.I32, []*core.Type{core.PtrTo(core.I32), core.I32}, false), []string{"p", "i"})

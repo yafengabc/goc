@@ -1645,9 +1645,6 @@ func (e *asmEmitter) emitCmpSelect(in *machine.Instr) error {
 		return fmt.Errorf("x64cmpsel needs 4 operands")
 	}
 	ci := &machine.Instr{Op: machine.OpCmp, Cond: in.Cond, Width: in.Width, Args: in.Args[:2]}
-	if err := e.emitCompareOperands(ci); err != nil {
-		return err
-	}
 	cc, ok := condCC[in.Cond]
 	if !ok {
 		return fmt.Errorf("unsupported condition %s", in.Cond)
@@ -1659,6 +1656,7 @@ func (e *asmEmitter) emitCmpSelect(in *machine.Instr) error {
 	if d == scratch0 || d == scratch1 {
 		return fmt.Errorf("x64cmpsel destination cannot be a scratch register")
 	}
+	emitCmp := func() error { return e.emitCompareOperands(ci) }
 	trueOp, falseOp := in.Args[2], in.Args[3]
 	// If one arm is already a register distinct from dst, use it directly as
 	// the cmov source and materialize only the other arm into dst. If the
@@ -1666,6 +1664,9 @@ func (e *asmEmitter) emitCmpSelect(in *machine.Instr) error {
 	// with the true arm.
 	if trueOp.Kind == machine.OpndReg || trueOp.Kind == machine.OpndPhys {
 		if tr, err := e.regOf(trueOp); err == nil && tr != d && tr != scratch0 && tr != scratch1 {
+			if err := emitCmp(); err != nil {
+				return err
+			}
 			if err := e.emitLoadOperandClass(d, falseOp); err != nil {
 				return err
 			}
@@ -1676,8 +1677,36 @@ func (e *asmEmitter) emitCmpSelect(in *machine.Instr) error {
 	}
 	if falseOp.Kind == machine.OpndReg || falseOp.Kind == machine.OpndPhys {
 		if fr, err := e.regOf(falseOp); err == nil && fr != d && fr != scratch0 && fr != scratch1 {
-			if err := e.emitLoadOperandClass(d, trueOp); err != nil {
-				return err
+			// When the true arm materialized into dst is the same immediate
+			// as the compare RHS, load it first and use dst as the compare
+			// register: cmp reg,reg is shorter than cmp reg,imm32. Loading
+			// d before the compare is safe only when d does not alias lhs.
+			reuseImm := false
+			if trueOp.Kind == machine.OpndImm && ci.Args[1].Kind == machine.OpndImm &&
+				ci.Args[1].Imm == trueOp.Imm && trueOp.Imm != 0 && fitsImm32(trueOp.Imm) {
+				reuseImm = true
+				if lhs := ci.Args[0]; lhs.Kind == machine.OpndReg || lhs.Kind == machine.OpndPhys {
+					if lr, err := e.regOf(lhs); err != nil || lr == d {
+						reuseImm = false
+					}
+				}
+			}
+			if reuseImm {
+				if err := e.emitLoadOperandClass(d, trueOp); err != nil {
+					return err
+				}
+				ci2 := *ci
+				ci2.Args = []machine.Operand{ci.Args[0], machine.Phys(d)}
+				if err := e.emitCompareOperands(&ci2); err != nil {
+					return err
+				}
+			} else {
+				if err := emitCmp(); err != nil {
+					return err
+				}
+				if err := e.emitLoadOperandClass(d, trueOp); err != nil {
+					return err
+				}
 			}
 			inv, ok := x64InvertCond(in.Cond)
 			if !ok {
@@ -1688,6 +1717,9 @@ func (e *asmEmitter) emitCmpSelect(in *machine.Instr) error {
 			e.emitf("%s %s, %s", cmov, regName(d), regName(fr))
 			return nil
 		}
+	}
+	if err := emitCmp(); err != nil {
+		return err
 	}
 	if err := e.emitLoadOperandClass(scratch0, trueOp); err != nil {
 		return err
