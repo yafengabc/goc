@@ -303,6 +303,43 @@ func TestMachineRegAllocSharedClassFile(t *testing.T) {
 	}
 }
 
+func TestMachineRegAllocForcedSpillNoAllowedColor(t *testing.T) {
+	m := NewModule("ra-force-spill", "test")
+	m.Info = NewTargetInfo("test", 64, 64)
+	ext := &Function{Name: "ext", Entry: -1, External: true, RetBits: 0}
+	fn := &Function{Name: "f", Entry: 0, RetBits: 64,
+		ParamBits: []int{64}, ParamPtr: []bool{false}}
+	m.Functions = append(m.Functions, ext, fn)
+	f := fn.NewVReg(FPR64, 64, false, false, "x")
+	fn.Params = []int{f.ID}
+	blk := fn.NewBlock("entry")
+	blk.Instrs = []*Instr{
+		{Op: OpCall, Dst: -1, Callee: "ext", Target: -1, True: -1, False: -1, Default: -1},
+		{Op: OpRet, Dst: -1, Args: []Operand{Reg(f.ID)}},
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	spec := RegAllocSpec{
+		Class:       FPR64,
+		Palette:     []int{16, 17},
+		CallClobber: map[int]bool{16: true, 17: true},
+	}
+	res, err := AllocateRegisters(fn, spec)
+	if err != nil {
+		t.Fatalf("forced spill alloc: %v", err)
+	}
+	if res.Spills == 0 {
+		t.Fatalf("expected spill for call-live FPR with all registers clobbered: %+v", res)
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify after forced spill: %v\n%s", err, fn)
+	}
+	if err := VerifyRA(fn, res, spec); err != nil {
+		t.Fatalf("VerifyRA after forced spill: %v", err)
+	}
+}
+
 func TestMachineRegAllocSpillWidth64(t *testing.T) {
 	m := NewModule("ra-spill64", "test")
 	m.Info = NewTargetInfo("test", 64, 64)

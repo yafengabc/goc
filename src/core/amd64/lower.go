@@ -84,15 +84,16 @@ func LowerModuleWithOptions(m *core.Module, opts LowerOptions) (*machine.Module,
 }
 
 type lowerer struct {
-	fn       *core.Function
-	ti       *core.TargetInfo
-	tl       core.TargetLowering
-	mir      *machine.Function
-	vreg     map[*core.Value]int
-	blockIdx map[*core.Block]int
-	cur      *machine.Block
-	curLine  int
-	prelude  []*machine.Instr
+	fn          *core.Function
+	ti          *core.TargetInfo
+	tl          core.TargetLowering
+	mir         *machine.Function
+	vreg        map[*core.Value]int
+	blockIdx    map[*core.Block]int
+	cur         *machine.Block
+	curLine     int
+	prelude     []*machine.Instr
+	floatConsts map[*core.Value]int
 }
 
 func lowerFunction(fn *core.Function, tl core.TargetLowering) (*machine.Function, error) {
@@ -114,8 +115,9 @@ func lowerFunction(fn *core.Function, tl core.TargetLowering) (*machine.Function
 			RetBits: retBits, RetPtr: retPtr,
 			Loc: machine.SourceLoc{Line: fn.Line},
 		},
-		vreg:     map[*core.Value]int{},
-		blockIdx: map[*core.Block]int{},
+		vreg:        map[*core.Value]int{},
+		blockIdx:    map[*core.Block]int{},
+		floatConsts: map[*core.Value]int{},
 	}
 	for i, p := range fn.Params {
 		if i >= len(sig.Params) {
@@ -174,6 +176,45 @@ func lowerFunction(fn *core.Function, tl core.TargetLowering) (*machine.Function
 		}
 		l.prelude = append(l.prelude, in)
 	}
+	// Floating-point phi incoming constants need a register definition that
+	// dominates all predecessor edges. Materialize them once in the entry
+	// prelude instead of emitting x64fconst while lowering the phi block
+	// (which would place a non-phi instruction before the phi).
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in == nil || in.Op != core.OpPhi {
+				continue
+			}
+			for _, inc := range in.Incoming {
+				v := inc.Value
+				if v == nil || v.Kind != core.VConstFloat {
+					continue
+				}
+				if _, ok := l.floatConsts[v]; ok {
+					continue
+				}
+				cls := regClassForType(v.Type)
+				width := 64
+				var raw uint64
+				if v.Type != nil && v.Type.IsFloat() && v.Type.Bits == 32 {
+					width = 32
+					raw = uint64(math.Float32bits(float32(v.Float)))
+				} else {
+					raw = math.Float64bits(v.Float)
+				}
+				r := l.mir.NewVReg(cls, width, false, false, "")
+				fi := newInstr(OpX64FConst)
+				fi.Dst = r.ID
+				fi.Width = width
+				fi.Args = []machine.Operand{machine.Imm(int64(raw))}
+				l.floatConsts[v] = r.ID
+				l.prelude = append(l.prelude, fi)
+			}
+		}
+	}
 	for _, b := range fn.Blocks {
 		if b == nil {
 			continue
@@ -211,6 +252,9 @@ func (l *lowerer) operand(v *core.Value) (machine.Operand, error) {
 	case core.VConstNull:
 		return machine.Imm(0), nil
 	case core.VConstFloat:
+		if id, ok := l.floatConsts[v]; ok {
+			return machine.Reg(id), nil
+		}
 		cls := regClassForType(v.Type)
 		width := 64
 		var raw uint64

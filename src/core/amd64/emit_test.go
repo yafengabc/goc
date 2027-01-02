@@ -381,26 +381,54 @@ func TestEmitX64Casts(t *testing.T) {
 	mustContain(t, asm, "movsxd", "ret")
 }
 
-func TestEmitX64RejectsSysVVariadic(t *testing.T) {
-	// SysV64 va_list uses gp_offset/fp_offset/overflow/reg-save fields rather
-	// than Win64's flat home area, which is not emitted yet.
-	vm := core.NewModule("varreject", core.X86_64Linux())
-	vfn, err := vm.NewFunction("v", core.FuncOf(core.I64, nil, true), nil)
+func TestEmitX64SysVVariadic(t *testing.T) {
+	// SysV64 variadic functions save GP/SSE argument registers into a frame
+	// register-save area, initialize a 24-byte va_list struct with the fixed
+	// parameter offsets, and pass the vector-register count in AL at calls.
+	vm := core.NewModule("varsysv", core.X86_64Linux())
+	vfn, err := vm.NewFunction("v", core.FuncOf(core.I64, []*core.Type{core.I32, core.F64}, true), []string{"n", "d"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	vb := core.NewBuilder(vfn)
-	vb.Ret(vb.ConstInt(0, core.I64))
+	p := vb.VaStart()
+	if p == nil {
+		t.Fatalf("va_start: %v", vb.Err())
+	}
+	vb.Ret(vb.PtrToInt(p, core.I64))
+	ext, err := vm.NewDeclaration("ext", core.FuncOf(core.I64, []*core.Type{core.I32}, true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cv, err := vm.NewFunction("caller", core.FuncOf(core.I64, nil, false), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cb := core.NewBuilder(cv)
+	cb.Ret(cb.Call(ext, cb.ConstInt(0, core.I32), cb.ConstFloat(1.5, core.F64)))
 	if err := vm.Verify(); err != nil {
 		t.Fatal(err)
 	}
-	vmir, err := LowerModule(vm)
+	mir, err := LowerModule(vm)
 	if err != nil {
 		t.Fatalf("lower variadic: %v", err)
 	}
-	if _, err := EmitModule(vmir); err == nil || !strings.Contains(err.Error(), "SysV64") {
-		t.Fatalf("expected explicit SysV64 variadic rejection, got %v", err)
+	att, err := EmitModuleWithOptions(mir, EmitOptions{Verify: machine.VerifyFull, Syntax: SyntaxATT})
+	if err != nil {
+		t.Fatalf("emit AT&T: %v", err)
 	}
+	mustContain(t, att, "movzbl %al, %r10d", "testl %r10d, %r10d", "movq %rdi,", "movdqu %xmm0,",
+		"movl $8,", "movl $64,", "leaq", "movl $1, %eax", "call ext")
+	mir2, err := LowerModule(vm)
+	if err != nil {
+		t.Fatalf("lower variadic intel: %v", err)
+	}
+	intel, err := EmitModuleWithOptions(mir2, EmitOptions{Verify: machine.VerifyFull, Syntax: SyntaxIntel})
+	if err != nil {
+		t.Fatalf("emit Intel: %v", err)
+	}
+	mustContain(t, intel, "movzx r10d, al", "test r10d, r10d", "movdqu [rsp+", "mov dword [",
+		"mov eax, 1", "call ext")
 }
 
 func TestEmitX64UnsupportedOpIsExplicit(t *testing.T) {

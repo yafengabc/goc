@@ -17,11 +17,14 @@ import (
 // "sub rsp, size" (at entry rsp is 8 mod 16 because call pushed the return
 // address, so size is forced to 8 mod 16 whenever any frame is needed).
 type x64Frame struct {
-	size          int64
-	outgoing      int64
-	savedRegs     []int
-	saveOffsets   map[int]int64
-	allocaOffsets map[*machine.Instr]int64
+	size            int64
+	outgoing        int64
+	savedRegs       []int
+	saveOffsets     map[int]int64
+	allocaOffsets   map[*machine.Instr]int64
+	vaStructOffsets map[*machine.Instr]int64
+	hasVaSave       bool
+	vaSaveOffset    int64
 }
 
 func alignUp(v, a int64) int64 {
@@ -38,9 +41,14 @@ func layoutFrame(fn *machine.Function, color map[int]int, abi core.TargetABI) (*
 	if fn == nil {
 		return nil, fmt.Errorf("nil function")
 	}
-	fr := &x64Frame{saveOffsets: map[int]int64{}, allocaOffsets: map[*machine.Instr]int64{}}
+	fr := &x64Frame{
+		saveOffsets:     map[int]int64{},
+		allocaOffsets:   map[*machine.Instr]int64{},
+		vaStructOffsets: map[*machine.Instr]int64{},
+	}
 	shadow := abi.ShadowBytes()
 	hasCall := false
+	var vaStarts []*machine.Instr
 	for _, b := range fn.Blocks {
 		if b == nil {
 			continue
@@ -50,6 +58,10 @@ func layoutFrame(fn *machine.Function, color map[int]int, abi core.TargetABI) (*
 				continue
 			}
 			switch in.Op {
+			case machine.OpVaStart:
+				if abi.FloatArgRegsIndependent() {
+					vaStarts = append(vaStarts, in)
+				}
 			case machine.OpAlloca:
 				if in.Slot < 0 || in.Slot >= len(fn.Slots) {
 					s := fn.NewStackSlot(in.Size, in.Align)
@@ -147,6 +159,21 @@ func layoutFrame(fn *machine.Function, color map[int]int, abi core.TargetABI) (*
 		cursor = alignUp(cursor, 8)
 		fr.saveOffsets[r] = cursor
 		cursor += 8
+	}
+	// SysV64 varargs: each OpVaStart gets a private 24-byte va_list struct
+	// (gp_offset, fp_offset, overflow_arg_area, reg_save_area), and the
+	// function gets a 176-byte register save area (6 GP slots + 8 16-byte XMM
+	// slots) filled by the prologue.
+	if len(vaStarts) > 0 {
+		for _, in := range vaStarts {
+			cursor = alignUp(cursor, 8)
+			fr.vaStructOffsets[in] = cursor
+			cursor += 24
+		}
+		cursor = alignUp(cursor, 16)
+		fr.hasVaSave = true
+		fr.vaSaveOffset = cursor
+		cursor += 176
 	}
 	if cursor == 0 && !hasCall {
 		fr.size = 0
@@ -281,6 +308,21 @@ func verifyFrame(fn *machine.Function, fr *x64Frame) error {
 	}
 	if len(fr.saveOffsets) != len(fr.savedRegs) {
 		return fmt.Errorf("frame has %d save offsets for %d saved registers", len(fr.saveOffsets), len(fr.savedRegs))
+	}
+	for in, off := range fr.vaStructOffsets {
+		if in == nil || in.Op != machine.OpVaStart {
+			return fmt.Errorf("frame has va_list struct offset for non-va_start instruction")
+		}
+		if off < 0 || off%8 != 0 || off+24 > fr.size {
+			return fmt.Errorf("va_start struct offset %d out of frame size %d", off, fr.size)
+		}
+		occupied = append(occupied, interval{off, off + 24, "va_list struct"})
+	}
+	if fr.hasVaSave {
+		if fr.vaSaveOffset < 0 || fr.vaSaveOffset%16 != 0 || fr.vaSaveOffset+176 > fr.size {
+			return fmt.Errorf("va register save area offset %d out of frame size %d", fr.vaSaveOffset, fr.size)
+		}
+		occupied = append(occupied, interval{fr.vaSaveOffset, fr.vaSaveOffset + 176, "va register save area"})
 	}
 	for i, s := range fn.Slots {
 		if s == nil {

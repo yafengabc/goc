@@ -2272,6 +2272,22 @@ func (fg *funcGen) evalVaEnd(x *frontend.Call) (*core.Value, *frontend.Type, err
 	return fg.b.ConstInt(0, core.I32), frontend.IntType(), nil
 }
 
+// isSysV64VA reports whether the target uses the System V AMD64 va_list
+// layout (a 24-byte struct holding gp_offset/fp_offset/overflow_arg_area/
+// reg_save_area). Windows x64 and 32-bit targets keep the flat cursor form.
+func (fg *funcGen) isSysV64VA() bool {
+	ti := fg.cg.ti
+	return ti != nil && ti.PointerBits == 64 && ti.Name == "x86_64-linux"
+}
+
+func (fg *funcGen) vaFieldPtr(base *core.Value, off int64, typ *core.Type) *core.Value {
+	ip := fg.b.PtrToInt(base, core.I64)
+	if off != 0 {
+		ip = fg.b.Add(ip, fg.b.ConstInt(off, core.I64))
+	}
+	return fg.b.IntToPtr(ip, core.PtrTo(typ))
+}
+
 func (fg *funcGen) evalVaCopy(x *frontend.Call) (*core.Value, *frontend.Type, error) {
 	if len(x.Args) < 2 {
 		return nil, nil, fmt.Errorf("va_copy requires destination and source va_list arguments")
@@ -2289,6 +2305,26 @@ func (fg *funcGen) evalVaCopy(x *frontend.Call) (*core.Value, *frontend.Type, er
 	dstAddr, err := fg.vaListAddr(x.Args[0], "va_copy")
 	if err != nil {
 		return nil, nil, err
+	}
+	if fg.isSysV64VA() {
+		// SysV va_list values are pointers to a 24-byte state struct. Copy the
+		// three 8-byte words into fresh storage so the two cursors never alias.
+		raw := fg.b.Alloca(core.ArrayOf(core.I8, 24), 8)
+		dstPtr := fg.b.BitCast(raw, core.PtrTo(core.I8))
+		if src == nil || raw == nil || dstPtr == nil {
+			return nil, nil, fg.b.Err()
+		}
+		for _, off := range []int64{0, 8, 16} {
+			sp := fg.b.BitCast(fg.b.GEP(src, fg.b.ConstInt(off, core.I64)), core.PtrTo(core.I64))
+			dp := fg.b.BitCast(fg.b.GEP(dstPtr, fg.b.ConstInt(off, core.I64)), core.PtrTo(core.I64))
+			word := fg.b.Load(sp, 0, false)
+			if word == nil {
+				return nil, nil, fg.b.Err()
+			}
+			fg.b.Store(dp, word, 0, false)
+		}
+		fg.b.Store(dstAddr, dstPtr, 0, false)
+		return fg.b.ConstInt(0, core.I32), frontend.IntType(), nil
 	}
 	dstCt, err := fg.cg.convertType(frontend.PtrType(frontend.CharType()))
 	if err != nil {
@@ -2413,6 +2449,99 @@ func (fg *funcGen) evalVaArg32(apAddr, cursor *core.Value, ct *core.Type, ft *fr
 	return val, ft, nil
 }
 
+// evalVaArgSysV implements SysV64 va_arg over the standard 24-byte va_list
+// state: gp_offset selects the next GP register save slot (<48), fp_offset the
+// next SSE slot (<176), and overflow_arg_area the stack arguments after named
+// parameters. Values fetched from the overflow area advance by one 8-byte slot.
+func (fg *funcGen) evalVaArgSysV(state *core.Value, ct *core.Type, ft *frontend.Type) (*core.Value, *frontend.Type, error) {
+	if isAggregateFrontendType(ft) {
+		return nil, nil, fmt.Errorf("va_arg of aggregate type %s is not implemented on SysV64", typeName(ft))
+	}
+	ptrT := core.PtrTo(core.I8)
+	loadField := func(off int64, typ *core.Type) *core.Value {
+		return fg.b.Load(fg.vaFieldPtr(state, off, typ), 0, false)
+	}
+	overflowPtr := loadField(8, ptrT)
+	regSavePtr := loadField(16, ptrT)
+	if overflowPtr == nil || regSavePtr == nil {
+		return nil, nil, fg.b.Err()
+	}
+	overflowI := fg.b.PtrToInt(overflowPtr, core.I64)
+	regSaveI := fg.b.PtrToInt(regSavePtr, core.I64)
+	nextOverflow := func(ok *core.Value) *core.Value {
+		add := fg.b.Add(overflowI, fg.b.ConstInt(8, core.I64))
+		return fg.b.Select(ok, overflowI, add)
+	}
+	storeState := func(fieldOff int64, typ *core.Type, val *core.Value) {
+		if val != nil {
+			fg.b.Store(fg.vaFieldPtr(state, fieldOff, typ), val, 0, false)
+		}
+	}
+
+	if ct.IsFloat() && (ct.Bits == 32 || ct.Bits == 64) {
+		fp := loadField(4, core.I32)
+		if fp == nil {
+			return nil, nil, fg.b.Err()
+		}
+		ok := fg.b.ICmp(core.CmpUlt, fp, fg.b.ConstInt(176, core.I32))
+		regAddr := fg.b.Add(regSaveI, fg.b.ZExt(fp, core.I64))
+		slot := fg.b.Select(ok, regAddr, overflowI)
+		slotPtr := fg.b.IntToPtr(slot, core.PtrTo(ct))
+		val := fg.b.Load(slotPtr, 0, false)
+		nextFp := fg.b.Add(fp, fg.b.ConstInt(16, core.I32))
+		newFp := fg.b.Select(ok, nextFp, fp)
+		newOverflow := nextOverflow(ok)
+		if val == nil || newFp == nil || newOverflow == nil || ok == nil {
+			return nil, nil, fg.b.Err()
+		}
+		storeState(4, core.I32, newFp)
+		storeState(8, ptrT, fg.b.IntToPtr(newOverflow, ptrT))
+		return val, ft, nil
+	}
+
+	gp := loadField(0, core.I32)
+	if gp == nil {
+		return nil, nil, fg.b.Err()
+	}
+	ok := fg.b.ICmp(core.CmpUlt, gp, fg.b.ConstInt(48, core.I32))
+	regAddr := fg.b.Add(regSaveI, fg.b.ZExt(gp, core.I64))
+	slot := fg.b.Select(ok, regAddr, overflowI)
+	slotPtr := fg.b.IntToPtr(slot, core.PtrTo(core.I64))
+	raw := fg.b.Load(slotPtr, 0, false)
+	nextGp := fg.b.Add(gp, fg.b.ConstInt(8, core.I32))
+	newGp := fg.b.Select(ok, nextGp, gp)
+	newOverflow := nextOverflow(ok)
+	if raw == nil || newGp == nil || newOverflow == nil || ok == nil {
+		return nil, nil, fg.b.Err()
+	}
+	storeState(0, core.I32, newGp)
+	storeState(8, ptrT, fg.b.IntToPtr(newOverflow, ptrT))
+
+	var val *core.Value
+	switch {
+	case ct.IsPtr():
+		val = fg.b.IntToPtr(raw, ct)
+	case ct.IsInt():
+		if ct.Bits == 64 {
+			if raw.Type.Equal(ct) {
+				val = raw
+			} else {
+				val = fg.b.BitCast(raw, ct)
+			}
+		} else if ct.Bits < 64 {
+			val = fg.b.Trunc(raw, ct)
+		} else {
+			return nil, nil, fmt.Errorf("va_arg of core type %s is not implemented on SysV64", ct)
+		}
+	default:
+		return nil, nil, fmt.Errorf("va_arg of core type %s is not implemented on SysV64", ct)
+	}
+	if val == nil {
+		return nil, nil, fg.b.Err()
+	}
+	return val, ft, nil
+}
+
 // evalVaArg lowers va_arg(ap, T) using the flat 8-byte argument-slot cursor:
 // load the cursor from the va_list lvalue, read one 8-byte slot, advance the
 // cursor by 8, store it back, and reinterpret the raw bits as T.
@@ -2434,6 +2563,9 @@ func (fg *funcGen) evalVaArg(x *frontend.VaArgExpr) (*core.Value, *frontend.Type
 	cursor := fg.b.Load(apAddr, 0, false)
 	if cursor == nil {
 		return nil, nil, fg.b.Err()
+	}
+	if fg.isSysV64VA() {
+		return fg.evalVaArgSysV(cursor, ct, x.Typ)
 	}
 	if fg.cg.ti != nil && fg.cg.ti.PointerBits == 32 {
 		return fg.evalVaArg32(apAddr, cursor, ct, x.Typ)

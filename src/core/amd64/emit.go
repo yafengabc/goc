@@ -106,8 +106,8 @@ func x64Sym(s string) string {
 }
 
 // checkEmitFunctionSupported rejects functions outside the scalar GPR/XMM
-// subset. Win64 variadic functions are handled via the caller shadow-space
-// home area; SysV variadic definitions are rejected separately.
+// subset. Variadic functions are handled via Win64's caller shadow-space home
+// area or SysV64's register save area + standard va_list structure.
 func checkEmitFunctionSupported(fn *machine.Function) error {
 	if fn == nil {
 		return nil
@@ -185,9 +185,6 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 		}
 		if err := checkEmitFunctionSupported(fn); err != nil {
 			return "", fmt.Errorf("x64 emit @%s: %w", fn.Name, err)
-		}
-		if fn.Variadic && abi.FloatArgRegsIndependent() {
-			return "", fmt.Errorf("x64 emit @%s: variadic functions are not supported on SysV64 yet", fn.Name)
 		}
 		res, err := machine.AllocateRegistersForClasses(fn, x64AllocSpecs(layout))
 		if err != nil {
@@ -440,6 +437,12 @@ func (e *asmEmitter) emitImmBin(in *machine.Instr, a machine.Operand, imm int64,
 }
 
 func (e *asmEmitter) emitPrologue(fn *machine.Function, paramColors []int) error {
+	// SysV64 variadic functions receive the number of vector registers used in
+	// AL. Preserve it in the reserved scratch register before the stack probe
+	// (which uses RAX) or parameter moves can clobber it.
+	if e.frame.hasVaSave {
+		e.emitf("movzx %s, %s", reg32Name(scratch1), reg8Name(RegRAX))
+	}
 	// Large frames must touch each new stack page in order so the OS moves
 	// the guard page; a single `sub rsp, N` followed by a write near rsp can
 	// fault past an uncommitted page on Windows. Frames below one page need no
@@ -456,7 +459,73 @@ func (e *asmEmitter) emitPrologue(fn *machine.Function, paramColors []int) error
 			e.emitf("mov [%s+%d], %s", regName(RegRSP), e.frame.saveOffsets[r], regName(r))
 		}
 	}
+	if e.frame.hasVaSave {
+		e.emitVaSavePrologue()
+	}
 	return e.emitParams(fn, paramColors)
+}
+
+// emitVaSavePrologue fills the SysV64 variadic register save area with the
+// incoming GP argument registers and (when AL != 0) the eight SSE argument
+// registers. It runs before parameter moves so the ABI registers still hold
+// their incoming values.
+func (e *asmEmitter) emitVaSavePrologue() {
+	base := e.frame.vaSaveOffset
+	for i, r := range e.abi.IntArgRegs() {
+		e.emitf("mov [%s+%d], %s", regName(RegRSP), base+int64(i)*8, regName(r))
+	}
+	skip := e.newLabel("vaskip")
+	e.emitf("test %s, %s", reg32Name(scratch1), reg32Name(scratch1))
+	e.emitf("jz %s", skip)
+	for i, r := range e.abi.FloatArgRegs() {
+		e.emitf("movdqu [%s+%d], %s", regName(RegRSP), base+48+int64(i)*16, xmmName(r))
+	}
+	fmt.Fprintf(&e.b, "%s:\n", skip)
+}
+
+// emitSysVVaStart initializes the private 24-byte SysV64 va_list structure
+// (gp_offset, fp_offset, overflow_arg_area, reg_save_area) and returns its
+// address in dst. The named argument positions determine the initial register
+// offsets and where the overflow (stack) area begins.
+func (e *asmEmitter) emitSysVVaStart(in *machine.Instr, dst int) error {
+	structOff, ok := e.frame.vaStructOffsets[in]
+	if !ok || !e.frame.hasVaSave {
+		return fmt.Errorf("SysV64 va_start has no frame storage")
+	}
+	n := int(in.Size)
+	if n < 0 || n > len(e.fn.Params) {
+		return fmt.Errorf("SysV64 va_start fixed parameter count %d out of range (%d)", n, len(e.fn.Params))
+	}
+	infos := make([]x64ArgInfo, n)
+	for i := 0; i < n; i++ {
+		cls, bits := e.vregClass(e.fn.Params[i])
+		infos[i] = x64ArgInfo{class: cls, bits: bits}
+	}
+	locs, stackOff := x64LayoutArgs(e.abi, infos)
+	gpRegs, fpRegs := 0, 0
+	for _, loc := range locs {
+		if loc.onStack {
+			continue
+		}
+		if loc.isFloat() {
+			if loc.reg >= RegXMM0 {
+				fpRegs++
+			}
+		} else {
+			gpRegs++
+		}
+	}
+	gpOffset := int64(gpRegs) * 8
+	fpOffset := int64(48 + fpRegs*16)
+	overflow := e.frame.size + 8 + stackOff
+	e.emitf("lea %s, [%s+%d]", regName(dst), regName(RegRSP), structOff)
+	e.emitf("mov %s, %d", memWithWidth(regMem(dst, 0), 32), gpOffset)
+	e.emitf("mov %s, %d", memWithWidth(regMem(dst, 4), 32), fpOffset)
+	e.emitf("lea %s, [%s+%d]", regName(scratch0), regName(RegRSP), overflow)
+	e.emitf("mov %s, %s", regMem(dst, 8), regName(scratch0))
+	e.emitf("lea %s, [%s+%d]", regName(scratch0), regName(RegRSP), e.frame.vaSaveOffset)
+	e.emitf("mov %s, %s", regMem(dst, 16), regName(scratch0))
+	return nil
 }
 
 func (e *asmEmitter) emitLargeStackAlloc(size int64) {
@@ -493,7 +562,7 @@ func (e *asmEmitter) emitParams(fn *machine.Function, paramColors []int) error {
 	// into the caller-provided shadow home slots before parameter moves can
 	// overwrite them; floating variadic arguments are duplicated into their
 	// matching GP registers by the caller.
-	if fn.Variadic {
+	if fn.Variadic && !e.abi.FloatArgRegsIndependent() {
 		for i, r := range e.abi.IntArgRegs() {
 			off := e.frame.size + 8 + int64(i)*int64(e.abi.WordBytes())
 			e.emitf("mov [%s+%d], %s", regName(RegRSP), off, regName(r))
@@ -716,7 +785,45 @@ func (e *asmEmitter) emitCall(in *machine.Instr) error {
 			}
 		}
 	}
-	if in.Indirect {
+	// SysV64 variadic calls pass the number of vector argument registers in
+	// AL. Indirect calls are treated conservatively because machine IR does not
+	// carry the callee's variadic bit through a function pointer; saving the
+	// target in R11 frees RAX for AL.
+	if e.abi.FloatArgRegsIndependent() {
+		variadic := in.Indirect
+		if !variadic {
+			for _, f := range e.m.Functions {
+				if f != nil && f.Name == in.Callee && f.Variadic {
+					variadic = true
+					break
+				}
+			}
+		}
+		if variadic {
+			count := 0
+			for i := range args {
+				loc := locs[i]
+				if !loc.onStack && loc.isFloat() && loc.reg >= RegXMM0 {
+					count++
+				}
+			}
+			if count > 8 {
+				count = 8
+			}
+			if in.Indirect {
+				e.emitf("mov %s, %s", regName(scratch0), regName(RegRAX))
+				e.emitf("mov %s, %d", reg32Name(RegRAX), count)
+				e.emitf("call %s", regName(scratch0))
+			} else {
+				e.emitf("mov %s, %d", reg32Name(RegRAX), count)
+				e.emitf("call %s", x64Sym(in.Callee))
+			}
+		} else if in.Indirect {
+			e.emitf("call %s", regName(targetReg))
+		} else {
+			e.emitf("call %s", x64Sym(in.Callee))
+		}
+	} else if in.Indirect {
 		e.emitf("call %s", regName(targetReg))
 	} else {
 		e.emitf("call %s", x64Sym(in.Callee))
@@ -1179,12 +1286,12 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		if err != nil {
 			return err
 		}
-		if e.abi.FloatArgRegsIndependent() {
-			return fmt.Errorf("va_start on SysV64 is not supported by the x64 MIR emitter yet")
+		if !e.abi.FloatArgRegsIndependent() {
+			off := e.frame.size + 8 + in.Size*int64(e.abi.WordBytes())
+			e.emitf("lea %s, [%s+%d]", regName(d), regName(RegRSP), off)
+			return nil
 		}
-		off := e.frame.size + 8 + in.Size*int64(e.abi.WordBytes())
-		e.emitf("lea %s, [%s+%d]", regName(d), regName(RegRSP), off)
-		return nil
+		return e.emitSysVVaStart(in, d)
 	case OpX64CmpJcc:
 		return e.emitCmpJcc(in)
 	case OpX64Cmp:

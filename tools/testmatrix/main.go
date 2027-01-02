@@ -675,7 +675,7 @@ func (r *runner) runABI() {
 	}
 	r.runCell("abi:cross-toolchain", "x64", "abi", "full", func() (string, error) {
 		_, err := r.exec(filepath.Join(r.root, "src", "goc"), "go", "test",
-			"-run", "TestABIInteropWin64|TestABIInteropCoreX64ScalarSubset|TestABIInteropX64MIR|TestCOFFObjectSymbolsRelocationsLinkRun|TestELFCrossObjectLinkAndRun",
+			"-run", "TestABIInteropWin64|TestABIInteropCoreX64ScalarSubset|TestABIInteropX64MIR|TestABIInteropX64MIRFloat|TestX64MIRSysVVarargsInterop|TestCOFFObjectSymbolsRelocationsLinkRun|TestELFCrossObjectLinkAndRun",
 			"-count=1", ".")
 		return "clang/gcc ABI + COFF/ELF interop", err
 	})

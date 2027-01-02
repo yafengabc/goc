@@ -495,8 +495,13 @@ func colorGraph(fn *Function, nodes map[int]bool, adj []map[int]bool, callLive m
 	for v, reg := range spec.Precolored {
 		fixedColors[v] = reg
 	}
-	allowed := make(map[int][]int, len(nodes))
+	ids := make([]int, 0, len(nodes))
 	for v := range nodes {
+		ids = append(ids, v)
+	}
+	sort.Ints(ids)
+	allowed := make(map[int][]int, len(nodes))
+	for _, v := range ids {
 		if reg, ok := spec.Precolored[v]; ok {
 			allowed[v] = []int{reg}
 			continue
@@ -518,15 +523,17 @@ func colorGraph(fn *Function, nodes map[int]bool, adj []map[int]bool, callLive m
 			list = append(list, r)
 		}
 		if len(list) == 0 {
-			return nil, -1, fmt.Errorf("v%d has no allocatable register (palette/call-clobber/precolored constraints)", v)
+			// No physical register satisfies this value's call-live/clobber
+			// and precolored-neighbor constraints (for example an FPR value
+			// live across a call on SysV64, where every XMM register is
+			// caller-saved). Force a spill instead of failing allocation.
+			if spillExempt[v] {
+				return nil, -1, fmt.Errorf("v%d has no allocatable register (palette/call-clobber/precolored constraints)", v)
+			}
+			return nil, v, nil
 		}
 		allowed[v] = list
 	}
-	ids := make([]int, 0, len(nodes))
-	for v := range nodes {
-		ids = append(ids, v)
-	}
-	sort.Ints(ids)
 	active := make(map[int]bool, len(nodes))
 	for _, v := range ids {
 		if _, fixed := spec.Precolored[v]; fixed {
