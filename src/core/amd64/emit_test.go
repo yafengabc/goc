@@ -49,6 +49,23 @@ func TestEmitX64WinArithmetic(t *testing.T) {
 	}
 }
 
+func TestEmitX64OmitsUnusedBlockLabels(t *testing.T) {
+	m := core.NewModule("labels", core.X86_64Windows())
+	fn, err := m.NewFunction("f", core.FuncOf(core.I64, []*core.Type{core.I64}, false), []string{"x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	b.Ret(b.Add(fn.Params[0], b.ConstInt(1, core.I64)))
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	asm := emitX64(t, m)
+	if strings.Contains(asm, ".Lf_b0:") {
+		t.Fatalf("unreferenced entry block label was emitted:\n%s", asm)
+	}
+}
+
 func TestEmitX64SysVArgs(t *testing.T) {
 	m := core.NewModule("sysv", core.X86_64Linux())
 	sig := core.FuncOf(core.I64, []*core.Type{core.I64, core.I64, core.I64, core.I64, core.I64, core.I64}, false)

@@ -379,12 +379,86 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 			}
 			return -1
 		}
+		// Only blocks actually referenced by an emitted branch need a local
+		// label. Fallthrough-only and entry blocks can omit the label line,
+		// shrinking text output without changing control flow.
+		usedBlockLabel := make([]bool, len(fn.Blocks))
+		markLabel := func(t int) {
+			if t >= 0 && t < len(usedBlockLabel) {
+				usedBlockLabel[t] = true
+			}
+		}
+		for bi, b := range fn.Blocks {
+			if b == nil || len(b.Instrs) == 0 {
+				continue
+			}
+			term := b.Instrs[len(b.Instrs)-1]
+			if term == nil {
+				continue
+			}
+			nb := nextNonNil(bi)
+			switch term.Op {
+			case machine.OpBr:
+				if term.Target != nb {
+					markLabel(term.Target)
+				}
+			case machine.OpCondBr:
+				if term.True == term.False {
+					if term.True != nb {
+						markLabel(term.True)
+					}
+				} else {
+					if term.True == nb {
+						markLabel(term.False)
+					} else if term.False == nb {
+						markLabel(term.True)
+					} else {
+						markLabel(term.True)
+						markLabel(term.False)
+					}
+				}
+			case machine.OpSwitch:
+				for _, c := range term.Cases {
+					markLabel(c.Dest)
+				}
+				if term.Default != nb {
+					markLabel(term.Default)
+				}
+			case OpX64CmpJcc, OpX64Jcc, OpX64CmpLoadJcc, OpX64BitTestBranch:
+				if term.True == nb {
+					markLabel(term.False)
+				} else if term.False == nb {
+					markLabel(term.True)
+				} else {
+					markLabel(term.True)
+					markLabel(term.False)
+				}
+			case OpX64TailCall:
+				// Tail calls jump to an external symbol, not a local block.
+			default:
+				if term.Op.IsTargetSpecific() {
+					if term.Target != nb {
+						markLabel(term.Target)
+					}
+					markLabel(term.True)
+					markLabel(term.False)
+					if term.Default != nb {
+						markLabel(term.Default)
+					}
+					for _, c := range term.Cases {
+						markLabel(c.Dest)
+					}
+				}
+			}
+		}
 		for bi, b := range fn.Blocks {
 			if b == nil {
 				continue
 			}
 			e.nextBlock = nextNonNil(bi)
-			fmt.Fprintf(&e.b, "%s:\n", blockLabel(fn.Name, bi))
+			if usedBlockLabel[bi] {
+				fmt.Fprintf(&e.b, "%s:\n", blockLabel(fn.Name, bi))
+			}
 			for _, in := range b.Instrs {
 				if err := e.emitInstr(in); err != nil {
 					return "", fmt.Errorf("x64 emit @%s b%d: %w", fn.Name, bi, err)
