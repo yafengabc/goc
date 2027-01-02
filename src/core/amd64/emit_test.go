@@ -404,6 +404,45 @@ func TestEmitX64SharesReturnEpilogue(t *testing.T) {
 	mustContain(t, asm, "add rsp,", "jmp ")
 }
 
+func TestEmitX64ShiftLeaMaskAndZeroTest(t *testing.T) {
+	m := core.NewModule("encpeep", core.X86_64Windows())
+	sh, err := m.NewFunction("sh", core.FuncOf(core.I32, []*core.Type{core.I32}, false), []string{"x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb := core.NewBuilder(sh)
+	sb.Ret(sb.Shl(sh.Params[0], sb.ConstInt(1, core.I32)))
+	mask, err := m.NewFunction("mask", core.FuncOf(core.I32, []*core.Type{core.I32}, false), []string{"x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mb := core.NewBuilder(mask)
+	mb.Ret(mb.And(mask.Params[0], mb.ConstInt(255, core.I32)))
+	zero, err := m.NewFunction("zero", core.FuncOf(core.I32, []*core.Type{core.I32}, false), []string{"x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	zb := core.NewBuilder(zero)
+	tb := zero.NewBlock("then")
+	eb := zero.NewBlock("else")
+	zb.CondBr(zb.ICmp(core.CmpEq, zero.Params[0], zb.ConstInt(0, core.I32)), tb, eb)
+	zb.SetBlock(tb)
+	zb.Ret(zb.ConstInt(1, core.I32))
+	zb.SetBlock(eb)
+	zb.Ret(zb.ConstInt(2, core.I32))
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	asm := emitX64(t, m)
+	mustContain(t, asm, "lea ", "*2]", "movzx ", "test ")
+	if strings.Contains(asm, "\tshl ") || strings.Contains(asm, "\tand ") {
+		t.Fatalf("shift/mask were not selected to LEA/movzx:\n%s", asm)
+	}
+	if strings.Contains(asm, "\tcmp ") {
+		t.Fatalf("zero comparison was not selected to test:\n%s", asm)
+	}
+}
+
 func TestEmitX64FoldsMultiplyImmediate(t *testing.T) {
 	m := core.NewModule("mulimm", core.X86_64Windows())
 	fn, err := m.NewFunction("f", core.FuncOf(core.I32, []*core.Type{core.I32}, false), []string{"x"})

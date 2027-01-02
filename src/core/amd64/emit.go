@@ -753,6 +753,41 @@ func (e *asmEmitter) dstWidthSigned(in *machine.Instr) (int, bool) {
 // restores the sign-extended 64-bit value representation for signed results.
 // Shifting the sign-extended 64-bit register directly sign-extends from bit 63
 // instead of bit 31, turning negative i32 bit-field extractions positive.
+// emitAndMask uses movzx for AND with a low-byte/word mask (255/65535) on a
+// 32-bit result: the zero-extended destination already satisfies the 32-bit
+// value representation, avoiding a copy + and (+ movsxd).
+func (e *asmEmitter) emitAndMask(in *machine.Instr) (bool, error) {
+	if len(in.Args) != 2 || in.Args[1].Kind != machine.OpndImm {
+		return false, nil
+	}
+	ka := in.Args[0].Kind
+	if ka != machine.OpndReg && ka != machine.OpndPhys {
+		return false, nil
+	}
+	imm := in.Args[1].Imm
+	if imm != 255 && imm != 65535 {
+		return false, nil
+	}
+	bits, _ := e.dstWidthSigned(in)
+	if bits > 32 {
+		return false, nil
+	}
+	d, err := e.dstOf(in)
+	if err != nil {
+		return false, err
+	}
+	ar, err := e.regOf(in.Args[0])
+	if err != nil {
+		return false, err
+	}
+	if imm == 255 {
+		e.emitf("movzx %s, %s", reg32Name(d), reg8Name(ar))
+	} else {
+		e.emitf("movzx %s, %s", reg32Name(d), reg16Name(ar))
+	}
+	return true, nil
+}
+
 func (e *asmEmitter) emitImmShift(in *machine.Instr, a machine.Operand, imm int64, mnem string) error {
 	d, err := e.dstOf(in)
 	if err != nil {
@@ -763,6 +798,19 @@ func (e *asmEmitter) emitImmShift(in *machine.Instr, a machine.Operand, imm int6
 		return err
 	}
 	bits, signed := e.dstWidthSigned(in)
+	if in.Op == machine.OpShlImm && imm >= 1 && imm <= 3 && ar != RegRSP {
+		scale := int64(1) << uint(imm)
+		mem := fmt.Sprintf("[%s*%d]", regName(ar), scale)
+		if bits <= 32 {
+			e.emitf("lea %s, %s", reg32Name(d), mem)
+			if signed {
+				e.emitf("movsxd %s, %s", regName(d), reg32Name(d))
+			}
+			return nil
+		}
+		e.emitf("lea %s, %s", regName(d), mem)
+		return nil
+	}
 	if bits <= 32 {
 		if ar != d {
 			e.emitf("mov %s, %s", reg32Name(d), reg32Name(ar))
@@ -1334,6 +1382,12 @@ func (e *asmEmitter) emitCompareOperands(in *machine.Instr) error {
 	}
 	if in.Args[1].Kind == machine.OpndImm {
 		if imm, ok := x64CmpDirectImm(in.Args[1].Imm, in.Width); ok {
+			if imm == 0 && (in.Args[0].Kind == machine.OpndReg || in.Args[0].Kind == machine.OpndPhys) {
+				// For a zero comparison, test r,r sets SF/ZF/PF identically to
+				// cmp r,0 (CF=OF=0) and encodes shorter.
+				e.emitf("test %s, %s", reg(a), reg(a))
+				return nil
+			}
 			e.emitf("cmp %s, %d", reg(a), imm)
 			return nil
 		}
@@ -1775,6 +1829,13 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		}
 		if in.Op == machine.OpAddImm {
 			if done, err := e.emitAddImmLea(in); err != nil {
+				return err
+			} else if done {
+				return nil
+			}
+		}
+		if in.Op == machine.OpAndImm {
+			if done, err := e.emitAndMask(in); err != nil {
 				return err
 			} else if done {
 				return nil
