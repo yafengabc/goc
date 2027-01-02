@@ -1,89 +1,20 @@
 package core
 
-import "fmt"
+import "goc/core/alias"
 
 // Local memory optimization: within one basic block, forward a stored value to
 // a later load of the same address and remove stores overwritten by a later
 // store to the same address when no intervening memory read/call/asm can
-// observe the old value. Pointers rooted at distinct globals or distinct
-// allocas are treated as disjoint; anything else is conservatively may-alias.
+// observe the old value. Alias and barrier queries go through the shared
+// alias.MemoryEffects contract so Core and MachineIR passes use one set of
+// root/escape/volatile/atomic rules.
 type memStoreState struct {
 	value  *Value
 	typ    *Type
 	store  *Instr
-	root   string
-	rootOK bool
+	loc    alias.Location
+	acc    alias.Access
 	canDSE bool
-}
-
-// memoryRoot returns a conservative alias-class identifier for a pointer. A
-// non-empty identifier is only returned when the pointer is provably rooted at
-// one specific global object or alloca; two different concrete roots cannot
-// alias. Unknown/escaped pointers return ok=false and may alias anything.
-func memoryRoot(v *Value, resolve func(*Value) *Value, seen map[*Value]bool) (string, bool) {
-	if v == nil {
-		return "", false
-	}
-	if resolve != nil {
-		v = resolve(v)
-	}
-	if v == nil || seen[v] {
-		return "", false
-	}
-	seen[v] = true
-	defer delete(seen, v)
-	switch v.Kind {
-	case VGlobal:
-		if v.Global == nil {
-			return "", false
-		}
-		return "global:" + v.Global.Name, true
-	case VConstNull:
-		return "null", true
-	case VReg, VParam:
-		if v.Def == nil {
-			return "", false
-		}
-		switch v.Def.Op {
-		case OpAlloca:
-			return fmt.Sprintf("alloca:%d", v.ID), true
-		case OpGEP:
-			if len(v.Def.Args) > 0 {
-				return memoryRoot(v.Def.Args[0], resolve, seen)
-			}
-		case OpBitCast:
-			if len(v.Def.Args) == 1 {
-				return memoryRoot(v.Def.Args[0], resolve, seen)
-			}
-		case OpPhi:
-			// A merge pointer is concrete only if every incoming edge has the
-			// same concrete root.
-			root := ""
-			ok := false
-			for _, inc := range v.Def.Incoming {
-				r, rok := memoryRoot(inc.Value, resolve, seen)
-				if !rok {
-					return "", false
-				}
-				if !ok {
-					root, ok = r, true
-				} else if r != root {
-					return "", false
-				}
-			}
-			if ok {
-				return root, true
-			}
-		}
-	}
-	return "", false
-}
-
-func memoryRootsMayAlias(aRoot string, aOK bool, bRoot string, bOK bool) bool {
-	if !aOK || !bOK {
-		return true
-	}
-	return aRoot == bRoot
 }
 
 // memoryZeroGEPBase strips GEPs whose index list is entirely zero: they
@@ -126,6 +57,8 @@ func runMemoryOpt(fn *Function, repl map[*Value]*Value, resolve func(*Value) *Va
 	if fn == nil {
 		return false
 	}
+	ca := newCoreAlias(resolve)
+	fx := ca.effects
 	removedStores := map[*Instr]bool{}
 	anyRemoved := false
 	changed := false
@@ -143,9 +76,10 @@ func runMemoryOpt(fn *Function, repl map[*Value]*Value, resolve func(*Value) *Va
 				if len(in.Args) != 1 || in.Result == nil || in.Args[0] == nil {
 					continue
 				}
-				if in.Volatile {
-					// A volatile access is an opaque memory observation/barrier
-					// for this local pass.
+				loadEff := ca.loadEffect(in.Args[0], in.Align, in.Volatile)
+				if fx.IsBarrier(loadEff) {
+					// A volatile/atomic load is an opaque memory observation
+					// and barrier for this local pass.
 					mem = map[string]*memStoreState{}
 					continue
 				}
@@ -168,9 +102,8 @@ func runMemoryOpt(fn *Function, repl map[*Value]*Value, resolve func(*Value) *Va
 						continue
 					}
 				}
-				root, ok := memoryRoot(ptr, resolve, map[*Value]bool{})
 				for _, st := range mem {
-					if memoryRootsMayAlias(st.root, st.rootOK, root, ok) {
+					if fx.MayRead(loadEff, st.loc) {
 						st.canDSE = false
 					}
 				}
@@ -187,25 +120,24 @@ func runMemoryOpt(fn *Function, repl map[*Value]*Value, resolve func(*Value) *Va
 				if ptr == nil {
 					continue
 				}
-				root, rok := memoryRoot(ptr, resolve, map[*Value]bool{})
-				key := memoryPtrKey(ptr, resolve)
-				if in.Volatile {
-					for k, st := range mem {
-						if k == key || memoryRootsMayAlias(st.root, st.rootOK, root, rok) {
-							delete(mem, k)
-						}
-					}
+				storeAcc := ca.storeAccess(ptr, in.Align, in.Volatile)
+				storeEff := alias.AccessEffect(storeAcc)
+				if fx.IsBarrier(storeEff) || !fx.CanEliminateStore(storeAcc) {
+					// Volatile/atomic stores are never tracked, removed or
+					// forwarded; conservatively invalidate all tracked state.
+					mem = map[string]*memStoreState{}
 					continue
 				}
+				key := memoryPtrKey(ptr, resolve)
 				if prev := mem[key]; prev != nil {
-					if prev.canDSE && prev.store != nil && !prev.store.Volatile {
+					if prev.canDSE && prev.store != nil && fx.CanEliminateStore(prev.acc) {
 						removedStores[prev.store] = true
 						anyRemoved = true
 					}
 					delete(mem, key)
 				}
 				for k, st := range mem {
-					if memoryRootsMayAlias(st.root, st.rootOK, root, rok) {
+					if fx.MayClobber(storeEff, st.loc) {
 						delete(mem, k)
 					}
 				}
@@ -217,13 +149,20 @@ func runMemoryOpt(fn *Function, repl map[*Value]*Value, resolve func(*Value) *Va
 					value:  val,
 					typ:    typ,
 					store:  in,
-					root:   root,
-					rootOK: rok,
+					loc:    storeAcc.Loc,
+					acc:    storeAcc,
 					canDSE: true,
 				}
 			case OpCall, OpInlineAsm:
-				// Calls and inline asm may read or write arbitrary memory.
-				mem = map[string]*memStoreState{}
+				// Calls and inline asm may read or write arbitrary externally
+				// visible or escaped memory.
+				eff := alias.CallEffect()
+				if in.Op == OpInlineAsm {
+					eff = alias.InlineAsmEffect()
+				}
+				if fx.IsBarrier(eff) {
+					mem = map[string]*memStoreState{}
+				}
 			}
 		}
 	}

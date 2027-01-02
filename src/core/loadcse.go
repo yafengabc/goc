@@ -1,22 +1,23 @@
 package core
 
+import "goc/core/alias"
+
 // Cross-block must-available load CSE. A load of a scalar from a pointer key
 // may reuse an earlier load result when every path to it passes through that
 // load and no intervening store, call, inline asm, or volatile access can
 // observe or modify may-aliasing memory. The forward dataflow starts with
 // incomplete predecessor sets ignored (top) and intersects incoming states at
 // joins, so loop backedges correctly kill values that a loop body may store.
+// Alias/barrier queries use the shared alias.MemoryEffects interface.
 
 type loadCell struct {
-	value  *Value
-	typ    *Type
-	root   string
-	rootOK bool
+	value *Value
+	typ   *Type
+	loc   alias.Location
 }
 
 type loadKeyMeta struct {
-	root   string
-	rootOK bool
+	loc alias.Location
 }
 
 func loadCellsEqual(a, b loadCell) bool {
@@ -64,6 +65,8 @@ func transferLoadState(in map[string]loadCell, b *Block,
 	meta map[string]loadKeyMeta, tracked map[string]bool,
 	rewrite bool, repl map[*Value]*Value, resolve func(*Value) *Value) map[string]loadCell {
 	out := cloneLoadState(in)
+	ca := newCoreAlias(resolve)
+	fx := ca.effects
 	clearAll := func() {
 		if len(out) != 0 {
 			out = map[string]loadCell{}
@@ -75,9 +78,21 @@ func transferLoadState(in map[string]loadCell, b *Block,
 		}
 		switch ins.Op {
 		case OpCall, OpInlineAsm:
-			clearAll()
+			eff := alias.CallEffect()
+			if ins.Op == OpInlineAsm {
+				eff = alias.InlineAsmEffect()
+			}
+			if fx.IsBarrier(eff) {
+				clearAll()
+			}
 		case OpLoad:
-			if ins.Volatile {
+			var eff alias.Effect
+			if len(ins.Args) == 1 && ins.Args[0] != nil {
+				eff = ca.loadEffect(ins.Args[0], ins.Align, ins.Volatile)
+			} else {
+				eff = alias.UnknownEffect()
+			}
+			if fx.IsBarrier(eff) {
 				clearAll()
 				continue
 			}
@@ -102,16 +117,11 @@ func transferLoadState(in map[string]loadCell, b *Block,
 			}
 			km := meta[key]
 			out[key] = loadCell{
-				value:  ins.Result,
-				typ:    ins.Result.Type,
-				root:   km.root,
-				rootOK: km.rootOK,
+				value: ins.Result,
+				typ:   ins.Result.Type,
+				loc:   km.loc,
 			}
 		case OpStore:
-			if ins.Volatile {
-				clearAll()
-				continue
-			}
 			if len(ins.Args) != 2 || ins.Args[0] == nil {
 				clearAll()
 				continue
@@ -120,9 +130,14 @@ func transferLoadState(in map[string]loadCell, b *Block,
 			if resolve != nil {
 				ptr = resolve(ptr)
 			}
-			root, ok := memoryRoot(ptr, resolve, map[*Value]bool{})
+			acc := ca.storeAccess(ptr, ins.Align, ins.Volatile)
+			eff := alias.AccessEffect(acc)
+			if fx.IsBarrier(eff) {
+				clearAll()
+				continue
+			}
 			for k, cell := range out {
-				if memoryRootsMayAlias(cell.root, cell.rootOK, root, ok) {
+				if fx.MayClobber(eff, cell.loc) {
 					delete(out, k)
 				}
 			}
@@ -160,6 +175,7 @@ func runCFGLoadCSE(fn *Function, repl map[*Value]*Value, resolve func(*Value) *V
 	if fn == nil || len(fn.Blocks) < 2 || fn.Entry == nil {
 		return false
 	}
+	ca := newCoreAlias(resolve)
 	// Only track keys that actually occur in at least two loads. This keeps
 	// the sparse dataflow state small in large functions full of one-off
 	// memory reads.
@@ -181,8 +197,7 @@ func runCFGLoadCSE(fn *Function, repl map[*Value]*Value, resolve func(*Value) *V
 			}
 			key := memoryPtrKey(ptr, resolve)
 			if loadsPerKey[key] == 0 {
-				root, ok := memoryRoot(ptr, resolve, map[*Value]bool{})
-				meta[key] = loadKeyMeta{root: root, rootOK: ok}
+				meta[key] = loadKeyMeta{loc: ca.location(ptr, ins.Align)}
 			}
 			loadsPerKey[key]++
 		}

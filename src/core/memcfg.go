@@ -1,6 +1,6 @@
 package core
 
-import "strings"
+import "goc/core/alias"
 
 // Cross-block must-available store value forwarding. A load can be replaced
 // by a stored value when every path to the load has stored the same value to
@@ -13,7 +13,8 @@ import "strings"
 // an unknown pointer cannot alias a local alloca until its address has escaped
 // (passed to a call, stored into memory, or converted to an integer). Calls
 // already invalidate available values, but marking their pointer arguments as
-// escaped keeps later unknown accesses conservative.
+// escaped keeps later unknown accesses conservative. All alias and barrier
+// decisions use the shared alias.MemoryEffects interface.
 
 type memCell struct {
 	value *Value
@@ -21,8 +22,7 @@ type memCell struct {
 }
 
 type memKeyMeta struct {
-	root   string
-	rootOK bool
+	loc alias.Location
 }
 
 type memState struct {
@@ -108,17 +108,17 @@ func meetMemState(a, b memState) memState {
 	return out
 }
 
-func collectAllocaRoots(v *Value, resolve func(*Value) *Value, out map[string]bool, seen map[*Value]bool) {
-	if resolve != nil {
-		v = resolve(v)
+func collectAllocaRoots(ca *coreAlias, v *Value, out map[string]bool, seen map[*Value]bool) {
+	if ca.resolve != nil {
+		v = ca.resolve(v)
 	}
 	if v == nil || seen[v] {
 		return
 	}
 	seen[v] = true
-	if root, ok := memoryRoot(v, resolve, map[*Value]bool{}); ok {
-		if strings.HasPrefix(root, "alloca:") {
-			out[root] = true
+	if obj, _, _ := ca.root(v); obj.Kind != alias.UnknownObject {
+		if obj.Kind == alias.AllocaObject {
+			out[coreObjectRoot(obj)] = true
 		}
 		return
 	}
@@ -128,43 +128,36 @@ func collectAllocaRoots(v *Value, resolve func(*Value) *Value, out map[string]bo
 	switch v.Def.Op {
 	case OpGEP, OpBitCast:
 		for _, a := range v.Def.Args {
-			collectAllocaRoots(a, resolve, out, seen)
+			collectAllocaRoots(ca, a, out, seen)
 		}
 	case OpPhi:
 		for _, inc := range v.Def.Incoming {
-			collectAllocaRoots(inc.Value, resolve, out, seen)
+			collectAllocaRoots(ca, inc.Value, out, seen)
 		}
 	case OpSelect:
 		for _, a := range v.Def.Args {
-			collectAllocaRoots(a, resolve, out, seen)
+			collectAllocaRoots(ca, a, out, seen)
 		}
 	}
 }
 
-func markPtrEscape(esc map[string]bool, v *Value, resolve func(*Value) *Value) {
+func markPtrEscape(ca *coreAlias, esc map[string]bool, v *Value) {
 	if v == nil || v.Type == nil || !v.Type.IsPtr() {
 		return
 	}
-	collectAllocaRoots(v, resolve, esc, map[*Value]bool{})
+	collectAllocaRoots(ca, v, esc, map[*Value]bool{})
 }
 
-func memAliasForStore(km, other memKeyMeta, escaped map[string]bool) bool {
-	if km.rootOK && other.rootOK {
-		return km.root == other.root
+// escapedLocation applies flow-sensitive escape state before asking the
+// shared alias analysis about a store/load location.
+func escapedLocation(loc alias.Location, escaped map[string]bool) alias.Location {
+	if loc.Object.Kind == alias.GlobalObject {
+		return loc.WithEscaped(true)
 	}
-	if km.rootOK {
-		if strings.HasPrefix(km.root, "alloca:") {
-			return escaped[km.root]
-		}
-		return true
+	if loc.Object.Kind == alias.AllocaObject {
+		return loc.WithEscaped(escaped[coreObjectRoot(loc.Object)])
 	}
-	if other.rootOK {
-		if strings.HasPrefix(other.root, "alloca:") {
-			return escaped[other.root]
-		}
-		return true
-	}
-	return true
+	return loc
 }
 
 // transferMemState applies one block's memory effects to an entry state.
@@ -179,6 +172,8 @@ func transferMemState(in memState, b *Block,
 	if out.escaped == nil {
 		out.escaped = map[string]bool{}
 	}
+	ca := newCoreAlias(resolve)
+	fx := ca.effects
 	changed := false
 	for _, ins := range b.Instrs {
 		if ins == nil {
@@ -186,16 +181,28 @@ func transferMemState(in memState, b *Block,
 		}
 		switch ins.Op {
 		case OpCall, OpInlineAsm:
-			clearMemValues(&out)
+			eff := alias.CallEffect()
+			if ins.Op == OpInlineAsm {
+				eff = alias.InlineAsmEffect()
+			}
+			if fx.IsBarrier(eff) {
+				clearMemValues(&out)
+			}
 			for _, a := range ins.Args {
-				markPtrEscape(out.escaped, a, resolve)
+				markPtrEscape(ca, out.escaped, a)
 			}
 		case OpPtrToInt:
 			for _, a := range ins.Args {
-				markPtrEscape(out.escaped, a, resolve)
+				markPtrEscape(ca, out.escaped, a)
 			}
 		case OpLoad:
-			if ins.Volatile {
+			var eff alias.Effect
+			if len(ins.Args) == 1 && ins.Args[0] != nil {
+				eff = ca.loadEffect(ins.Args[0], ins.Align, ins.Volatile)
+			} else {
+				eff = alias.LoadEffect(alias.Location{}, ins.Align, ins.Volatile, false)
+			}
+			if fx.IsBarrier(eff) {
 				clearMemValues(&out)
 				continue
 			}
@@ -226,26 +233,37 @@ func transferMemState(in memState, b *Block,
 				changed = true
 			}
 		case OpStore:
-			if ins.Volatile {
+			if fx.IsBarrier(alias.StoreEffect(alias.Location{}, ins.Align, ins.Volatile, false)) {
 				clearMemValues(&out)
 				continue
 			}
 			key := storeKey[ins]
-			if key == "" || len(ins.Args) != 2 || ins.Args[1] == nil {
+			if key == "" || len(ins.Args) != 2 || ins.Args[0] == nil || ins.Args[1] == nil {
+				continue
+			}
+			ptr := ins.Args[0]
+			if resolve != nil {
+				ptr = resolve(ptr)
+			}
+			storeAcc := ca.storeAccess(ptr, ins.Align, ins.Volatile)
+			if !fx.CanEliminateStore(storeAcc) {
+				clearMemValues(&out)
 				continue
 			}
 			km := meta[key]
+			storeLoc := escapedLocation(km.loc, out.escaped)
 			for k := range out.vals {
 				if k == key {
 					continue
 				}
 				other := meta[k]
-				if memAliasForStore(km, other, out.escaped) {
+				otherLoc := escapedLocation(other.loc, out.escaped)
+				if fx.Alias(storeLoc, otherLoc) != alias.NoAlias {
 					delete(out.vals, k)
 				}
 			}
 			val := ins.Args[1]
-			markPtrEscape(out.escaped, val, resolve)
+			markPtrEscape(ca, out.escaped, val)
 			if resolve != nil {
 				val = resolve(val)
 			}
@@ -290,6 +308,7 @@ func runCFGMemoryOpt(fn *Function, repl map[*Value]*Value, resolve func(*Value) 
 	if fn == nil || len(fn.Blocks) < 2 || fn.Entry == nil {
 		return false
 	}
+	ca := newCoreAlias(resolve)
 	meta := map[string]memKeyMeta{}
 	storeKey := map[*Instr]string{}
 	keySet := map[string]bool{}
@@ -306,9 +325,8 @@ func runCFGMemoryOpt(fn *Function, repl map[*Value]*Value, resolve func(*Value) 
 				ptr = resolve(ptr)
 			}
 			key := memoryPtrKey(ptr, resolve)
-			root, ok := memoryRoot(ptr, resolve, map[*Value]bool{})
 			storeKey[ins] = key
-			meta[key] = memKeyMeta{root: root, rootOK: ok}
+			meta[key] = memKeyMeta{loc: ca.location(ptr, ins.Align)}
 			keySet[key] = true
 		}
 	}

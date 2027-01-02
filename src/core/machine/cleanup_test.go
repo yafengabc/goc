@@ -155,3 +155,60 @@ func TestMachineCleanupSpillSlotsRegForwarding(t *testing.T) {
 		t.Fatalf("load not forwarded to copy of p:\n%s", fn)
 	}
 }
+
+func TestMachineCleanupSpillSlotsPrivateAcrossCall(t *testing.T) {
+	m := NewModule("slotcall", "test")
+	m.Info = NewTargetInfo("test", 32, 32)
+	ext := &Function{Name: "ext", External: true, RetBits: 0}
+	m.Functions = append(m.Functions, ext)
+	fn := &Function{Name: "f", Entry: 0, RetBits: 32}
+	m.Functions = append(m.Functions, fn)
+	a := fn.NewVReg(GPR32, 32, true, false, "a")
+	slot := fn.NewStackSlot(4, 4)
+	slot.VReg = a.ID
+	slotOp := StackOperand(slot.ID)
+	blk := fn.NewBlock("entry")
+	blk.Instrs = []*Instr{
+		{Op: OpStore, Width: 32, Dst: -1, Args: []Operand{slotOp, Imm(7)}},
+		{Op: OpCall, Dst: -1, Callee: "ext"},
+		{Op: OpLoad, Width: 32, Signed: true, Dst: a.ID, Args: []Operand{slotOp}},
+		{Op: OpRet, Dst: -1, Args: []Operand{Reg(a.ID)}},
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	if n := CleanupSpillSlots(fn); n == 0 {
+		t.Fatalf("private spill slot should forward across call\n%s", fn)
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify: %v\n%s", err, fn)
+	}
+	if len(blk.Instrs) != 4 || blk.Instrs[2].Op != OpLi || blk.Instrs[2].Args[0].Imm != 7 {
+		t.Fatalf("load after call was not forwarded to li 7:\n%s", fn)
+	}
+}
+
+func TestMachineCleanupSpillSlotsEscapedSlotNotForwarded(t *testing.T) {
+	m := NewModule("slotesc", "test")
+	m.Info = NewTargetInfo("test", 32, 32)
+	fn := &Function{Name: "f", Entry: 0, RetBits: 32}
+	m.Functions = append(m.Functions, fn)
+	a := fn.NewVReg(GPR32, 32, true, false, "a")
+	slot := fn.NewStackSlot(4, 4) // VReg < 0: non-spill slot whose address may escape
+	slotOp := StackOperand(slot.ID)
+	blk := fn.NewBlock("entry")
+	blk.Instrs = []*Instr{
+		{Op: OpStore, Width: 32, Dst: -1, Args: []Operand{slotOp, Imm(7)}},
+		{Op: OpLoad, Width: 32, Signed: true, Dst: a.ID, Args: []Operand{slotOp}},
+		{Op: OpRet, Dst: -1, Args: []Operand{Reg(a.ID)}},
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	if n := CleanupSpillSlots(fn); n != 0 {
+		t.Fatalf("escaped/non-spill slot must not be forwarded, changes=%d\n%s", n, fn)
+	}
+	if blk.Instrs[1].Op != OpLoad {
+		t.Fatalf("load from escaped slot was rewritten:\n%s", fn)
+	}
+}
