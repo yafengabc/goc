@@ -122,6 +122,50 @@ func TestMachineCleanupSpillSlots(t *testing.T) {
 	}
 }
 
+func TestMachineCleanupSpillSlotsWidth64(t *testing.T) {
+	m := NewModule("slot64", "test")
+	m.Info = NewTargetInfo("test", 64, 64)
+	fn := &Function{Name: "f", Entry: 0, RetBits: 64, ParamBits: []int{64}, ParamPtr: []bool{false}}
+	m.Functions = append(m.Functions, fn)
+	p := fn.NewVReg(GPR64, 64, true, false, "p")
+	fn.Params = []int{p.ID}
+	a := fn.NewVReg(GPR64, 64, true, false, "a")
+	sum := fn.NewVReg(GPR64, 64, true, false, "sum")
+	slot := fn.NewStackSlot(8, 8)
+	slot.VReg = p.ID
+	slotOp := StackOperand(slot.ID)
+	blk := fn.NewBlock("entry")
+	blk.Instrs = []*Instr{
+		{Op: OpStore, Width: 64, Dst: -1, Args: []Operand{slotOp, Reg(p.ID)}},
+		{Op: OpStore, Width: 64, Dst: -1, Args: []Operand{slotOp, Reg(p.ID)}},
+		{Op: OpLoad, Width: 64, Signed: true, Dst: a.ID, Args: []Operand{slotOp}},
+		{Op: OpAdd, Dst: sum.ID, Args: []Operand{Reg(a.ID), Reg(p.ID)}},
+		{Op: OpRet, Dst: -1, Args: []Operand{Reg(sum.ID)}},
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	if n := CleanupSpillSlots(fn); n == 0 {
+		t.Fatalf("expected 64-bit spill cleanup")
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify after 64-bit cleanup: %v\n%s", err, fn)
+	}
+	var ops []Op
+	for _, in := range blk.Instrs {
+		ops = append(ops, in.Op)
+	}
+	want := []Op{OpStore, OpMv, OpAdd, OpRet}
+	if len(ops) != len(want) {
+		t.Fatalf("ops = %v, want %v\n%s", ops, want, fn)
+	}
+	for i := range want {
+		if ops[i] != want[i] {
+			t.Fatalf("ops = %v, want %v\n%s", ops, want, fn)
+		}
+	}
+}
+
 func TestMachineCleanupSpillSlotsRegForwarding(t *testing.T) {
 	m := NewModule("slotreg", "test")
 	m.Info = NewTargetInfo("test", 32, 32)

@@ -9,10 +9,10 @@ import (
 // CleanupSpillSlots is a post-allocation, block-local cleanup over explicit
 // spill stack slots (slots created by the register allocator, StackSlot.VReg >=
 // 0). It is alias-safe by construction: spill slots are compiler-private and
-// never have their address exposed, so only 4-byte OpLoad/OpStore with OpndSlot operands
-// can access them; calls cannot alias them. Alias and memory-effect queries
-// use the shared alias.MemoryEffects interface, including the private-slot
-// rule for calls/unknown clobbers.
+// never have their address exposed, so only 4/8-byte OpLoad/OpStore with OpndSlot
+// operands can access them; calls cannot alias them. Alias and memory-effect
+// queries use the shared alias.MemoryEffects interface, including the
+// private-slot rule for calls/unknown clobbers.
 //
 // Transformations:
 //   - repeated store of the same value to a spill slot is removed;
@@ -106,7 +106,7 @@ func CleanupSpillSlots(fn *Function) int {
 				}
 			}
 			switch {
-			case in.Op == OpStore && in.Width == 32:
+			case in.Op == OpStore && (in.Width == 32 || in.Width == 64):
 				if len(in.Args) == 2 && in.Args[0].Kind == OpndSlot {
 					if loc, ok := slotLoc(in.Args[0], in.Width); ok {
 						storeAcc := alias.Access{Kind: alias.Write, Loc: loc, Align: int(loc.Align)}
@@ -150,7 +150,7 @@ func CleanupSpillSlots(fn *Function) int {
 						}
 					}
 				}
-			case in.Op == OpLoad && in.Width == 32:
+			case in.Op == OpLoad && (in.Width == 32 || in.Width == 64):
 				if len(in.Args) == 1 && in.Args[0].Kind == OpndSlot && in.Dst >= 0 {
 					if loc, ok := slotLoc(in.Args[0], in.Width); ok {
 						key := slotKey{slot: in.Args[0].Slot, off: in.Args[0].Offset}
