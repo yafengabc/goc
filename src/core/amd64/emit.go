@@ -1342,6 +1342,25 @@ func (e *asmEmitter) emitCondBr(in *machine.Instr) error {
 }
 
 // emitCmpJcc emits the fused compare-and-branch terminator (OpX64CmpJcc).
+// emitBitTestBranch emits `bt mask, index` (64-bit) and branches on CF:
+// True when the membership bit is set, False otherwise.
+func (e *asmEmitter) emitBitTestBranch(in *machine.Instr) error {
+	if len(in.Args) != 2 {
+		return fmt.Errorf("x64btjcc needs 2 operands")
+	}
+	mask, err := e.regOf(in.Args[0])
+	if err != nil {
+		return err
+	}
+	index, err := e.regOf(in.Args[1])
+	if err != nil {
+		return err
+	}
+	e.emitf("bt %s, %s", regName(mask), regName(index))
+	e.emitJcc(in.True, in.False, "jc")
+	return nil
+}
+
 func (e *asmEmitter) emitCmpJcc(in *machine.Instr) error {
 	cc, ok := condCC[in.Cond]
 	if !ok {
@@ -1391,6 +1410,10 @@ func invertJcc(jcc string) string {
 		return "ja"
 	case "ja":
 		return "jbe"
+	case "jc":
+		return "jnc"
+	case "jnc":
+		return "jc"
 	}
 	return jcc
 }
@@ -1815,6 +1838,8 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 			return nil
 		}
 		return e.emitSysVVaStart(in, d)
+	case OpX64BitTestBranch:
+		return e.emitBitTestBranch(in)
 	case OpX64CmpJcc:
 		return e.emitCmpJcc(in)
 	case OpX64Cmp:

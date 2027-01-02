@@ -21,6 +21,7 @@ func x64TargetOpt(fn *machine.Function) int {
 		changed += x64FoldStoreImm(fn)
 		changed += x64FoldRedundantExtend(fn)
 		changed += x64FoldShlAdd(fn)
+		changed += x64FoldCompareChain(fn)
 		total += changed
 		if changed == 0 {
 			break
@@ -446,6 +447,213 @@ func x64FoldRedundantExtend(fn *machine.Function) int {
 		}
 	}
 	return changes
+}
+
+type x64CmpBlockInfo struct {
+	xReg     int
+	cond     machine.Cond
+	width    int
+	val      int64
+	shared   int
+	fallback int
+}
+
+// x64ParseCmpBlock recognises a two-instruction equality-test block:
+// `cmp.eq x, imm; condbr cond, shared, fallback` where the compare result is
+// used only by that branch.
+func x64ParseCmpBlock(fn *machine.Function, uses map[int]int, bi int) (x64CmpBlockInfo, bool) {
+	if bi < 0 || bi >= len(fn.Blocks) {
+		return x64CmpBlockInfo{}, false
+	}
+	b := fn.Blocks[bi]
+	if b == nil {
+		return x64CmpBlockInfo{}, false
+	}
+	var instrs []*machine.Instr
+	for _, in := range b.Instrs {
+		if in != nil {
+			instrs = append(instrs, in)
+		}
+	}
+	if len(instrs) != 2 {
+		return x64CmpBlockInfo{}, false
+	}
+	cmp, br := instrs[0], instrs[1]
+	if cmp.Op != machine.OpCmp || len(cmp.Args) != 2 || cmp.Dst < 0 ||
+		cmp.Args[0].Kind != machine.OpndReg || cmp.Args[0].Offset != 0 ||
+		cmp.Args[1].Kind != machine.OpndImm {
+		return x64CmpBlockInfo{}, false
+	}
+	if uses[cmp.Dst] != 1 {
+		return x64CmpBlockInfo{}, false
+	}
+	if br.Op != machine.OpCondBr || len(br.Args) != 1 || br.Args[0].Kind != machine.OpndReg ||
+		br.Args[0].Reg != cmp.Dst || br.Args[0].Offset != 0 {
+		return x64CmpBlockInfo{}, false
+	}
+	return x64CmpBlockInfo{
+		xReg: cmp.Args[0].Reg, cond: cmp.Cond, width: cmp.Width, val: cmp.Args[1].Imm,
+		shared: br.True, fallback: br.False,
+	}, true
+}
+
+func x64BlockHasPhi(fn *machine.Function, bi int) bool {
+	if bi < 0 || bi >= len(fn.Blocks) || fn.Blocks[bi] == nil {
+		return false
+	}
+	for _, in := range fn.Blocks[bi].Instrs {
+		if in != nil && in.Op == machine.OpPhi {
+			return true
+		}
+	}
+	return false
+}
+
+// x64FoldCompareChain folds a linear chain of >=4 equality-test blocks that
+// share the same compared value and success target into a range check plus a
+// 64-bit membership bit test (bt). Pattern:
+//
+//	b0: cmp.eq x, v0; condbr shared, b2
+//	b2: cmp.eq x, v1; condbr shared, b3
+//	...
+//	bN: cmp.eq x, vN; condbr shared, fallback
+//
+// The first block is rewritten to compute index = x-min and branch out of range
+// to fallback, the second block becomes the mask materialisation + bt branch,
+// and the remaining chain blocks are pruned as unreachable.
+func x64FoldCompareChain(fn *machine.Function) int {
+	if fn == nil || len(fn.Blocks) < 5 {
+		return 0
+	}
+	uses, _ := x64UseInfo(fn)
+	cfg := machine.BuildCFG(fn)
+	for start := 0; start < len(fn.Blocks); start++ {
+		first, ok := x64ParseCmpBlock(fn, uses, start)
+		if !ok || first.cond != machine.CondEq {
+			continue
+		}
+		chain := []int{start}
+		seen := map[int]bool{start: true}
+		shared := first.shared
+		width := first.width
+		xReg := first.xReg
+		curInfo := first
+		for {
+			next := curInfo.fallback
+			if next < 0 || next >= len(fn.Blocks) || seen[next] {
+				break
+			}
+			info, ok := x64ParseCmpBlock(fn, uses, next)
+			if !ok || info.cond != machine.CondEq || info.xReg != xReg ||
+				info.width != width || info.shared != shared {
+				break
+			}
+			if len(cfg.Preds[next]) != 1 || cfg.Preds[next][0] != chain[len(chain)-1] {
+				break
+			}
+			chain = append(chain, next)
+			seen[next] = true
+			curInfo = info
+		}
+		if len(chain) < 4 {
+			continue
+		}
+		fallback := curInfo.fallback
+		if fallback < 0 || fallback >= len(fn.Blocks) || fallback == shared || seen[fallback] ||
+			shared < 0 || shared >= len(fn.Blocks) || seen[shared] {
+			continue
+		}
+		if x64BlockHasPhi(fn, shared) || x64BlockHasPhi(fn, fallback) {
+			continue
+		}
+		vals := make([]int64, len(chain))
+		valid := true
+		for i, bi := range chain {
+			info, ok := x64ParseCmpBlock(fn, uses, bi)
+			if !ok {
+				valid = false
+				break
+			}
+			v := info.val
+			if width > 0 && width <= 32 {
+				v = int64(int32(v))
+			}
+			vals[i] = v
+		}
+		if !valid {
+			continue
+		}
+		minV, maxV := vals[0], vals[0]
+		for _, v := range vals[1:] {
+			if v < minV {
+				minV = v
+			}
+			if v > maxV {
+				maxV = v
+			}
+		}
+		if maxV-minV < 0 || maxV-minV > 63 ||
+			!fitsImm32(minV) || !fitsImm32(maxV) || !fitsImm32(-minV) {
+			continue
+		}
+		var mask uint64
+		for _, v := range vals {
+			mask |= uint64(1) << uint(v-minV)
+		}
+		var xv *machine.VReg
+		if xReg >= 0 && xReg < len(fn.VRegs) {
+			xv = fn.VRegs[xReg]
+		}
+		if xv == nil {
+			continue
+		}
+		idxReg := xReg
+		var idxVReg int = -1
+		rangeOp := maxV - minV
+		b0 := fn.Blocks[chain[0]]
+		b1 := fn.Blocks[chain[1]]
+		var newInstrs0 []*machine.Instr
+		if minV != 0 {
+			iv := fn.NewVReg(xv.Class, xv.Bits, xv.Signed, xv.Ptr, xv.Name+"_idx")
+			idxVReg = iv.ID
+			idxReg = iv.ID
+			newInstrs0 = append(newInstrs0, &machine.Instr{
+				Op: machine.OpAddImm, Dst: iv.ID, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+				Args: []machine.Operand{machine.Reg(xReg), machine.Imm(-minV)},
+			})
+		}
+		cv := fn.NewVReg(machine.GPR64, 1, false, false, "")
+		newInstrs0 = append(newInstrs0,
+			&machine.Instr{
+				Op: machine.OpCmp, Dst: cv.ID, Cond: machine.CondGtu, Width: width,
+				Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+				Args: []machine.Operand{machine.Reg(idxReg), machine.Imm(rangeOp)},
+			},
+			&machine.Instr{
+				Op: machine.OpCondBr, Dst: -1, Slot: -1, Target: -1,
+				True: fallback, False: chain[1], Default: -1,
+				Args: []machine.Operand{machine.Reg(cv.ID)},
+			},
+		)
+		mv := fn.NewVReg(machine.GPR64, 64, false, false, "")
+		b1.Instrs = []*machine.Instr{
+			{
+				Op: machine.OpLi, Dst: mv.ID, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+				Args: []machine.Operand{machine.Imm(int64(mask))},
+			},
+			{
+				Op: OpX64BitTestBranch, Dst: -1, Width: 64, Slot: -1,
+				Target: -1, True: shared, False: fallback, Default: -1,
+				Args: []machine.Operand{machine.Reg(mv.ID), machine.Reg(idxReg)},
+			},
+		}
+		b0.Instrs = newInstrs0
+		_ = idxVReg
+		machine.PruneUnreachable(fn)
+		machine.LayoutBlocks(fn)
+		return 1
+	}
+	return 0
 }
 
 // x64FoldShlAdd folds `scaled = shlimm idx, k` (k 1..3) feeding a single-use

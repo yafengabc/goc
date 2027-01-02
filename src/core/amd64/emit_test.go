@@ -404,6 +404,40 @@ func TestEmitX64SharesReturnEpilogue(t *testing.T) {
 	mustContain(t, asm, "add rsp,", "jmp ")
 }
 
+func TestEmitX64FoldsCompareChainToBitTest(t *testing.T) {
+	m := core.NewModule("cmpchain", core.X86_64Windows())
+	fn, err := m.NewFunction("f", core.FuncOf(core.I32, []*core.Type{core.I32}, false), []string{"x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	x := fn.Params[0]
+	thenBlk := fn.NewBlock("then")
+	blk2 := fn.NewBlock("b2")
+	blk3 := fn.NewBlock("b3")
+	blk4 := fn.NewBlock("b4")
+	fallback := fn.NewBlock("fallback")
+	b.CondBr(b.ICmp(core.CmpEq, x, b.ConstInt(10, core.I32)), thenBlk, blk2)
+	b.SetBlock(blk2)
+	b.CondBr(b.ICmp(core.CmpEq, x, b.ConstInt(20, core.I32)), thenBlk, blk3)
+	b.SetBlock(blk3)
+	b.CondBr(b.ICmp(core.CmpEq, x, b.ConstInt(30, core.I32)), thenBlk, blk4)
+	b.SetBlock(blk4)
+	b.CondBr(b.ICmp(core.CmpEq, x, b.ConstInt(40, core.I32)), thenBlk, fallback)
+	b.SetBlock(thenBlk)
+	b.Ret(b.ConstInt(7, core.I32))
+	b.SetBlock(fallback)
+	b.Ret(b.ConstInt(0, core.I32))
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	asm := emitX64(t, m)
+	mustContain(t, asm, "bt ", "ja ")
+	if !strings.Contains(asm, "jc ") && !strings.Contains(asm, "jnc ") {
+		t.Fatalf("bit-test branch missing from assembly:\n%s", asm)
+	}
+}
+
 func TestEmitX64FoldsStoreImmediate(t *testing.T) {
 	m := core.NewModule("storeimm", core.X86_64Windows())
 	g := m.NewGlobal("g", core.I32, 4)

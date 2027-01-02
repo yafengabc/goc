@@ -22,50 +22,67 @@ func LayoutBlocks(fn *Function) int {
 		order[i] = i
 	}
 	base := layoutOrderCost(fn, order)
-	best := base
-	const maxRounds = 16
-	for round := 0; round < maxRounds; round++ {
-		improved := false
-		for i := 0; i < n; i++ {
-			b := fn.Blocks[i]
-			if b == nil || len(b.Instrs) == 0 {
-				continue
-			}
-			last := b.Instrs[len(b.Instrs)-1]
-			if last == nil || last.Op != OpBr {
-				continue
-			}
-			j := last.Target
-			if j < 0 || j >= n || j == i {
-				continue
-			}
-			var cands [][]int
-			if i != fn.Entry {
-				if cand, ok := layoutMoveBefore(order, i, j); ok {
-					cands = append(cands, cand)
-				}
-			}
-			if j != fn.Entry {
-				if cand, ok := layoutMoveAfter(order, i, j); ok {
-					cands = append(cands, cand)
-				}
-			}
-			for _, cand := range cands {
-				if cand[0] != fn.Entry {
+	cfg := BuildCFG(fn)
+	greedy := func(onlyBr bool) ([]int, int) {
+		cur := append([]int(nil), order...)
+		curBest := base
+		maxRounds := n + 16
+		for round := 0; round < maxRounds; round++ {
+			bestCand := []int(nil)
+			bestCost := curBest
+			for i := 0; i < n; i++ {
+				b := fn.Blocks[i]
+				if b == nil || len(b.Instrs) == 0 {
 					continue
 				}
-				c := layoutOrderCost(fn, cand)
-				if c < best {
-					order = cand
-					best = c
-					improved = true
-					break
+				targets := cfg.Succs[i]
+				if onlyBr {
+					last := b.Instrs[len(b.Instrs)-1]
+					if last == nil || last.Op != OpBr {
+						continue
+					}
+					targets = []int{last.Target}
+				}
+				for _, j := range targets {
+					if j < 0 || j >= n || j == i {
+						continue
+					}
+					var cands [][]int
+					if i != fn.Entry {
+						if cand, ok := layoutMoveBefore(cur, i, j); ok {
+							cands = append(cands, cand)
+						}
+					}
+					if j != fn.Entry {
+						if cand, ok := layoutMoveAfter(cur, i, j); ok {
+							cands = append(cands, cand)
+						}
+					}
+					for _, cand := range cands {
+						if cand[0] != fn.Entry {
+							continue
+						}
+						c := layoutOrderCost(fn, cand)
+						if c < bestCost {
+							bestCand = cand
+							bestCost = c
+						}
+					}
 				}
 			}
+			if bestCand == nil {
+				break
+			}
+			cur = bestCand
+			curBest = bestCost
 		}
-		if !improved {
-			break
-		}
+		return cur, curBest
+	}
+	orderBr, costBr := greedy(true)
+	orderAll, costAll := greedy(false)
+	order, best := orderBr, costBr
+	if costAll < costBr {
+		order, best = orderAll, costAll
 	}
 	if best >= base {
 		return 0
@@ -153,7 +170,11 @@ func layoutOrderCost(fn *Function, order []int) int {
 				cost++
 			}
 		case OpCondBr:
-			if last.True != last.False && last.True != next && last.False != next {
+			if last.True == last.False {
+				if last.True != next {
+					cost++
+				}
+			} else if last.True != next && last.False != next {
 				cost++
 			}
 		case OpSwitch:
@@ -169,7 +190,11 @@ func layoutOrderCost(fn *Function, order []int) int {
 						cost++
 					}
 				case cond:
-					if last.True != last.False && last.True != next && last.False != next {
+					if last.True == last.False {
+						if last.True != next {
+							cost++
+						}
+					} else if last.True != next && last.False != next {
 						cost++
 					}
 				case uncond:
