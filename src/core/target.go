@@ -68,6 +68,17 @@ func RV32() *TargetInfo {
 	}
 }
 
+// RIR8 describes the RIR8/V2 bytecode VM target: an LP64 memory model with
+// 8-bit opcode/operand encoding (64-bit VM slots hold widened values).
+func RIR8() *TargetInfo {
+	return &TargetInfo{
+		Name: "rir8", PointerBits: 64, PointerAlign: 8, Endian: LittleEndian,
+		BoolBits: 8, CharBits: 8, ShortBits: 16, IntBits: 32, LongBits: 64,
+		LongLongBits: 64, FloatBits: 32, DoubleBits: 64, LongDoubleBits: 128,
+		MaxAlign: 16, StackAlign: 16, LegalInts: []int{8, 16, 32, 64},
+	}
+}
+
 // ARM32 describes a 32-bit ARM/Thumb soft-float TinyOS target.
 func ARM32() *TargetInfo {
 	return &TargetInfo{

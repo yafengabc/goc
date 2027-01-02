@@ -293,6 +293,8 @@ Core SSA IR → RIR8/V2 lowering/合法化 → RIR8/V2 bytecode IR（CFG/虚拟�
    - 用 RIR8/V2 解释器/VM 对拍 `bench/toscc` 等整数/指针语料，逐步覆盖全局/字符串/调用、合法化后的多字节整数/浮点和 varargs（按 VM 支持范围）；结果与 x64/clang 一致。
 6. **验收**：选定 C 语料可经 Core SSA IR → RIR8/V2 bytecode 编译并由 VM 执行，输出与 x64 一致；bytecode verifier 全过；不支持特性有明确诊断；`src/core/rir8` 单测、反汇编/golden 测试通过；Core SSA IR/共享 MIR 无目标专用债务；记录字节码指令数/镜像大小和编译耗时。
 
+> **实现状态（P3 首轮里程碑已完成）**：`src/core/target.go` 增加 LP64 `core.RIR8()`；`src/core/rir8` 落地 opcode/`OpTable`/`TargetInfo`、结构化 bytecode IR 与结构化 verifier、Core SSA IR lowering（整数/指针标量、GEP/load/store、全局/字符串/64 位重定位、直接调用、switch/select、phi 边并行拷贝、内部聚合 sret 路径）、目标局部优化（去 nop/跳转线程化/不可达块裁剪）、镜像编码与短/16 位分支松弛、解码、image verifier、反汇编和 VM（256×64 位 slot、staging 240–252、scratch 253–255、常量池/函数表 8 位索引、`0x10000` 起始全局布局、向下栈帧、步数/调用深度/内存/除零/trap 诊断）。新增 `src/core/cmd/rir8run` 独立运行器；`src/goc` 接入 `-target rir8` 与 `-emit-ir/-emit-mir/-emit-bytecode/-emit-disasm`，并更新 CLI 诊断测试。单测覆盖显式拒绝浮点/varargs/间接调用/inline asm/i128、隐藏/非法镜像、分支松弛与反汇编、优化幂等、宿主函数/外部全局及 VM 错误路径；对拍测试 `TestRIR8BenchmarksMatchOracles` 覆盖 `bench/input/{array_sum,calls_input,sort_input}.c` 与 `bench/toscc` 全部 12 个整数/指针语料，结果与 Core 解释器一致，三个 input bench 另与 RV32 及 Windows 下 core x64 可执行退出码一致。当前边界：浮点、varargs/`va_start`、间接调用/函数指针、inline asm、i128、超过 13 个参数/实参、超过 256 个常量池项均明确报错；尚未实现槽压缩复用（单函数超过 240 个 SSA 值会明确报错）、RIR8 libc 宿主/RIR64，以及 `testmatrix` 的 `bytecode_bytes` 快照字段仍保留 JSON `null` 占位。P2 默认 oracle、RV32 快照与旧 x64 路径保持不变。
+
 ### P4 — RV64 与 AArch64（延后启动）
 
 - RV64：RISC-V 家族参数化 XLEN、GPR64/i64/f64、压缩指令/变长尺寸/分支松弛、与 RV32 共用 ABI/isel 框架。

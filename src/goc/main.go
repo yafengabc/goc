@@ -8,6 +8,7 @@ import (
 	"goc/core"
 	"goc/core/amd64"
 	"goc/core/machine"
+	"goc/core/rir8"
 	"goc/core/riscv"
 	"goc/frontend"
 	"gocld"
@@ -525,14 +526,25 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 	if (cfg.emitX64Asm || cfg.emitX64Obj) && cfg.riscv32 {
 		return "", errors.New("goc: -emit-x64-asm/-emit-x64-obj is not valid with -target rv32")
 	}
-	if cfg.rir8 || cfg.emitBytecode {
-		return "", errors.New("goc: RIR8 bytecode output is not implemented yet (planned for P3; use -emit-ir/-emit-mir/-emit-asm/-emit-disasm for now)")
+	if cfg.emitBytecode && !cfg.rir8 {
+		return "", errors.New("goc: -emit-bytecode requires -target rir8")
+	}
+	if cfg.rir8 {
+		if cfg.emitBytecode && cfg.emitDisasm {
+			return "", errors.New("goc: choose one of -emit-bytecode or -emit-disasm with -target rir8")
+		}
+		if cfg.mode == "asm" || cfg.mode == "object" || cfg.emitX64MIR || cfg.emitRiscvMIR || cfg.emitRiscvAsm || cfg.emitX64Asm || cfg.emitX64Obj {
+			return "", errors.New("goc: -target rir8 supports -emit-ir, -emit-mir, -emit-bytecode and -emit-disasm (no native asm/object output)")
+		}
+		if !(cfg.emitBytecode || cfg.emitDisasm || cfg.emitRir8MIR || cfg.coreIR) {
+			return "", errors.New("goc: -target rir8 requires one of -emit-ir, -emit-mir, -emit-bytecode or -emit-disasm")
+		}
 	}
 	if cfg.coreMIRX64 && cfg.linux {
 		return "", errors.New("goc: -core-mir-x64 currently emits Windows x64 executables/objects; use -emit-x64-obj -target linux64 for Linux objects")
 	}
-	if cfg.emitDisasm && !cfg.riscv32 {
-		return "", errors.New("goc: -emit-disasm currently supports -target rv32 only (RIR8 disassembler arrives with P3)")
+	if cfg.emitDisasm && !cfg.riscv32 && !cfg.rir8 {
+		return "", errors.New("goc: -emit-disasm supports -target rv32 or -target rir8")
 	}
 	if cfg.riscv32 && !(cfg.emitRiscvAsm || cfg.emitRiscvMIR || cfg.coreIR) {
 		return "", errors.New("goc: -target rv32 currently supports -emit-ir, -emit-mir, -emit-asm and -emit-disasm (native RV32 object/link emission is not implemented yet)")
@@ -540,7 +552,7 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 	// An object file is one translation unit of several, so it is checked as
 	// one: main may live in a sibling, and the link is what settles the entry.
 	check := frontend.Check
-	if cfg.mode == "object" || cfg.coreIR || cfg.emitRiscvMIR || cfg.emitRiscvAsm || cfg.emitX64MIR || cfg.emitX64Asm || cfg.emitX64Obj {
+	if cfg.mode == "object" || cfg.coreIR || cfg.emitRiscvMIR || cfg.emitRiscvAsm || cfg.emitX64MIR || cfg.emitX64Asm || cfg.emitX64Obj || cfg.rir8 {
 		check = frontend.CheckUnit
 	}
 	if errs := check(prog); len(errs) > 0 {
@@ -555,7 +567,9 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 	if cfg.coreIR {
 		var mod *core.Module
 		var err error
-		if cfg.riscv32 {
+		if cfg.rir8 {
+			mod, err = GenCoreModuleTarget(prog, core.RIR8(), coreUnit)
+		} else if cfg.riscv32 {
 			mod, err = GenCoreModuleTarget(prog, core.RV32(), coreUnit)
 		} else {
 			mod, err = GenCoreModuleUnit(prog, cfg.linux, coreUnit)
@@ -570,6 +584,66 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 			}
 		} else {
 			os.Stdout.WriteString(text)
+		}
+		return "", nil
+	}
+	if cfg.rir8 {
+		collector := newStatsCollector(cfg)
+		collector.setTarget("rir8")
+		mod, err := GenCoreModuleTarget(prog, core.RIR8(), coreUnit)
+		if err != nil {
+			return "", fmt.Errorf("core IR: %w", err)
+		}
+		if err := optimizeCoreForMIRWithStats(mod, collector); err != nil {
+			return "", err
+		}
+		dumpStage(cfg, "core", "rir8", mod.String())
+		ir, err := rir8.LowerModule(mod)
+		if err != nil {
+			return "", fmt.Errorf("rir8 lowering: %w", err)
+		}
+		if err := rir8.Optimize(ir); err != nil {
+			return "", fmt.Errorf("rir8 optimize: %w", err)
+		}
+		dumpStage(cfg, "mir", "rir8", ir.String())
+		if cfg.emitRir8MIR {
+			collector.flush()
+			text := ir.String()
+			if cfg.outFile != "" && !isDir(cfg.outFile) {
+				if err := os.WriteFile(cfg.outFile, []byte(text), 0644); err != nil {
+					return "", err
+				}
+			} else {
+				os.Stdout.WriteString(text)
+			}
+			return "", nil
+		}
+		data, err := rir8.Encode(ir)
+		if err != nil {
+			return "", fmt.Errorf("rir8 encode: %w", err)
+		}
+		outBytes := data
+		if cfg.emitDisasm {
+			img, err := rir8.DecodeImage(data)
+			if err != nil {
+				return "", fmt.Errorf("rir8 decode: %w", err)
+			}
+			if err := rir8.VerifyImage(img); err != nil {
+				return "", fmt.Errorf("rir8 image verify: %w", err)
+			}
+			text, err := rir8.DisassembleImage(img)
+			if err != nil {
+				return "", fmt.Errorf("rir8 disasm: %w", err)
+			}
+			outBytes = []byte(text)
+		}
+		collector.flush()
+		if cfg.outFile != "" && !isDir(cfg.outFile) {
+			if err := os.WriteFile(cfg.outFile, outBytes, 0644); err != nil {
+				return "", err
+			}
+		} else {
+			os.Stdout.Write(outBytes)
 		}
 		return "", nil
 	}
@@ -1207,7 +1281,8 @@ type buildCfg struct {
 	x64SyntaxSet   bool                // -x64-syntax was supplied explicitly
 	x64SyntaxErr   string              // invalid -x64-syntax diagnostic, reported by emitProgram
 	riscv32        bool                // -target rv32: RV32 target for unified -emit-* selectors
-	rir8           bool                // -target rir8: reserved bytecode target (P3)
+	rir8           bool                // -target rir8: RIR8/V2 bytecode target
+	emitRir8MIR    bool                // -emit-mir with -target rir8: dump structured bytecode IR
 	emitDisasm     bool                // -emit-disasm: RV32 disassembly text
 	emitBytecode   bool                // -emit-bytecode: RIR8 bytecode output (P3, explicit error for now)
 	dumpStages     string              // -dump[=core|mir|all]: deterministic stage dumps to stderr
@@ -1571,7 +1646,9 @@ func parseArgs(args []string) (buildCfg, bool) {
 	// parsed, so `-emit-mir -target rv32` and `-target rv32 -emit-mir` mean the
 	// same thing.
 	if wantEmitMIR {
-		if cfg.riscv32 {
+		if cfg.rir8 {
+			cfg.emitRir8MIR = true
+		} else if cfg.riscv32 {
 			cfg.emitRiscvMIR = true
 		} else {
 			cfg.emitX64MIR = true

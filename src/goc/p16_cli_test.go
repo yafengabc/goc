@@ -116,9 +116,11 @@ func TestUnifiedUnsupportedOutputsDiagnose(t *testing.T) {
 		cfg  buildCfg
 		want string
 	}{
-		{buildCfg{rir8: true, emitBytecode: true}, "RIR8 bytecode output is not implemented"},
-		{buildCfg{emitBytecode: true}, "RIR8 bytecode output is not implemented"},
-		{buildCfg{emitDisasm: true}, "-emit-disasm currently supports -target rv32"},
+		{buildCfg{emitBytecode: true}, "requires -target rir8"},
+		{buildCfg{emitDisasm: true}, "-emit-disasm supports -target rv32 or -target rir8"},
+		{buildCfg{rir8: true, emitBytecode: true, emitDisasm: true}, "choose one of -emit-bytecode or -emit-disasm"},
+		{buildCfg{rir8: true, mode: "object"}, "-target rir8 supports"},
+		{buildCfg{rir8: true}, "-target rir8 requires one of"},
 		{buildCfg{riscv32: true, mode: "object"}, "-target rv32 currently supports"},
 		{buildCfg{targetErr: "goc: unsupported -target \"x\""}, "unsupported -target"},
 	}
