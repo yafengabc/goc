@@ -56,6 +56,22 @@ func x64AllocSpecs(layout *core.TargetInfo) []machine.RegAllocSpec {
 	}
 }
 
+// x64AllocSpecsFor returns the per-function allocation specs. Safe leaf
+// functions may use the extra caller-saved GPRs RAX/RCX/RDX to avoid
+// callee-saved register saves and reduce or remove frame setup.
+func x64AllocSpecsFor(fn *machine.Function, layout *core.TargetInfo) []machine.RegAllocSpec {
+	specs := x64AllocSpecs(layout)
+	if !x64LeafAllowsExtraGPR(fn) {
+		return specs
+	}
+	for i := range specs {
+		if specs[i].Class == machine.GPR64 {
+			specs[i].Palette = x64LeafPalette()
+		}
+	}
+	return specs
+}
+
 type x64ArgInfo struct {
 	class machine.RegClass
 	bits  int

@@ -267,13 +267,14 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 		if err := checkEmitFunctionSupported(fn); err != nil {
 			return "", fmt.Errorf("x64 emit @%s: %w", fn.Name, err)
 		}
-		res, err := machine.AllocateRegistersForClasses(fn, x64AllocSpecs(layout))
+		specs := x64AllocSpecsFor(fn, layout)
+		res, err := machine.AllocateRegistersForClasses(fn, specs)
 		if err != nil {
 			return "", fmt.Errorf("x64 regalloc @%s: %w", fn.Name, err)
 		}
 		machine.CleanupSpillSlots(fn)
 		if opts.Verify == machine.VerifyFull {
-			if err := machine.VerifyRAForClasses(fn, res, x64AllocSpecs(layout)); err != nil {
+			if err := machine.VerifyRAForClasses(fn, res, specs); err != nil {
 				return "", fmt.Errorf("x64 post-RA verify @%s: %w", fn.Name, err)
 			}
 		}
@@ -1437,8 +1438,12 @@ func (e *asmEmitter) emitCmp(dst int, in *machine.Instr) error {
 	if !ok {
 		return fmt.Errorf("unsupported cmp condition %s", in.Cond)
 	}
-	e.emitf("%s al", cc.set)
-	e.emitf("movzx %s, al", regName(dst))
+	// Write the byte result directly to the destination register instead of
+	// the fixed AL register: this avoids clobbering an allocated RAX value
+	// (and also removes a fixed-register dependency).
+	d8 := reg8Name(dst)
+	e.emitf("%s %s", cc.set, d8)
+	e.emitf("movzx %s, %s", regName(dst), d8)
 	return nil
 }
 

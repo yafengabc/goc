@@ -495,6 +495,81 @@ func TestEmitX64ShiftLeaMaskAndZeroTest(t *testing.T) {
 	}
 }
 
+func TestEmitX64CompareUsesDestinationByte(t *testing.T) {
+	fn := &machine.Function{
+		Name: "f",
+		VRegs: []*machine.VReg{
+			{ID: 0, Class: machine.GPR64, Bits: 32},
+			{ID: 1, Class: machine.GPR64, Bits: 32},
+			{ID: 2, Class: machine.GPR64, Bits: 32},
+		},
+	}
+	e := &asmEmitter{
+		fn:    fn,
+		color: map[int]int{0: RegR8, 1: RegR9, 2: RegRDI},
+		abi:   newX64ABI(core.X86_64Windows()),
+		frame: &x64Frame{saveOffsets: map[int]int64{}, allocaOffsets: map[*machine.Instr]int64{}},
+	}
+	in := &machine.Instr{
+		Op: machine.OpCmp, Dst: 0, Cond: machine.CondLt, Width: 32,
+		Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+		Args: []machine.Operand{machine.Reg(1), machine.Reg(2)},
+	}
+	if err := e.emitInstr(in); err != nil {
+		t.Fatal(err)
+	}
+	asm := e.b.String()
+	if !strings.Contains(asm, "setl r8b") || !strings.Contains(asm, "movzx r8, r8b") {
+		t.Fatalf("compare did not write the destination byte directly:\n%s", asm)
+	}
+	if strings.Contains(asm, " al") || strings.Contains(asm, "rax") {
+		t.Fatalf("compare clobbered fixed AL/RAX instead of destination byte:\n%s", asm)
+	}
+}
+
+func TestX64LeafAllowsExtraGPR(t *testing.T) {
+	leaf := &machine.Function{Name: "leaf", Entry: 0}
+	b := leaf.NewBlock("b0")
+	b.Instrs = []*machine.Instr{{
+		Op: machine.OpAddImm, Dst: 0, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+		Args: []machine.Operand{machine.Reg(1), machine.Imm(1)},
+	}}
+	if !x64LeafAllowsExtraGPR(leaf) {
+		t.Fatal("simple leaf function should allow RAX/RCX/RDX")
+	}
+	specs := x64AllocSpecsFor(leaf, core.X86_64Windows())
+	hasExtra := false
+	for _, s := range specs {
+		if s.Class != machine.GPR64 {
+			continue
+		}
+		for _, r := range s.Palette {
+			if r == RegRAX {
+				hasExtra = true
+			}
+		}
+	}
+	if !hasExtra {
+		t.Fatal("leaf allocation specs do not include RAX")
+	}
+	if x64LeafAllowsExtraGPR(&machine.Function{Name: "var", Variadic: true}) {
+		t.Fatal("variadic function must not allow extra caller-saved GPRs")
+	}
+	disallowed := []machine.Op{
+		machine.OpCall, machine.OpDiv, machine.OpRem,
+		machine.OpShl, machine.OpShr, machine.OpSar,
+		machine.OpAlloca, machine.OpVaStart, OpX64InlineAsm,
+	}
+	for _, op := range disallowed {
+		fn := &machine.Function{Name: "bad", Entry: 0}
+		blk := fn.NewBlock("b0")
+		blk.Instrs = []*machine.Instr{{Op: op, Dst: -1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1}}
+		if x64LeafAllowsExtraGPR(fn) {
+			t.Fatalf("%s must disable extra leaf caller-saved GPRs", op)
+		}
+	}
+}
+
 func TestEmitX64AndMaskSkipsRedundantSignExtend(t *testing.T) {
 	newEmitter := func() *asmEmitter {
 		fn := &machine.Function{

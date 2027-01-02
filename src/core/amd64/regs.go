@@ -90,6 +90,40 @@ func x64Palette() []int {
 	return []int{RegR8, RegR9, RegRSI, RegRDI, RegRBX, RegRBP, RegR12, RegR13, RegR14, RegR15}
 }
 
+// x64LeafPalette adds the caller-saved fixed ABI registers RAX/RCX/RDX for
+// leaf functions whose instructions cannot implicitly clobber them (no calls,
+// div/rem, variable shifts, alloca, va_start, variadic prologue, or inline
+// asm). Keeping these registers out of the normal palette avoids extending
+// live ranges across calls and implicit-def instructions; in a safe leaf they
+// remove callee-saved spills and frame setup entirely.
+func x64LeafPalette() []int {
+	return []int{RegR8, RegR9, RegRAX, RegRCX, RegRDX, RegRSI, RegRDI, RegRBX, RegRBP, RegR12, RegR13, RegR14, RegR15}
+}
+
+// x64LeafAllowsExtraGPR reports whether fn can allocate RAX/RCX/RDX safely.
+func x64LeafAllowsExtraGPR(fn *machine.Function) bool {
+	if fn == nil || fn.Variadic {
+		return false
+	}
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in == nil {
+				continue
+			}
+			switch in.Op {
+			case machine.OpCall, machine.OpDiv, machine.OpRem,
+				machine.OpShl, machine.OpShr, machine.OpSar,
+				machine.OpAlloca, machine.OpVaStart, OpX64InlineAsm:
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // x64AllocSpec builds the shared machine.RegAllocSpec for the GPR64 subset of
 // layout (Win64 or SysV64). CallClobber is derived from the shared ABI
 // descriptor; the palette is the fixed x64 GPR64 set above.

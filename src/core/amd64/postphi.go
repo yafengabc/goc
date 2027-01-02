@@ -22,18 +22,6 @@ func x64CoalesceableOp(op machine.Op) bool {
 	return false
 }
 
-// x64CoalescePalette reports whether r is an allocatable GPR that is not a
-// reserved scratch or implicit fixed register. Restricting coalescing to this
-// set keeps post-phi liveness independent of implicit ABI/div/shift clobbers.
-func x64CoalescePalette(r int) bool {
-	for _, p := range x64Palette() {
-		if p == r {
-			return true
-		}
-	}
-	return false
-}
-
 func x64ResolvePhys(op machine.Operand, color map[int]int) (int, bool) {
 	switch op.Kind {
 	case machine.OpndPhys:
@@ -379,6 +367,20 @@ func x64CoalescePhiCopies(fn *machine.Function, color map[int]int) int {
 	for _, p := range fn.Params {
 		params[p] = true
 	}
+	// Coalescing may target any register the function's allocation palette
+	// can assign. Leaf functions allow RAX/RCX/RDX as well as the base GPR set.
+	allowedPalette := x64Palette()
+	if x64LeafAllowsExtraGPR(fn) {
+		allowedPalette = x64LeafPalette()
+	}
+	inPalette := func(r int) bool {
+		for _, p := range allowedPalette {
+			if p == r {
+				return true
+			}
+		}
+		return false
+	}
 	changes := 0
 	for {
 		lv := x64ComputePhysLive(fn, color)
@@ -399,7 +401,7 @@ func x64CoalescePhiCopies(fn *machine.Function, color map[int]int) int {
 					continue
 				}
 				pReg, ok := color[p.Dst]
-				if !ok || !x64CoalescePalette(pReg) {
+				if !ok || !inPalette(pReg) {
 					continue
 				}
 				pMask := uint32(1) << uint(pReg)
@@ -414,7 +416,7 @@ func x64CoalescePhiCopies(fn *machine.Function, color map[int]int) int {
 						m.Args[0].Phys == pReg {
 						q := m.DstPhys
 						qMask := uint32(1) << uint(q)
-						if q != pReg && q >= 0 && q < 32 && x64CoalescePalette(q) &&
+						if q != pReg && q >= 0 && q < 32 && inPalette(q) &&
 							touched&qMask == 0 && bi < len(lv.liveAfter) &&
 							jj < len(lv.liveAfter[bi]) && !lv.liveAfter[bi][jj].Has(pReg) {
 							color[p.Dst] = q

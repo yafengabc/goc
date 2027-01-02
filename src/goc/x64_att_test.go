@@ -44,7 +44,7 @@ int main(void) {
 	if err != nil {
 		t.Fatalf("emit AT&T: %v\n%s", err, mir)
 	}
-	for _, want := range []string{".section .text", ".section .data", ".globl main", "movq", "addq", "ret"} {
+	for _, want := range []string{".section .text", ".section .data", ".globl main", "movq", "leaq", "ret"} {
 		if !strings.Contains(asm, want) {
 			t.Fatalf("AT&T asm missing %q:\n%s", want, asm)
 		}
@@ -127,7 +127,7 @@ int main(void) {
 		t.Fatal(err)
 	}
 	attAsm := string(data)
-	for _, want := range []string{".section .text", ".section .data", ".globl main", "movq", "addq", "ret"} {
+	for _, want := range []string{".section .text", ".section .data", ".globl main", "movq", "leal", "ret"} {
 		if !strings.Contains(attAsm, want) {
 			t.Fatalf("CLI AT&T asm missing %q:\n%s", want, attAsm)
 		}
