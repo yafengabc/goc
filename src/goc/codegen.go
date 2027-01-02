@@ -3840,6 +3840,9 @@ func genOptsCG(prog *frontend.Program, cfg genConfig) (string, *CG, error) {
 		}
 		c.insts = peepholeIR(c.insts)
 		c.insts = fuseCmpBranch(c.insts)
+		if !branchOptSkip {
+			c.insts = branchOptimize(c.insts)
+		}
 		if !algebraicIdentSkip {
 			c.insts = algebraicIdent(c.insts)
 		}

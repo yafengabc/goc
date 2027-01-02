@@ -6,6 +6,8 @@
 > **2026-12-25 第二轮（全局 DSE 解锁，HEAD=`6b00ded`）**：同轮对照改动前的 `goc_base.exe`，9 次中位数 —— bench2 **368 → 305ms（−17%）**、bsort **253 → 173ms（−32%）**、fib 136 → 137ms（持平）。累计相对 `fa43e2a`：bench2 373 → 305（−18%）、bsort 257 → 173（−33%）。optprobe 静态指令 12410 → **11896（−4.1%）**。冒泡内层循环无交换路径 19 → 16 条。（更正：本轮实际只消失了 `mov [rbp-56], rax` 一条循环头溢出；`mov [rbp-48], r13` / `mov [rbp-64], rbx` 仍在——它们随后被 `movsxd r11, dword [rbp-56]` 一类窄读真正读取，属合法存活。）回归 572 pass / 0 fail（`goa examples` 的 GUI 弹窗项是一次时序性误判，重跑 PASS）。
 >
 > **2026-12-25 第三轮（地址位移折入 SIB + rip 基址值编号）**：`sibFold` 原先对带位移的 `lea r10,[r10+r11*K±D]` 一律不动；位移其实可以整体搬进消费它的内存操作数，于是 `lea r10,[r10+r11*4+4]; mov eax,[r10]` 折成 `mov eax,[r10+r11*4+4]`（新增 `parseScaleDisp`，store 方向同样适用）。同时 `lvnBlock` 过去一见 `rip` 相对 lea 就 kill，等于放弃对全局数组基址做值编号；rip 相对地址在函数内是纯常量，改为照常编号后，`a[j]` 与 `a[j+1]` 之间那次重复的 `lea r10,[rip+G_a]` 被删除。冒泡内层无交换路径 16 → 15 条，bsort 静态 1045 → **1033 条**，optprobe 11896 → **11885**。同轮 A/B（对 `abe3859` 重建的 `goc_r2.exe`，交替计时）：bench2 **308 → 305ms（−1.0%）**，bsort 17.4–18.1 vs 18.2ms —— 本机 bsort 已缩到 17ms 量级、进程启动占大头，差异落在噪声内，**本轮收益是静态层面的，运行时间基本持平**。回归见下。
+>
+> **2027-01-02 T2.4 分支优化（局部窗口版）**：新增 `src/goc/branchopt.go` 并挂入 `-O1` 以上 pass 链（`branchOptSkip` 独立开关），按函数段（非 `.L` 标签）隔离分析：jmp 链消除（目标块仅是无条件 jmp 时跳到最终目标，检测环）、jcc→jmp 合并（`jcc L; jmp L` → `jmp L`；`jcc L; jmp M; L:` → 反转条件的 `jcc M` 并落空到 L）、相邻块合并（jmp/jcc 目标即后继标签时改落空 + 无引用 `.L` 标签清理）、不可达块删除（按 ret/jmp/jcc/loop 基本块可达性裁剪，非分支指令引用的标签保守钉住）；含 raw inline asm 的函数整段跳过。单测覆盖各形状、环、循环 `loop` 副作用与独立开关；`src/goc` 全测通过，gocregress Windows/Linux 示例腿 501 pass/0 fail（goa examples 套件本机因 PATH 缺 `diff` 未计入）。静态对照：optprobe 11885 → **11856**（-29 条）、bench2 1069 → **1066**、sortonly 1040 → **1037**、fibonly 976 → **973**。
 
 ---
 
@@ -26,7 +28,8 @@
 | ⬜ P0 | F3-R 拷贝消除（基本块本地重设计） | 待做 | 依赖 F4 拷贝链基础设施 | 预期静态 -1~2% |
 | ⬜ P1 | T2.2 尾调用优化（TCO） | 待做 | fib 29.86M 调用 | 预期 fib 4.5×→2.5-3× |
 | ⬜ P1 | LICM+IVS 循环外提/强度削减 | 待做 | bsort 边界重算 | 预期 bsort 5.3×→~4× |
-| ⬜ P2 | F5 参数装载 / F6 免影子空间 / F7 死常量 / T2.4 分支 | 待做 | — | 每项小-中 |
+| ⬜ P2 | F5 参数装载 / F6 免影子空间 / F7 死常量 | 待做 | — | 每项小-中 |
+| ✅ P2 | T2.4 分支优化（局部窗口版） | 完成 | `src/goc/branchopt.go`；`branchOptSkip` 开关 | optprobe -29 条 |
 | ⬜ P3 | T1.3 余 / T2.3 CFG / T3.3 内建 / T3.1 完整寄存器 | 待做 | — | 远期 |
 
 ---
@@ -92,7 +95,7 @@ goc 是**单趟架构**（`parser → AST → check → codegen`，codegen 产�
 | F5 | 参数装载直算 | `lea rax,[s]; mov [s2],rax; mov rcx,[s2]` → `lea rcx,[s]` | codegen 调用装载序列 | 每 call -1~2 条 | ⬜ |
 | F6 | 内部调用免影子空间 | 自家函数不从 [rsp+8..24] 读参 → 省 `sub rsp,32; add rsp,32` | codegen 调用序列（先全库扫描确认无依赖；外部 CRT/API 保留） | 每 call -2 条 | ⬜ |
 | F7 | 死常量增强 | 32 位 `mov eax,X` 零扩展=全 64 位覆写 → isDeadConstDef 视为 redef | constProp | 小 | ⬜ |
-| T2.4 | 分支优化 | jmp 链消除、jcc→jmp 合并、相邻块合并、不可达块删除 | 局部窗口版（可不依赖完整 CFG） | 中（循环体瘦身） | ⬜ |
+| T2.4 | 分支优化 | jmp 链消除、jcc→jmp 合并、相邻块合并、不可达块删除 | 局部窗口版（可不依赖完整 CFG） | 中（循环体瘦身） | ✅ |
 
 ### 批次 P3 — 远期
 
@@ -141,6 +144,7 @@ goc 是**单趟架构**（`parser → AST → check → codegen`，codegen 产�
 | — | F9 | callee-saved 源的存储只在**保存区**（`rbp-8..rbp-8n`）保留"全函数无读"限制，保存区之外按普通活跃性判 | `mov [rbp-48], r13` 等循环头溢出可删 |
 | — | F2-b | `sibFold` 把 `lea r10,[r10+r11*K±D]` 的位移搬进消费它的内存操作数（`parseScaleDisp`，load/store 双向） | `a[j+1]` 每次访问 -1 条 |
 | — | F5'-b | `lvnBlock` 不再排除 rip 相对 lea（函数内是纯常量地址），重复的全局数组基址 `lea r10,[rip+G_x]` 被值编号删除 | 每次冗余基址 -1 条 |
+| — | T2.4 | 分支优化局部窗口版：jmp 链/条件+跳转合并/相邻块落空/不可达块裁剪/无引用标签清理，`branchOptSkip` 独立开关 | optprobe 11885→11856 条 |
 | 974bb48 | 文档 | optimization-plan v3 | — |
 
 **F3 copyProp（回退记录）**：完整尝试（挂起 mov + 链替代 + 死拷贝删除），调试修复 10 个正确性 bug（子寄存器替代/writesReg 识别/文本级替换/内存操作数 flush/x86 两操作数 dstReadWrite/div 隐含 rax-rdx/emitPend 旧名/substituted 生命周期/movq-movd-cvttsd2si/pop）。mov 链-only 形态实测 -15.6% 耗时；但挂起+删除在 -O1/-Os 用户复杂函数仍破坏（28 个回归失败）→ **回退干净**，工作存 `scratch\f3_copyprop_work.diff`。结论：跨指令"挂起延迟+删除"机制不可靠 → **F3-R 重设计为基本块本地拷贝消除**。
