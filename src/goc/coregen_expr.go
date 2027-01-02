@@ -1830,7 +1830,11 @@ func (fg *funcGen) evalCall(x *frontend.Call) (*core.Value, *frontend.Type, erro
 	case "va_copy":
 		return fg.evalVaCopy(x)
 	}
-	if (x.Name == "printf" || x.Name == "fprintf") && !fg.cg.userFuncs[x.Name] {
+	// printf/fprintf specialization targets the x64 goclib lite formatter; on
+	// 32-bit targets (RV32) the module is freestanding, so keep the ordinary
+	// external variadic call (resolved by the target runtime/QEMU stubs).
+	canSpecializePrintf := fg.cg.ti == nil || fg.cg.ti.PointerBits != 32
+	if canSpecializePrintf && (x.Name == "printf" || x.Name == "fprintf") && !fg.cg.userFuncs[x.Name] {
 		repl := common.SpecializePrintfCall(x, common.PrintfQueries{
 			UserDefines:   func(name string) bool { return fg.cg.userFuncs[name] },
 			ShadowedByVar: func(name string) bool { return fg.cg.userVarNames[name] },

@@ -1113,9 +1113,10 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 				}
 			}
 			if in.Callee != nil {
-				if in.Callee.Type != nil && in.Callee.Type.Variadic {
-					return fmt.Errorf("variadic call to %s is not implemented", in.Callee.Name)
-				}
+				// Calls to external variadic functions are legalized as flattened
+				// scalar/pointer words in the standard argument registers/stack.
+				// Variadic function *definitions* (va_start/va_arg) are still
+				// rejected in lowerFunction until the va_list layout lands.
 				ci.Callee = in.Callee.Name
 			} else if in.Indirect != nil {
 				ci.Indirect = true

@@ -73,14 +73,21 @@ jobs:
         # explicitly instead of failing the build.
         continue-on-error: true
         run: |
+          sudo add-apt-repository -y universe || true
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-riscv64-unknown-elf qemu-system-misc
       - name: test matrix qemu RV32 cross-check
+        env:
+          # Ubuntu's gcc-riscv64-unknown-elf provides riscv64-unknown-elf-gcc
+          # (multilib, builds RV32 with -march=rv32im -mabi=ilp32); if the
+          # best-effort install above failed, testmatrix reports the cell as
+          # skip instead of failing.
+          GOC_RISCV32_CC: riscv64-unknown-elf-gcc
         run: |
           # Assembles/links goc's RV32 assembly with a freestanding start/link
           # script, runs the ELF under qemu-system-riscv32 (virt) and compares
-          # main's return value with the in-repo rv32run interpreter. Missing
-          # external tools are reported as skip by testmatrix.
+          # main's return value and console output with the in-repo rv32run
+          # interpreter. Missing external tools are reported as skip.
           ./bin/testmatrix -categories qemu
       - name: core race tests and fuzz smoke
         run: |

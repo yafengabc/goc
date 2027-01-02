@@ -976,12 +976,16 @@ func lastNonEmptyLine(s string) string {
 	return ""
 }
 
-func lookExternalTool(env, name string) string {
-	if p := strings.TrimSpace(os.Getenv(env)); p != "" {
-		return p
+func lookExternalTool(env string, names ...string) string {
+	if env != "" {
+		if p := strings.TrimSpace(os.Getenv(env)); p != "" {
+			return p
+		}
 	}
-	if p, err := exec.LookPath(name); err == nil {
-		return p
+	for _, name := range names {
+		if p, err := exec.LookPath(name); err == nil {
+			return p
+		}
 	}
 	return ""
 }
@@ -997,7 +1001,7 @@ func (r *runner) runQEMU() {
 		r.skipCell("qemu:rv32-bench", "rv32", "qemu", "full", "rv32 target not selected")
 		return
 	}
-	cc := lookExternalTool("GOC_RISCV32_CC", "riscv32-unknown-elf-gcc")
+	cc := lookExternalTool("GOC_RISCV32_CC", "riscv32-unknown-elf-gcc", "riscv64-unknown-elf-gcc")
 	qemu := lookExternalTool("GOC_QEMU_RISCV32", "qemu-system-riscv32")
 	if cc == "" || qemu == "" {
 		r.skipCell("qemu:rv32-bench", "rv32", "qemu", "full",
@@ -1005,7 +1009,7 @@ func (r *runner) runQEMU() {
 		return
 	}
 	var cases []string
-	for _, pat := range []string{"bench/toscc/*.c", "bench/input/*.c"} {
+	for _, pat := range []string{"bench/toscc/*.c", "bench/input/*.c", "tools/rv32qemu/testdata/*.c"} {
 		matches, _ := filepath.Glob(filepath.Join(r.root, filepath.FromSlash(pat)))
 		cases = append(cases, matches...)
 	}

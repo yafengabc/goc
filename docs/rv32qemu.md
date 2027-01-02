@@ -27,9 +27,9 @@ Push-Location src; go build -tags goc -o ..\bin\goc.exe .; Pop-Location
 参数：
 
 - `-goc`：goc 可执行文件（默认 PATH 中的 `goc`）
-- `-cc`：RISC-V 交叉编译器（默认 `riscv32-unknown-elf-gcc`）
+- `-cc`：RISC-V 交叉编译器（默认依次找 `riscv32-unknown-elf-gcc`、`riscv64-unknown-elf-gcc`；Windows MSYS2 用前者，Ubuntu `gcc-riscv64-unknown-elf` 用后者）
 - `-qemu`：QEMU system 可执行文件（默认 `qemu-system-riscv32`）
-- `-oracle`：可选，`rv32run` 路径；指定时逐例比较 QEMU 与解释器返回值
+- `-oracle`：可选，`rv32run` 路径；指定时逐例比较 QEMU 与解释器返回值以及控制台输出
 - `-work` / `-keep`：保留中间 `.s`/`.elf` 便于排查
 - `-timeout`：单用例超时（默认 30s）
 
@@ -47,15 +47,20 @@ qemu: case=matmul value=0x33154f80 status=ok asm=1886 elf=6128 ms=806.0 oracle=0
 
 - 在 `.bss` 预留 256 KiB 栈并把 `sp` 指向栈顶
 - `call main`
-- 将 `a0`（main 返回值）按 8 位十六进制写入 UART0（`0x10000000`），再输出换行
+- 在返回值前输出记录分隔符 `0x1e`，随后是按 8 位十六进制写入 UART0（`0x10000000`）的 `a0`（main 返回值）与换行；分隔符之前的字节即 guest 控制台输出
 - 写 SiFive test finisher（`0x100000`）的 `FINISHER_PASS`（`0x5555`）让 QEMU 退出 0
 - 链接脚本把入口 `_start` 放在 `0x80000000`（QEMU virt 内核加载地址）
 
-> 仅适用于返回 `int` 的 freestanding `main` 用例；不依赖 libc/syscall。需要输出/varargs/浮点的程序需另加 runtime/semihosting shim。
+同时链接一个弱符号输出 runtime（`runtime.go` 内嵌汇编，用户强符号可覆盖）：
+
+- `putchar` / `puts`：直接写 UART0
+- `printf`：支持 `%d %u %x %s %c %%` 子集（无宽度/精度/浮点；超过 a7 的变参从调用方栈读取），用 `divu/remu` 做十进制/十六进制转换
+- 普通变参调用由 goc RV32 lowering 按标量/指针 word 展平（变参函数*定义*仍明确报错，待 va_list 布局落地）；RV32 目标跳过 x64 的 printf_lite 特化，直接调用外部 `printf` 符号
+- oracle 侧 `rv32run -host-runtime` 用 Go 实现同一 `printf/puts/putchar` 子集并捕获输出；`-result-file` 把返回值单独写入文件，stdout 保持纯 guest 输出
 
 ## 与 testmatrix 集成
 
-`tools/testmatrix -categories qemu` 会构建 `rv32qemu` 和 `rv32run`，对 `bench/toscc/*.c` + `bench/input/*.c` 共 15 个用例执行上述流程；工具链不在 PATH 时该 cell 标记 `skip`，不影响默认矩阵。
+`tools/testmatrix -categories qemu` 会构建 `rv32qemu` 和 `rv32run`，对 `bench/toscc/*.c` + `bench/input/*.c` 共 15 个用例以及 `tools/rv32qemu/testdata/printf.c`（输出/返回值对拍）执行上述流程；工具链不在 PATH 时该 cell 标记 `skip`，不影响默认矩阵。
 
 ## 已验证结果（本机 Windows，MSYS2 UCRT64）
 
@@ -72,4 +77,15 @@ qemu: case=matmul value=0x33154f80 status=ok asm=1886 elf=6128 ms=806.0 oracle=0
 | array_sum | 0x0001c000 | calls_input | 0x00000a18 |
 | sort_input | 0x00021ecd | | |
 
-Linux 环境下等价命令见 `docs/testmatrix.md`；CI 如需启用，安装交叉 binutils/gcc 与 `qemu-system-misc`（提供 `qemu-system-riscv32`）后将 `qemu` 加到 `-categories` 即可。
+另经 `tools/rv32qemu/testdata/printf.c` 验证带输出用例：
+
+```text
+hello -42 world A dead 4000000000 %
+line2
+Z
+return 7
+```
+
+QEMU 与 `rv32run -host-runtime` 的控制台输出与返回值均一致。
+
+Linux 环境下等价命令见 `docs/testmatrix.md`；Ubuntu 24.04 已确认包 `gcc-riscv64-unknown-elf`（universe，提供 `riscv64-unknown-elf-gcc`，`-march=rv32im -mabi=ilp32` 可生成 RV32）与 `qemu-system-misc`（提供 `qemu-system-riscv32`），CI Linux job 以 best-effort 安装后运行 `testmatrix -categories qemu`。

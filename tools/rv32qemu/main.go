@@ -33,15 +33,18 @@ type options struct {
 }
 
 type caseResult struct {
-	Case       string
-	Hex        string
-	Value      uint32
-	Oracle     uint32
-	HasOracle  bool
-	Match      bool
-	AsmBytes   int
-	ElfBytes   int
-	DurationMS float64
+	Case         string
+	Hex          string
+	Value        uint32
+	Output       string
+	Oracle       uint32
+	OracleOutput string
+	HasOracle    bool
+	Match        bool
+	OutputMatch  bool
+	AsmBytes     int
+	ElfBytes     int
+	DurationMS   float64
 }
 
 // startupAsm is a freestanding entry stub for QEMU's virt machine:
@@ -56,6 +59,8 @@ _start:
   call main
   mv s0, a0
   li t0, 0x10000000
+  li t3, 30
+  sb t3, 0(t0)
   li t2, 28
 .Lgoc_qemu_print_loop:
   srl t3, s0, t2
@@ -99,18 +104,36 @@ SECTIONS
 
 var hexLineRe = regexp.MustCompile(`(?m)^[ \t]*([0-9a-fA-F]{8})[ \t]*\r?$`)
 
-// parseQEMUOutput extracts the 8-hex-digit return value printed by startupAsm.
-func parseQEMUOutput(output string) (uint32, string, error) {
+// markerRe matches the startupAsm return marker: RS (0x1e) + 8 hex digits at
+// the end of QEMU stdout. Everything before it is guest console output.
+var markerRe = regexp.MustCompile("\x1e([0-9a-fA-F]{8})\\r?\\n?\\s*$")
+
+// parseQEMUOutput extracts the 8-hex-digit return value printed by startupAsm
+// and returns the guest console output that preceded the marker. The plain
+// hex-line fallback keeps compatibility with hand-written fixtures/tests.
+func parseQEMUOutput(output string) (uint32, string, string, error) {
+	if loc := markerRe.FindStringSubmatchIndex(output); loc != nil {
+		m := output[loc[2]:loc[3]]
+		v, err := strconv.ParseUint(m, 16, 32)
+		if err != nil {
+			return 0, "", "", err
+		}
+		return uint32(v), strings.ToLower(m), output[:loc[0]], nil
+	}
 	matches := hexLineRe.FindAllStringSubmatch(output, -1)
 	if len(matches) == 0 {
-		return 0, "", fmt.Errorf("no 8-hex-digit result line in QEMU output %q", truncate(strings.TrimSpace(output), 200))
+		return 0, "", "", fmt.Errorf("no return marker/8-hex-digit result in QEMU output %q", truncate(strings.TrimSpace(output), 200))
 	}
 	m := matches[len(matches)-1][1]
 	v, err := strconv.ParseUint(m, 16, 32)
 	if err != nil {
-		return 0, "", err
+		return 0, "", "", err
 	}
-	return uint32(v), strings.ToLower(m), nil
+	return uint32(v), strings.ToLower(m), "", nil
+}
+
+func normalizeOutput(s string) string {
+	return strings.ReplaceAll(s, "\r\n", "\n")
 }
 
 func truncate(s string, n int) string {
@@ -173,9 +196,13 @@ func runCase(opt options, input string) (*caseResult, error) {
 	}
 	asmPath := filepath.Join(dir, base+".s")
 	startPath := filepath.Join(dir, "start.S")
+	runtimePath := filepath.Join(dir, "runtime.S")
 	ldPath := filepath.Join(dir, "link.ld")
 	elfPath := filepath.Join(dir, base+".elf")
 	if err := os.WriteFile(startPath, []byte(startupAsm), 0644); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(runtimePath, []byte(runtimeAsm), 0644); err != nil {
 		return nil, err
 	}
 	if err := os.WriteFile(ldPath, []byte(linkerScript), 0644); err != nil {
@@ -189,7 +216,7 @@ func runCase(opt options, input string) (*caseResult, error) {
 	if out, err := runCommand(ctx, opt.cc, "-march=rv32im", "-mabi=ilp32",
 		"-nostdlib", "-nostartfiles",
 		"-Wl,-T,"+ldPath, "-Wl,--build-id=none", "-Wl,-e,_start",
-		startPath, asmPath, "-o", elfPath); err != nil {
+		startPath, runtimePath, asmPath, "-o", elfPath); err != nil {
 		return nil, fmt.Errorf("assemble/link: %w\n%s", err, truncate(out, 1000))
 	}
 	qemuArgs := []string{"-machine", "virt", "-bios", "none", "-display", "none",
@@ -198,11 +225,11 @@ func runCase(opt options, input string) (*caseResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("qemu: %w", err)
 	}
-	val, hex, err := parseQEMUOutput(out)
+	val, hex, guestOut, err := parseQEMUOutput(out)
 	if err != nil {
 		return nil, err
 	}
-	res := &caseResult{Case: base, Hex: hex, Value: val, Match: true}
+	res := &caseResult{Case: base, Hex: hex, Value: val, Output: normalizeOutput(guestOut), Match: true, OutputMatch: true}
 	if st, err := os.Stat(asmPath); err == nil {
 		res.AsmBytes = int(st.Size())
 	}
@@ -212,28 +239,37 @@ func runCase(opt options, input string) (*caseResult, error) {
 	if opt.oracle != "" {
 		octx, ocancel := context.WithTimeout(context.Background(), opt.timeout)
 		defer ocancel()
-		oout, err := runCommand(octx, opt.oracle, "-entry", "main", asmPath)
+		resultFile := filepath.Join(dir, "oracle-result.txt")
+		oout, err := runCommand(octx, opt.oracle, "-host-runtime", "-result-file", resultFile, "-entry", "main", asmPath)
 		if err != nil {
 			return nil, fmt.Errorf("oracle: %w", err)
 		}
-		oval, err := parseOracleOutput(oout)
+		res.OracleOutput = normalizeOutput(oout)
+		rawResult := oout
+		if data, rerr := os.ReadFile(resultFile); rerr == nil {
+			rawResult = string(data)
+		}
+		oval, err := parseOracleOutput(rawResult)
 		if err != nil {
 			return nil, err
 		}
 		res.HasOracle = true
 		res.Oracle = oval
-		res.Match = oval == val
+		res.OutputMatch = res.Output == res.OracleOutput
+		res.Match = oval == val && res.OutputMatch
 	}
 	res.DurationMS = float64(time.Since(start).Microseconds()) / 1000.0
 	return res, nil
 }
 
-func resolveDefault(value, fallback string) string {
+func resolveDefault(value string, fallbacks ...string) string {
 	if value != "" {
 		return value
 	}
-	if p, err := exec.LookPath(fallback); err == nil {
-		return p
+	for _, name := range fallbacks {
+		if p, err := exec.LookPath(name); err == nil {
+			return p
+		}
 	}
 	return ""
 }
@@ -241,7 +277,7 @@ func resolveDefault(value, fallback string) string {
 func run() int {
 	var opt options
 	flag.StringVar(&opt.goc, "goc", "", "path to goc executable (default: goc in PATH)")
-	flag.StringVar(&opt.cc, "cc", "", "RISC-V cross compiler/linker (default: riscv32-unknown-elf-gcc in PATH)")
+	flag.StringVar(&opt.cc, "cc", "", "RISC-V cross compiler/linker (default: riscv32-unknown-elf-gcc or riscv64-unknown-elf-gcc in PATH)")
 	flag.StringVar(&opt.qemu, "qemu", "", "QEMU system binary (default: qemu-system-riscv32 in PATH)")
 	flag.StringVar(&opt.work, "work", "", "working directory (default: fresh temp dir)")
 	flag.BoolVar(&opt.keep, "keep", false, "keep intermediate .s/.elf files")
@@ -254,7 +290,7 @@ func run() int {
 		return 2
 	}
 	opt.goc = resolveDefault(opt.goc, "goc")
-	opt.cc = resolveDefault(opt.cc, "riscv32-unknown-elf-gcc")
+	opt.cc = resolveDefault(opt.cc, "riscv32-unknown-elf-gcc", "riscv64-unknown-elf-gcc")
 	opt.qemu = resolveDefault(opt.qemu, "qemu-system-riscv32")
 	if opt.goc == "" || opt.cc == "" || opt.qemu == "" {
 		fmt.Fprintf(os.Stderr, "rv32qemu: missing tool (goc=%q cc=%q qemu=%q)\n", opt.goc, opt.cc, opt.qemu)
@@ -275,10 +311,17 @@ func run() int {
 		}
 		oracle := ""
 		if res.HasOracle {
-			oracle = fmt.Sprintf(" oracle=0x%08x match=%v", res.Oracle, res.Match)
+			oracle = fmt.Sprintf(" oracle=0x%08x out_match=%v match=%v output_bytes=%d", res.Oracle, res.OutputMatch, res.Match, len(res.Output))
 		}
 		fmt.Printf("qemu: case=%s value=0x%08x status=%s asm=%d elf=%d ms=%.1f%s\n",
 			res.Case, res.Value, status, res.AsmBytes, res.ElfBytes, res.DurationMS, oracle)
+		if !res.Match && res.HasOracle {
+			if !res.OutputMatch {
+				fmt.Fprintf(os.Stderr, "rv32qemu: %s output mismatch:\n--- qemu ---\n%s\n--- oracle ---\n%s\n", res.Case, res.Output, res.OracleOutput)
+			} else if res.Oracle != res.Value {
+				fmt.Fprintf(os.Stderr, "rv32qemu: %s return mismatch: qemu=0x%08x oracle=0x%08x\n", res.Case, res.Value, res.Oracle)
+			}
+		}
 	}
 	if failed {
 		return 1
