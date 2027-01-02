@@ -1,0 +1,1095 @@
+package amd64
+
+import (
+	"fmt"
+	"strings"
+
+	"goc/core"
+	"goc/core/machine"
+)
+
+// EmitOptions controls x64 assembly emission behavior.
+type EmitOptions struct {
+	// Verify selects pre-emission verification. EmitModule defaults to full.
+	Verify machine.VerifyLevel
+}
+
+// EmitModule emits Intel-syntax x86-64 assembly (goa dialect) for the GPR64
+// scalar subset of an x64 MachineIR module, running register allocation, phi
+// elimination and frame layout as side effects. The module is mutated exactly
+// like the RV32 emitter: colors are not written back into operands, but phis
+// are removed and stack offsets assigned.
+func EmitModule(m *machine.Module) (string, error) {
+	return EmitModuleWithOptions(m, EmitOptions{Verify: machine.VerifyFull})
+}
+
+// EmitModuleWithOptions emits with an explicit verify level.
+func EmitModuleWithOptions(m *machine.Module, opts EmitOptions) (string, error) {
+	return emitModule(m, opts)
+}
+
+// x64Condition maps a machine condition to its setcc and jcc spellings.
+type x64Condition struct {
+	set string
+	jcc string
+}
+
+var condCC = map[machine.Cond]x64Condition{
+	machine.CondEq:  {"sete", "je"},
+	machine.CondNe:  {"setne", "jne"},
+	machine.CondLt:  {"setl", "jl"},
+	machine.CondLe:  {"setle", "jle"},
+	machine.CondGt:  {"setg", "jg"},
+	machine.CondGe:  {"setge", "jge"},
+	machine.CondLtu: {"setb", "jb"},
+	machine.CondLeu: {"setbe", "jbe"},
+	machine.CondGtu: {"seta", "ja"},
+	machine.CondGeu: {"setae", "jae"},
+}
+
+// binMnemonic maps register/register ALU ops to their x64 two-address mnemonic.
+var binMnemonic = map[machine.Op]string{
+	machine.OpAdd: "add", machine.OpSub: "sub", machine.OpMul: "imul",
+	machine.OpAnd: "and", machine.OpOr: "or", machine.OpXor: "xor",
+}
+
+var immMnemonic = map[machine.Op]string{
+	machine.OpAddImm: "add", machine.OpAndImm: "and", machine.OpOrImm: "or", machine.OpXorImm: "xor",
+	machine.OpShlImm: "shl", machine.OpShrImm: "shr", machine.OpSarImm: "sar",
+}
+
+var shiftMnemonic = map[machine.Op]string{
+	machine.OpShl: "shl", machine.OpShr: "shr", machine.OpSar: "sar",
+}
+
+func emitLayout(m *machine.Module) *core.TargetInfo {
+	if m != nil && m.Info != nil && m.Info.DataLayout() != nil {
+		return m.Info.DataLayout()
+	}
+	return core.X86_64Windows()
+}
+
+func x64Sym(s string) string {
+	var b strings.Builder
+	for i, r := range s {
+		ok := r == '_' || r == '.' || r == '@' || r == '$' ||
+			(r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+			(i > 0 && r >= '0' && r <= '9')
+		if ok {
+			b.WriteRune(r)
+			continue
+		}
+		if i == 0 && r >= '0' && r <= '9' {
+			b.WriteByte('_')
+			b.WriteRune(r)
+			continue
+		}
+		b.WriteByte('_')
+	}
+	if b.Len() == 0 {
+		return "x"
+	}
+	return b.String()
+}
+
+func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
+	if m == nil {
+		return "", fmt.Errorf("nil machine module")
+	}
+	layout := emitLayout(m)
+	if layout.PointerBits != 64 {
+		return "", fmt.Errorf("x64 emission requires a 64-bit target (got %s/%d)", layout.Name, layout.PointerBits)
+	}
+	abi := newX64ABI(layout)
+	if err := m.VerifyLevel(opts.Verify); err != nil {
+		return "", fmt.Errorf("x64 emission pre-verify: %w", err)
+	}
+
+	var out strings.Builder
+
+	// Extern declarations (imports / cross-module references) go first.
+	var extFns, extGlobs []string
+	for _, fn := range m.Functions {
+		if fn != nil && fn.External {
+			extFns = append(extFns, x64Sym(fn.Name))
+		}
+	}
+	for _, g := range m.Globals {
+		if g != nil && g.External {
+			extGlobs = append(extGlobs, x64Sym(g.Name))
+		}
+	}
+	for _, name := range append(extFns, extGlobs...) {
+		fmt.Fprintf(&out, "extern %s\n", name)
+	}
+
+	// Global data (.data for initialized / reloc, .bss for zero-init).
+	emitGlobals(&out, m)
+
+	out.WriteString("section .text\n")
+	for _, fn := range m.Functions {
+		if fn == nil || fn.External {
+			continue
+		}
+		res, err := machine.AllocateRegisters(fn, x64AllocSpec(layout))
+		if err != nil {
+			return "", fmt.Errorf("x64 regalloc @%s: %w", fn.Name, err)
+		}
+		machine.CleanupSpillSlots(fn)
+		if opts.Verify == machine.VerifyFull {
+			if err := machine.VerifyRA(fn, res, x64AllocSpec(layout)); err != nil {
+				return "", fmt.Errorf("x64 post-RA verify @%s: %w", fn.Name, err)
+			}
+		}
+		if err := eliminatePhis(fn, res.Color); err != nil {
+			return "", fmt.Errorf("x64 phi elimination @%s: %w", fn.Name, err)
+		}
+		fr, err := layoutFrame(fn, res.Color, abi)
+		if err != nil {
+			return "", err
+		}
+		if opts.Verify == machine.VerifyFull {
+			if err := VerifyPostRA(fn, res, fr); err != nil {
+				return "", fmt.Errorf("x64 post-frame verify @%s: %w", fn.Name, err)
+			}
+		}
+		fn.Unwind = x64UnwindInfo(fr)
+		if err := fn.Unwind.Validate(); err != nil {
+			return "", fmt.Errorf("x64 unwind metadata @%s: %w", fn.Name, err)
+		}
+		e := &asmEmitter{m: m, fn: fn, color: res.Color, frame: fr, abi: abi}
+		fmt.Fprintf(&e.b, "%s:\n", x64Sym(fn.Name))
+		if err := e.emitPrologue(fn, res.ParamColors); err != nil {
+			return "", fmt.Errorf("x64 emit @%s: %w", fn.Name, err)
+		}
+		nextNonNil := func(idx int) int {
+			for j := idx + 1; j < len(fn.Blocks); j++ {
+				if fn.Blocks[j] != nil {
+					return j
+				}
+			}
+			return -1
+		}
+		for bi, b := range fn.Blocks {
+			if b == nil {
+				continue
+			}
+			e.nextBlock = nextNonNil(bi)
+			fmt.Fprintf(&e.b, "%s:\n", blockLabel(fn.Name, bi))
+			for _, in := range b.Instrs {
+				if err := e.emitInstr(in); err != nil {
+					return "", fmt.Errorf("x64 emit @%s b%d: %w", fn.Name, bi, err)
+				}
+			}
+		}
+		out.WriteString(e.b.String())
+	}
+	return out.String(), nil
+}
+
+type asmEmitter struct {
+	b         strings.Builder
+	m         *machine.Module
+	fn        *machine.Function
+	color     map[int]int
+	frame     *x64Frame
+	abi       core.TargetABI
+	labelSeq  int
+	nextBlock int
+}
+
+func blockLabel(fnName string, idx int) string {
+	return fmt.Sprintf(".L%s_b%d", x64Sym(fnName), idx)
+}
+
+func (e *asmEmitter) emitf(format string, args ...any) {
+	fmt.Fprintf(&e.b, "\t"+format+"\n", args...)
+}
+
+func (e *asmEmitter) newLabel(prefix string) string {
+	e.labelSeq++
+	return fmt.Sprintf(".L%s_%s%d", x64Sym(e.fn.Name), prefix, e.labelSeq)
+}
+
+func (e *asmEmitter) regOf(op machine.Operand) (int, error) {
+	switch op.Kind {
+	case machine.OpndPhys:
+		return op.Phys, nil
+	case machine.OpndReg:
+		c, ok := e.color[op.Reg]
+		if !ok {
+			return 0, fmt.Errorf("v%d has no allocated register", op.Reg)
+		}
+		return c, nil
+	}
+	return 0, fmt.Errorf("operand %s is not a register", op)
+}
+
+func (e *asmEmitter) dstOf(in *machine.Instr) (int, error) {
+	if in.HasPhysDst {
+		return in.DstPhys, nil
+	}
+	if in.Dst < 0 {
+		return 0, fmt.Errorf("instruction %s has no destination", in.Op)
+	}
+	c, ok := e.color[in.Dst]
+	if !ok {
+		return 0, fmt.Errorf("v%d has no allocated register", in.Dst)
+	}
+	return c, nil
+}
+
+// operandReg returns a register holding op, materializing immediates/symbols
+// into tmp when needed.
+func (e *asmEmitter) operandReg(op machine.Operand, tmp int) (int, error) {
+	switch op.Kind {
+	case machine.OpndPhys, machine.OpndReg:
+		return e.regOf(op)
+	case machine.OpndImm:
+		e.emitf("mov %s, %d", regName(tmp), op.Imm)
+		return tmp, nil
+	case machine.OpndSym:
+		e.emitLa(tmp, op)
+		return tmp, nil
+	}
+	return 0, fmt.Errorf("cannot use operand %s as a register", op)
+}
+
+// emitLoadOperand materializes op into physical register dst.
+func (e *asmEmitter) emitLoadOperand(dst int, op machine.Operand) error {
+	switch op.Kind {
+	case machine.OpndImm:
+		e.emitf("mov %s, %d", regName(dst), op.Imm)
+	case machine.OpndSym:
+		e.emitLa(dst, op)
+	case machine.OpndPhys, machine.OpndReg:
+		r, err := e.regOf(op)
+		if err != nil {
+			return err
+		}
+		if r != dst {
+			e.emitf("mov %s, %s", regName(dst), regName(r))
+		}
+	default:
+		return fmt.Errorf("unsupported move source %s", op)
+	}
+	return nil
+}
+
+func (e *asmEmitter) emitLa(dst int, op machine.Operand) {
+	if op.Sym == "" {
+		e.emitf("mov %s, 0", regName(dst))
+		return
+	}
+	if op.Offset == 0 {
+		e.emitf("lea %s, [rip+%s]", regName(dst), op.Sym)
+	} else {
+		e.emitf("lea %s, [rip+%s%+d]", regName(dst), op.Sym, op.Offset)
+	}
+}
+
+// memOperand renders a memory operand: register base+offset or stack slot.
+func (e *asmEmitter) memOperand(op machine.Operand) (string, error) {
+	switch op.Kind {
+	case machine.OpndPhys:
+		return regMem(op.Phys, op.Offset), nil
+	case machine.OpndReg:
+		r, err := e.regOf(op)
+		if err != nil {
+			return "", err
+		}
+		return regMem(r, op.Offset), nil
+	case machine.OpndSlot:
+		if op.Slot < 0 || op.Slot >= len(e.fn.Slots) || e.fn.Slots[op.Slot] == nil {
+			return "", fmt.Errorf("invalid stack slot %d", op.Slot)
+		}
+		return regMem(RegRSP, e.fn.Slots[op.Slot].Offset+op.Offset), nil
+	}
+	return "", fmt.Errorf("unsupported memory base operand %s", op)
+}
+
+func regMem(r int, off int64) string {
+	if off == 0 {
+		return "[" + regName(r) + "]"
+	}
+	return fmt.Sprintf("[%s%+d]", regName(r), off)
+}
+
+// memWithWidth prefixes a memory operand with its size keyword for narrow
+// accesses (needed when the other operand's register name cannot encode width).
+func memWithWidth(mem string, bits int) string {
+	switch bits {
+	case 8:
+		return "byte " + mem
+	case 16:
+		return "word " + mem
+	case 32:
+		return "dword " + mem
+	case 64:
+		return "qword " + mem
+	}
+	return mem
+}
+
+// emitBinary handles the x64 two-address ALU ops dst = a OP b. The second
+// source is preserved through scratch when it aliases dst.
+func (e *asmEmitter) emitBinary(in *machine.Instr, a, b machine.Operand, mnem string) error {
+	d, err := e.dstOf(in)
+	if err != nil {
+		return err
+	}
+	ar, err := e.regOf(a)
+	if err != nil {
+		return err
+	}
+	br, err := e.regOf(b)
+	if err != nil {
+		return err
+	}
+	if br == d {
+		e.emitf("mov %s, %s", regName(scratch1), regName(br))
+		br = scratch1
+	}
+	if ar != d {
+		e.emitf("mov %s, %s", regName(d), regName(ar))
+	}
+	e.emitf("%s %s, %s", mnem, regName(d), regName(br))
+	return nil
+}
+
+func (e *asmEmitter) emitImmBin(in *machine.Instr, a machine.Operand, imm int64, mnem string) error {
+	d, err := e.dstOf(in)
+	if err != nil {
+		return err
+	}
+	ar, err := e.regOf(a)
+	if err != nil {
+		return err
+	}
+	if ar != d {
+		e.emitf("mov %s, %s", regName(d), regName(ar))
+	}
+	e.emitf("%s %s, %d", mnem, regName(d), imm)
+	return nil
+}
+
+func (e *asmEmitter) emitPrologue(fn *machine.Function, paramColors []int) error {
+	if e.frame.size > 0 {
+		e.emitf("sub %s, %d", regName(RegRSP), e.frame.size)
+	}
+	for _, r := range e.frame.savedRegs {
+		e.emitf("mov [%s+%d], %s", regName(RegRSP), e.frame.saveOffsets[r], regName(r))
+	}
+	return e.emitParams(fn, paramColors)
+}
+
+func (e *asmEmitter) emitParams(fn *machine.Function, paramColors []int) error {
+	if len(fn.ParamBits) != len(fn.Params) {
+		return fmt.Errorf("parameter signature mismatch (%d vs %d)", len(fn.ParamBits), len(fn.Params))
+	}
+	argRegs := e.abi.IntArgRegs()
+	nInt := len(argRegs)
+	spilled := func(i int) bool { return i < len(fn.ParamSlots) && fn.ParamSlots[i] >= 0 }
+
+	// 1. Spilled register parameters: store the incoming ABI register before
+	// any parallel parameter move can overwrite it.
+	for i := range fn.Params {
+		if !spilled(i) || i >= nInt {
+			continue
+		}
+		slot := fn.Slots[fn.ParamSlots[i]]
+		e.emitf("mov %s, %s", regMem(RegRSP, slot.Offset), regName(argRegs[i]))
+	}
+	// 2. Register parameters: a true parallel copy handles cycles.
+	var moves []parallelMove
+	for i := range fn.Params {
+		if i >= nInt || spilled(i) {
+			continue
+		}
+		if i >= len(paramColors) || paramColors[i] < 0 {
+			return fmt.Errorf("parameter %d has no color", i)
+		}
+		moves = append(moves, parallelMove{dst: paramColors[i], src: machine.Phys(argRegs[i])})
+	}
+	for _, in := range resolveParallel(moves, scratch0) {
+		if err := e.emitInstr(in); err != nil {
+			return err
+		}
+	}
+	// 3. Stack parameters, after register moves so their colors may reuse the
+	// (now dead) incoming ABI registers.
+	for i := range fn.Params {
+		if i < nInt || spilled(i) {
+			continue
+		}
+		if i >= len(paramColors) || paramColors[i] < 0 {
+			return fmt.Errorf("parameter %d has no color", i)
+		}
+		inOff := e.frame.size + 8 + paramStackOffset(e.abi, i)
+		e.emitf("mov %s, [%s+%d]", regName(paramColors[i]), regName(RegRSP), inOff)
+	}
+	return nil
+}
+
+func (e *asmEmitter) emitEpilogue(in *machine.Instr) error {
+	if len(in.Args) == 1 {
+		r, err := e.regOf(in.Args[0])
+		if err != nil {
+			return err
+		}
+		if r != RegRAX {
+			e.emitf("mov %s, %s", regName(RegRAX), regName(r))
+		}
+	}
+	for i := len(e.frame.savedRegs) - 1; i >= 0; i-- {
+		r := e.frame.savedRegs[i]
+		e.emitf("mov %s, [%s+%d]", regName(r), regName(RegRSP), e.frame.saveOffsets[r])
+	}
+	if e.frame.size > 0 {
+		e.emitf("add %s, %d", regName(RegRSP), e.frame.size)
+	}
+	e.emitf("ret")
+	return nil
+}
+
+func (e *asmEmitter) emitCall(in *machine.Instr) error {
+	args := in.Args
+	var targetOp machine.Operand
+	if in.Indirect {
+		if len(args) == 0 {
+			return fmt.Errorf("indirect call without target")
+		}
+		targetOp = args[0]
+		args = args[1:]
+	} else if in.Callee == "" {
+		return fmt.Errorf("direct call without callee")
+	}
+	argRegs := e.abi.IntArgRegs()
+	nInt := len(argRegs)
+	// Stack arguments first, before register moves clobber sources.
+	for i := nInt; i < len(args); i++ {
+		off := e.abi.ShadowBytes() + int64(i-nInt)*int64(e.abi.WordBytes())
+		r, err := e.operandReg(args[i], scratch1)
+		if err != nil {
+			return fmt.Errorf("call stack arg %d: %w", i, err)
+		}
+		e.emitf("mov [%s+%d], %s", regName(RegRSP), off, regName(r))
+	}
+	var moves []parallelMove
+	for i := 0; i < len(args) && i < nInt; i++ {
+		var src machine.Operand
+		switch args[i].Kind {
+		case machine.OpndReg, machine.OpndPhys:
+			r, err := e.regOf(args[i])
+			if err != nil {
+				return err
+			}
+			src = machine.Phys(r)
+		case machine.OpndImm, machine.OpndSym:
+			src = args[i]
+		default:
+			return fmt.Errorf("call arg %d: unsupported operand %s", i, args[i])
+		}
+		moves = append(moves, parallelMove{dst: argRegs[i], src: src})
+	}
+	for _, cp := range resolveParallel(moves, scratch0) {
+		if err := e.emitInstr(cp); err != nil {
+			return err
+		}
+	}
+	if in.Indirect {
+		r, err := e.regOf(targetOp)
+		if err != nil {
+			return fmt.Errorf("indirect call target: %w", err)
+		}
+		e.emitf("call %s", regName(r))
+	} else {
+		e.emitf("call %s", x64Sym(in.Callee))
+	}
+	if in.Dst >= 0 {
+		d, err := e.dstOf(in)
+		if err != nil {
+			return err
+		}
+		if d != RegRAX {
+			e.emitf("mov %s, %s", regName(d), regName(RegRAX))
+		}
+	}
+	return nil
+}
+
+func (e *asmEmitter) emitCmp(dst int, in *machine.Instr) error {
+	if len(in.Args) != 2 {
+		return fmt.Errorf("cmp needs 2 operands")
+	}
+	a, err := e.operandReg(in.Args[0], scratch1)
+	if err != nil {
+		return fmt.Errorf("cmp lhs: %w", err)
+	}
+	b, err := e.operandReg(in.Args[1], scratch0)
+	if err != nil {
+		return fmt.Errorf("cmp rhs: %w", err)
+	}
+	cc, ok := condCC[in.Cond]
+	if !ok {
+		return fmt.Errorf("unsupported cmp condition %s", in.Cond)
+	}
+	e.emitf("cmp %s, %s", regName(a), regName(b))
+	e.emitf("%s al", cc.set)
+	e.emitf("movzx %s, al", regName(dst))
+	return nil
+}
+
+// emitCondBr emits a branch on a materialized 0/1 condition vreg.
+func (e *asmEmitter) emitCondBr(in *machine.Instr) error {
+	if len(in.Args) != 1 {
+		return fmt.Errorf("condbr needs condition operand")
+	}
+	if in.True == in.False {
+		if in.True != e.nextBlock {
+			e.emitf("jmp %s", blockLabel(e.fn.Name, in.True))
+		}
+		return nil
+	}
+	cond, err := e.regOf(in.Args[0])
+	if err != nil {
+		return fmt.Errorf("condbr condition: %w", err)
+	}
+	trueL := blockLabel(e.fn.Name, in.True)
+	falseL := blockLabel(e.fn.Name, in.False)
+	e.emitf("test %s, %s", regName(cond), regName(cond))
+	switch {
+	case in.True == e.nextBlock:
+		e.emitf("jz %s", falseL)
+	case in.False == e.nextBlock:
+		e.emitf("jnz %s", trueL)
+	default:
+		e.emitf("jnz %s", trueL)
+		e.emitf("jmp %s", falseL)
+	}
+	return nil
+}
+
+// emitCmpJcc emits the fused compare-and-branch terminator (OpX64CmpJcc).
+func (e *asmEmitter) emitCmpJcc(in *machine.Instr) error {
+	if len(in.Args) != 2 {
+		return fmt.Errorf("x64cmpjcc needs 2 operands")
+	}
+	cc, ok := condCC[in.Cond]
+	if !ok {
+		return fmt.Errorf("unsupported condition %s", in.Cond)
+	}
+	a, err := e.operandReg(in.Args[0], scratch1)
+	if err != nil {
+		return err
+	}
+	b, err := e.operandReg(in.Args[1], scratch0)
+	if err != nil {
+		return err
+	}
+	e.emitf("cmp %s, %s", regName(a), regName(b))
+	e.emitJcc(in.True, in.False, cc.jcc)
+	return nil
+}
+
+// emitJcc emits the conditional branch sequence jcc true; (jmp false).
+func (e *asmEmitter) emitJcc(t, f int, jcc string) {
+	trueL := blockLabel(e.fn.Name, t)
+	falseL := blockLabel(e.fn.Name, f)
+	switch {
+	case t == e.nextBlock:
+		e.emitf("j%s %s", invertJcc(jcc), falseL)
+	case f == e.nextBlock:
+		e.emitf("j%s %s", jcc, trueL)
+	default:
+		e.emitf("j%s %s", jcc, trueL)
+		e.emitf("jmp %s", falseL)
+	}
+}
+
+func invertJcc(jcc string) string {
+	switch jcc {
+	case "je":
+		return "jne"
+	case "jne":
+		return "je"
+	case "jl":
+		return "jge"
+	case "jge":
+		return "jl"
+	case "jle":
+		return "jg"
+	case "jg":
+		return "jle"
+	case "jb":
+		return "jae"
+	case "jae":
+		return "jb"
+	case "jbe":
+		return "ja"
+	case "ja":
+		return "jbe"
+	}
+	return jcc
+}
+
+func (e *asmEmitter) emitSelect(dst int, in *machine.Instr) error {
+	if len(in.Args) != 3 {
+		return fmt.Errorf("select needs 3 operands")
+	}
+	cond, err := e.regOf(in.Args[0])
+	if err != nil {
+		return fmt.Errorf("select condition: %w", err)
+	}
+	lElse := e.newLabel("sel_else")
+	lEnd := e.newLabel("sel_end")
+	e.emitf("test %s, %s", regName(cond), regName(cond))
+	e.emitf("jz %s", lElse)
+	if err := e.emitLoadOperand(dst, in.Args[1]); err != nil {
+		return err
+	}
+	e.emitf("jmp %s", lEnd)
+	fmt.Fprintf(&e.b, "%s:\n", lElse)
+	if err := e.emitLoadOperand(dst, in.Args[2]); err != nil {
+		return err
+	}
+	fmt.Fprintf(&e.b, "%s:\n", lEnd)
+	return nil
+}
+
+func (e *asmEmitter) emitLoad(dst int, in *machine.Instr) error {
+	if len(in.Args) != 1 {
+		return fmt.Errorf("load needs address operand")
+	}
+	mem, err := e.memOperand(in.Args[0])
+	if err != nil {
+		return err
+	}
+	switch in.Width {
+	case 64:
+		e.emitf("mov %s, %s", regName(dst), mem)
+	case 32:
+		if in.Signed {
+			e.emitf("movsxd %s, %s", regName(dst), memWithWidth(mem, 32))
+		} else {
+			e.emitf("mov %s, %s", reg32Name(dst), mem)
+		}
+	case 16:
+		if in.Signed {
+			e.emitf("movsx %s, %s", regName(dst), memWithWidth(mem, 16))
+		} else {
+			e.emitf("movzx %s, %s", regName(dst), memWithWidth(mem, 16))
+		}
+	case 8:
+		if in.Signed {
+			e.emitf("movsx %s, %s", regName(dst), memWithWidth(mem, 8))
+		} else {
+			e.emitf("movzx %s, %s", regName(dst), memWithWidth(mem, 8))
+		}
+	default:
+		return fmt.Errorf("x64 emission: unsupported load width %d", in.Width)
+	}
+	return nil
+}
+
+func (e *asmEmitter) emitStore(in *machine.Instr) error {
+	if len(in.Args) != 2 {
+		return fmt.Errorf("store needs address and value")
+	}
+	mem, err := e.memOperand(in.Args[0])
+	if err != nil {
+		return err
+	}
+	v, err := e.operandReg(in.Args[1], scratch1)
+	if err != nil {
+		return err
+	}
+	switch in.Width {
+	case 64:
+		e.emitf("mov %s, %s", mem, regName(v))
+	case 32:
+		e.emitf("mov %s, %s", mem, reg32Name(v))
+	case 16:
+		e.emitf("mov %s, %s", mem, reg16Name(v))
+	case 8:
+		e.emitf("mov %s, %s", mem, reg8Name(v))
+	default:
+		return fmt.Errorf("x64 emission: unsupported store width %d", in.Width)
+	}
+	return nil
+}
+
+func (e *asmEmitter) emitExtend(in *machine.Instr, sext bool) error {
+	if len(in.Args) != 1 {
+		return fmt.Errorf("extend needs one operand")
+	}
+	d, err := e.dstOf(in)
+	if err != nil {
+		return err
+	}
+	src := in.Args[0]
+	srcPhys, err := e.regOf(src)
+	if err != nil {
+		return err
+	}
+	srcBits := 64
+	if src.Kind == machine.OpndReg && src.Reg < len(e.fn.VRegs) && e.fn.VRegs[src.Reg] != nil {
+		srcBits = e.fn.VRegs[src.Reg].Bits
+	}
+	switch {
+	case srcBits >= 64:
+		if srcPhys != d {
+			e.emitf("mov %s, %s", regName(d), regName(srcPhys))
+		}
+	case srcBits == 32:
+		if sext {
+			e.emitf("movsxd %s, %s", regName(d), reg32Name(srcPhys))
+		} else {
+			// A 32-bit register write zero-extends into the 64-bit register,
+			// so this is the zero-extension even when src and dst share a color.
+			e.emitf("mov %s, %s", reg32Name(d), reg32Name(srcPhys))
+		}
+	case srcBits == 16:
+		if sext {
+			e.emitf("movsx %s, %s", regName(d), reg16Name(srcPhys))
+		} else {
+			e.emitf("movzx %s, %s", regName(d), reg16Name(srcPhys))
+		}
+	case srcBits == 8:
+		if sext {
+			e.emitf("movsx %s, %s", regName(d), reg8Name(srcPhys))
+		} else {
+			e.emitf("movzx %s, %s", regName(d), reg8Name(srcPhys))
+		}
+	default:
+		if srcPhys != d {
+			e.emitf("mov %s, %s", regName(d), regName(srcPhys))
+		}
+	}
+	return nil
+}
+
+func (e *asmEmitter) emitInstr(in *machine.Instr) error {
+	if in == nil {
+		return nil
+	}
+	if in.Op == machine.OpPhi {
+		return fmt.Errorf("phi survived phi elimination")
+	}
+	switch in.Op {
+	case machine.OpNop:
+		return nil
+	case machine.OpLi:
+		d, err := e.dstOf(in)
+		if err != nil {
+			return err
+		}
+		if len(in.Args) != 1 || in.Args[0].Kind != machine.OpndImm {
+			return fmt.Errorf("li malformed")
+		}
+		e.emitf("mov %s, %d", regName(d), in.Args[0].Imm)
+		return nil
+	case machine.OpLa:
+		d, err := e.dstOf(in)
+		if err != nil {
+			return err
+		}
+		if len(in.Args) != 1 || in.Args[0].Kind != machine.OpndSym {
+			return fmt.Errorf("la malformed")
+		}
+		e.emitLa(d, in.Args[0])
+		return nil
+	case machine.OpMv:
+		d, err := e.dstOf(in)
+		if err != nil {
+			return err
+		}
+		if len(in.Args) != 1 {
+			return fmt.Errorf("mv malformed")
+		}
+		return e.emitLoadOperand(d, in.Args[0])
+	case machine.OpAlloca:
+		d, err := e.dstOf(in)
+		if err != nil {
+			return err
+		}
+		off, ok := e.frame.allocaOffsets[in]
+		if !ok {
+			return fmt.Errorf("alloca has no frame slot")
+		}
+		e.emitf("lea %s, [%s+%d]", regName(d), regName(RegRSP), off)
+		return nil
+	case machine.OpAdd, machine.OpSub, machine.OpMul, machine.OpAnd, machine.OpOr, machine.OpXor:
+		mn, ok := binMnemonic[in.Op]
+		if !ok {
+			return fmt.Errorf("no mnemonic for %s", in.Op)
+		}
+		if len(in.Args) != 2 {
+			return fmt.Errorf("%s needs 2 operands", in.Op)
+		}
+		return e.emitBinary(in, in.Args[0], in.Args[1], mn)
+	case machine.OpAddImm, machine.OpAndImm, machine.OpOrImm, machine.OpXorImm:
+		mn, ok := immMnemonic[in.Op]
+		if !ok {
+			return fmt.Errorf("no mnemonic for %s", in.Op)
+		}
+		if len(in.Args) != 2 || in.Args[1].Kind != machine.OpndImm {
+			return fmt.Errorf("%s needs immediate second operand", in.Op)
+		}
+		return e.emitImmBin(in, in.Args[0], in.Args[1].Imm, mn)
+	case machine.OpShl, machine.OpShr, machine.OpSar:
+		if len(in.Args) != 2 {
+			return fmt.Errorf("%s needs 2 operands", in.Op)
+		}
+		d, err := e.dstOf(in)
+		if err != nil {
+			return err
+		}
+		mn := shiftMnemonic[in.Op]
+		cnt, err := e.regOf(in.Args[1])
+		if err != nil {
+			return err
+		}
+		e.emitf("mov %s, %s", regName(RegRCX), regName(cnt))
+		v, err := e.regOf(in.Args[0])
+		if err != nil {
+			return err
+		}
+		if v != d {
+			e.emitf("mov %s, %s", regName(d), regName(v))
+		}
+		e.emitf("%s %s, cl", mn, regName(d))
+		return nil
+	case machine.OpShlImm, machine.OpShrImm, machine.OpSarImm:
+		mn, ok := immMnemonic[in.Op]
+		if !ok {
+			return fmt.Errorf("no mnemonic for %s", in.Op)
+		}
+		if len(in.Args) != 2 || in.Args[1].Kind != machine.OpndImm {
+			return fmt.Errorf("%s needs immediate second operand", in.Op)
+		}
+		return e.emitImmBin(in, in.Args[0], in.Args[1].Imm, mn)
+	case machine.OpDiv, machine.OpRem:
+		return e.emitDivRem(in)
+	case machine.OpCmp:
+		d, err := e.dstOf(in)
+		if err != nil {
+			return err
+		}
+		return e.emitCmp(d, in)
+	case machine.OpSelect:
+		d, err := e.dstOf(in)
+		if err != nil {
+			return err
+		}
+		return e.emitSelect(d, in)
+	case machine.OpZExt:
+		return e.emitExtend(in, false)
+	case machine.OpSExt:
+		return e.emitExtend(in, true)
+	case machine.OpTrunc, machine.OpBitCast:
+		d, err := e.dstOf(in)
+		if err != nil {
+			return err
+		}
+		if len(in.Args) != 1 {
+			return fmt.Errorf("%s needs one operand", in.Op)
+		}
+		return e.emitLoadOperand(d, in.Args[0])
+	case machine.OpLoad:
+		d, err := e.dstOf(in)
+		if err != nil {
+			return err
+		}
+		return e.emitLoad(d, in)
+	case machine.OpStore:
+		return e.emitStore(in)
+	case machine.OpBr:
+		if in.Target < 0 || in.Target >= len(e.fn.Blocks) {
+			return fmt.Errorf("br bad target b%d", in.Target)
+		}
+		if in.Target != e.nextBlock {
+			e.emitf("jmp %s", blockLabel(e.fn.Name, in.Target))
+		}
+		return nil
+	case machine.OpCondBr:
+		return e.emitCondBr(in)
+	case machine.OpSwitch:
+		return e.emitSwitch(in)
+	case machine.OpCall:
+		return e.emitCall(in)
+	case machine.OpRet:
+		return e.emitEpilogue(in)
+	case machine.OpUnreachable:
+		e.emitf("ud2")
+		return nil
+	case OpX64CmpJcc:
+		return e.emitCmpJcc(in)
+	case OpX64Cmp:
+		if len(in.Args) != 2 {
+			return fmt.Errorf("x64cmp needs 2 operands")
+		}
+		a, err := e.operandReg(in.Args[0], scratch1)
+		if err != nil {
+			return err
+		}
+		b, err := e.operandReg(in.Args[1], scratch0)
+		if err != nil {
+			return err
+		}
+		e.emitf("cmp %s, %s", regName(a), regName(b))
+		return nil
+	case OpX64Jcc:
+		cc, ok := condCC[in.Cond]
+		if !ok {
+			return fmt.Errorf("unsupported condition %s", in.Cond)
+		}
+		e.emitJcc(in.True, in.False, cc.jcc)
+		return nil
+	case OpX64Lea:
+		d, err := e.dstOf(in)
+		if err != nil {
+			return err
+		}
+		if len(in.Args) != 1 {
+			return fmt.Errorf("x64lea needs one operand")
+		}
+		op := in.Args[0]
+		if op.Kind == machine.OpndSym {
+			e.emitLa(d, op)
+			return nil
+		}
+		mem, err := e.memOperand(op)
+		if err != nil {
+			return err
+		}
+		e.emitf("lea %s, %s", regName(d), mem)
+		return nil
+	}
+	return fmt.Errorf("x64 emission: unsupported machine op %s", in.Op)
+}
+
+func (e *asmEmitter) emitDivRem(in *machine.Instr) error {
+	if len(in.Args) != 2 {
+		return fmt.Errorf("%s needs 2 operands", in.Op)
+	}
+	d, err := e.dstOf(in)
+	if err != nil {
+		return err
+	}
+	a, err := e.operandReg(in.Args[0], scratch1)
+	if err != nil {
+		return err
+	}
+	b, err := e.operandReg(in.Args[1], scratch0)
+	if err != nil {
+		return err
+	}
+	if a != RegRAX {
+		e.emitf("mov %s, %s", regName(RegRAX), regName(a))
+	}
+	if in.Unsigned {
+		e.emitf("xor %s, %s", reg32Name(RegRDX), reg32Name(RegRDX))
+	} else {
+		e.emitf("cqo")
+	}
+	if in.Unsigned {
+		e.emitf("div %s", regName(b))
+	} else {
+		e.emitf("idiv %s", regName(b))
+	}
+	src := RegRAX
+	if in.Op == machine.OpRem {
+		src = RegRDX
+	}
+	if d != src {
+		e.emitf("mov %s, %s", regName(d), regName(src))
+	}
+	return nil
+}
+
+func (e *asmEmitter) emitSwitch(in *machine.Instr) error {
+	if len(in.Args) != 1 {
+		return fmt.Errorf("switch needs value")
+	}
+	val, err := e.regOf(in.Args[0])
+	if err != nil {
+		return err
+	}
+	for _, c := range in.Cases {
+		if c.Dest < 0 || c.Dest >= len(e.fn.Blocks) {
+			return fmt.Errorf("switch bad case target b%d", c.Dest)
+		}
+		if fitsImm32(c.Value) {
+			e.emitf("cmp %s, %d", regName(val), c.Value)
+		} else {
+			e.emitf("mov %s, %d", regName(scratch1), c.Value)
+			e.emitf("cmp %s, %s", regName(val), regName(scratch1))
+		}
+		e.emitf("je %s", blockLabel(e.fn.Name, c.Dest))
+	}
+	if in.Default < 0 || in.Default >= len(e.fn.Blocks) {
+		return fmt.Errorf("switch bad default target b%d", in.Default)
+	}
+	if in.Default != e.nextBlock {
+		e.emitf("jmp %s", blockLabel(e.fn.Name, in.Default))
+	}
+	return nil
+}
+
+func emitGlobals(out *strings.Builder, m *machine.Module) {
+	var data, bss strings.Builder
+	hasData, hasBss := false, false
+	for _, g := range m.Globals {
+		if g == nil || g.External {
+			continue
+		}
+		name := x64Sym(g.Name)
+		if len(g.Relocs) > 0 || (len(g.Init) > 0) {
+			if !hasData {
+				data.WriteString("section .data\n")
+				hasData = true
+			}
+			fmt.Fprintf(&data, "%s:\n", name)
+			if len(g.Relocs) > 0 {
+				for _, r := range g.Relocs {
+					sym := x64Sym(r.Symbol)
+					if r.Addend != 0 {
+						fmt.Fprintf(&data, "\tdq %s%+d\n", sym, r.Addend)
+					} else {
+						fmt.Fprintf(&data, "\tdq %s\n", sym)
+					}
+				}
+			} else {
+				emitByteRange(&data, g.Init)
+			}
+			continue
+		}
+		if !hasBss {
+			bss.WriteString("section .bss\n")
+			hasBss = true
+		}
+		fmt.Fprintf(&bss, "%s resb %d\n", name, g.Size)
+	}
+	if hasData {
+		out.WriteString(data.String())
+	}
+	if hasBss {
+		out.WriteString(bss.String())
+	}
+}
+
+func emitByteRange(b *strings.Builder, data []byte) {
+	for i := 0; i < len(data); {
+		j := i + 1
+		for j < len(data) && j-i < 16 {
+			j++
+		}
+		var parts []string
+		for k := i; k < j; k++ {
+			parts = append(parts, fmt.Sprintf("%d", data[k]))
+		}
+		fmt.Fprintf(b, "\tdb %s\n", strings.Join(parts, ", "))
+		i = j
+	}
+}
