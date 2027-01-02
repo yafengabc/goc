@@ -423,13 +423,36 @@ func (e *asmEmitter) emitImmBin(in *machine.Instr, a machine.Operand, imm int64,
 }
 
 func (e *asmEmitter) emitPrologue(fn *machine.Function, paramColors []int) error {
-	if e.frame.size > 0 {
+	// Large frames must touch each new stack page in order so the OS moves
+	// the guard page; a single `sub rsp, N` followed by a write near rsp can
+	// fault past an uncommitted page on Windows. Frames below one page need no
+	// probe.
+	if e.frame.size >= 4096 {
+		e.emitLargeStackAlloc(e.frame.size)
+	} else if e.frame.size > 0 {
 		e.emitf("sub %s, %d", regName(RegRSP), e.frame.size)
 	}
 	for _, r := range e.frame.savedRegs {
 		e.emitf("mov [%s+%d], %s", regName(RegRSP), e.frame.saveOffsets[r], regName(r))
 	}
 	return e.emitParams(fn, paramColors)
+}
+
+func (e *asmEmitter) emitLargeStackAlloc(size int64) {
+	loop := e.newLabel("probe")
+	done := e.newLabel("probed")
+	e.emitf("mov %s, %d", regName(RegRAX), size)
+	fmt.Fprintf(&e.b, "%s:\n", loop)
+	e.emitf("sub %s, 4096", regName(RegRSP))
+	e.emitf("mov %s, [%s]", regName(scratch0), regName(RegRSP))
+	e.emitf("sub %s, 4096", regName(RegRAX))
+	e.emitf("cmp %s, 4096", regName(RegRAX))
+	e.emitf("ja %s", loop)
+	e.emitf("test %s, %s", regName(RegRAX), regName(RegRAX))
+	e.emitf("jz %s", done)
+	e.emitf("sub %s, %s", regName(RegRSP), regName(RegRAX))
+	e.emitf("mov %s, [%s]", regName(scratch0), regName(RegRSP))
+	fmt.Fprintf(&e.b, "%s:\n", done)
 }
 
 func (e *asmEmitter) emitParams(fn *machine.Function, paramColors []int) error {

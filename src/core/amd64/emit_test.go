@@ -241,6 +241,47 @@ func TestEmitX64CalleeSaved(t *testing.T) {
 	}
 }
 
+func TestEmitX64LargeFrameStackProbe(t *testing.T) {
+	m := core.NewModule("bigframe", core.X86_64Windows())
+	fn, err := m.NewFunction("big", core.FuncOf(core.I32, []*core.Type{core.I32}, false), []string{"x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	arr := b.Alloca(core.ArrayOf(core.I32, 3000), 16)
+	p := b.GEP(arr, b.ConstInt(0, core.I32), b.ConstInt(0, core.I32))
+	q := b.GEP(arr, b.ConstInt(0, core.I32), b.ConstInt(2999, core.I32))
+	b.Store(p, fn.Params[0], 4, false)
+	b.Store(q, b.Add(fn.Params[0], b.ConstInt(1, core.I32)), 4, false)
+	v := b.Add(b.Load(p, 4, false), b.Load(q, 4, false))
+	b.Ret(v)
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	mir, err := LowerModule(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asm, err := EmitModuleWithOptions(mir, EmitOptions{Verify: machine.VerifyFull, Syntax: SyntaxIntel})
+	if err != nil {
+		t.Fatalf("emit Intel: %v\n%s", err, mir)
+	}
+	mustContain(t, asm, "mov rax, ", "sub rsp, 4096", "mov r11, [rsp]", "cmp rax, 4096", "ja ", "mov r11, [rsp]")
+	if strings.Contains(asm, "sub rsp, 120") {
+		t.Fatalf("large frame emitted a single unprobed subtraction:\n%s", asm)
+	}
+
+	mir2, err := LowerModule(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	att, err := EmitModuleWithOptions(mir2, EmitOptions{Verify: machine.VerifyFull, Syntax: SyntaxATT})
+	if err != nil {
+		t.Fatalf("emit AT&T: %v", err)
+	}
+	mustContain(t, att, "subq $4096, %rsp", "movq (%rsp), %r11", "cmpq $4096, %rax", "ja ")
+}
+
 func TestEmitX64Casts(t *testing.T) {
 	m := core.NewModule("casts", core.X86_64Windows())
 	fn, err := m.NewFunction("f", core.FuncOf(core.I64, []*core.Type{core.I32}, false), []string{"x"})

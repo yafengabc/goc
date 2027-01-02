@@ -538,6 +538,14 @@ int mir_through(int x) {
     return ext_mix(x, x + 1, x + 2, x + 3, x + 4) + g;
 }
 
+int mir_big(int x) {
+    int a[3000];
+    a[0] = x;
+    a[2999] = x + 1;
+    a[1500] = a[0] + a[2999];
+    return a[0] + a[2999] + a[1500];
+}
+
 long long mir_spill(long long *p) {
     long long v0 = p[0];
     long long v1 = p[1];
@@ -560,6 +568,7 @@ extern int g;
 int mir_args(int a, int b, int c, int d, int e, int f);
 int mir_through(int x);
 long long mir_spill(long long *p);
+int mir_big(int x);
 
 int ext_mix(int a, int b, int c, int d, int e) {
     return a + 2 * b + 3 * c + 4 * d + 5 * e;
@@ -576,6 +585,7 @@ int main(void) {
         want += arr[i];
     }
     if (mir_spill(arr) != want) return 7;
+    if (mir_big(20) != 82) return 8;
     return (a + b) & 0xff;
 }
 `
