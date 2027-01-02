@@ -326,7 +326,7 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 	}
 
 	out.WriteString("section .text\n")
-	for _, fn := range m.Functions {
+	for fi, fn := range m.Functions {
 		if fn == nil || fn.External || aliasSkip[fn.Name] {
 			continue
 		}
@@ -363,7 +363,8 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 		if err := fn.Unwind.Validate(); err != nil {
 			return "", fmt.Errorf("x64 unwind metadata @%s: %w", fn.Name, err)
 		}
-		e := &asmEmitter{m: m, fn: fn, color: res.Color, frame: fr, abi: abi, preserveFlags: x64UsesStandaloneFlags(fn)}
+		e := &asmEmitter{m: m, fn: fn, color: res.Color, frame: fr, abi: abi,
+			blockPrefix: fmt.Sprintf("%d", fi), preserveFlags: x64UsesStandaloneFlags(fn)}
 		for _, alias := range aliasLabels[fn.Name] {
 			fmt.Fprintf(&e.b, "%s:\n", x64Sym(alias))
 		}
@@ -457,7 +458,7 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 			}
 			e.nextBlock = nextNonNil(bi)
 			if usedBlockLabel[bi] {
-				fmt.Fprintf(&e.b, "%s:\n", blockLabel(fn.Name, bi))
+				fmt.Fprintf(&e.b, "%s:\n", e.blockLabel(bi))
 			}
 			for _, in := range b.Instrs {
 				if err := e.emitInstr(in); err != nil {
@@ -487,6 +488,7 @@ type asmEmitter struct {
 	abi           core.TargetABI
 	labelSeq      int
 	nextBlock     int
+	blockPrefix   string
 	preserveFlags bool // function uses standalone OpX64Cmp/OpX64Jcc
 }
 
@@ -507,8 +509,8 @@ func x64UsesStandaloneFlags(fn *machine.Function) bool {
 	return false
 }
 
-func blockLabel(fnName string, idx int) string {
-	return fmt.Sprintf(".L%s_b%d", x64Sym(fnName), idx)
+func (e *asmEmitter) blockLabel(idx int) string {
+	return fmt.Sprintf(".L%s_b%d", e.blockPrefix, idx)
 }
 
 func (e *asmEmitter) emitf(format string, args ...any) {
@@ -517,7 +519,7 @@ func (e *asmEmitter) emitf(format string, args ...any) {
 
 func (e *asmEmitter) newLabel(prefix string) string {
 	e.labelSeq++
-	return fmt.Sprintf(".L%s_%s%d", x64Sym(e.fn.Name), prefix, e.labelSeq)
+	return fmt.Sprintf(".L%s_%s%d", e.blockPrefix, prefix, e.labelSeq)
 }
 
 func (e *asmEmitter) regOf(op machine.Operand) (int, error) {
@@ -1780,7 +1782,7 @@ func (e *asmEmitter) emitCondBr(in *machine.Instr) error {
 	}
 	if in.True == in.False {
 		if in.True != e.nextBlock {
-			e.emitf("jmp %s", blockLabel(e.fn.Name, in.True))
+			e.emitf("jmp %s", e.blockLabel(in.True))
 		}
 		return nil
 	}
@@ -1788,8 +1790,8 @@ func (e *asmEmitter) emitCondBr(in *machine.Instr) error {
 	if err != nil {
 		return fmt.Errorf("condbr condition: %w", err)
 	}
-	trueL := blockLabel(e.fn.Name, in.True)
-	falseL := blockLabel(e.fn.Name, in.False)
+	trueL := e.blockLabel(in.True)
+	falseL := e.blockLabel(in.False)
 	e.emitf("test %s, %s", regName(cond), regName(cond))
 	switch {
 	case in.True == e.nextBlock:
@@ -1991,8 +1993,8 @@ func (e *asmEmitter) emitCmpJcc(in *machine.Instr) error {
 
 // emitJcc emits the conditional branch sequence jcc true; (jmp false).
 func (e *asmEmitter) emitJcc(t, f int, jcc string) {
-	trueL := blockLabel(e.fn.Name, t)
-	falseL := blockLabel(e.fn.Name, f)
+	trueL := e.blockLabel(t)
+	falseL := e.blockLabel(f)
 	switch {
 	case t == e.nextBlock:
 		e.emitf("%s %s", invertJcc(jcc), falseL)
@@ -2478,7 +2480,7 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 			return fmt.Errorf("br bad target b%d", in.Target)
 		}
 		if in.Target != e.nextBlock {
-			e.emitf("jmp %s", blockLabel(e.fn.Name, in.Target))
+			e.emitf("jmp %s", e.blockLabel(in.Target))
 		}
 		return nil
 	case machine.OpCondBr:
@@ -2636,13 +2638,13 @@ func (e *asmEmitter) emitSwitch(in *machine.Instr) error {
 			e.emitf("mov %s, %d", regName(scratch1), c.Value)
 			e.emitf("cmp %s, %s", regName(val), regName(scratch1))
 		}
-		e.emitf("je %s", blockLabel(e.fn.Name, c.Dest))
+		e.emitf("je %s", e.blockLabel(c.Dest))
 	}
 	if in.Default < 0 || in.Default >= len(e.fn.Blocks) {
 		return fmt.Errorf("switch bad default target b%d", in.Default)
 	}
 	if in.Default != e.nextBlock {
-		e.emitf("jmp %s", blockLabel(e.fn.Name, in.Default))
+		e.emitf("jmp %s", e.blockLabel(in.Default))
 	}
 	return nil
 }

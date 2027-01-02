@@ -61,7 +61,7 @@ func TestEmitX64OmitsUnusedBlockLabels(t *testing.T) {
 		t.Fatal(err)
 	}
 	asm := emitX64(t, m)
-	if strings.Contains(asm, ".Lf_b0:") {
+	if strings.Contains(asm, ".L0_b0:") {
 		t.Fatalf("unreferenced entry block label was emitted:\n%s", asm)
 	}
 }
