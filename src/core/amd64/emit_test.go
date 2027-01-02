@@ -1,0 +1,278 @@
+package amd64
+
+import (
+	"strings"
+	"testing"
+
+	"goc/core"
+	"goc/core/machine"
+)
+
+func emitX64(t *testing.T, m *core.Module) string {
+	t.Helper()
+	mir, err := LowerModule(m)
+	if err != nil {
+		t.Fatalf("lower: %v", err)
+	}
+	asm, err := EmitModule(mir)
+	if err != nil {
+		t.Fatalf("emit: %v\n%s", err, mir)
+	}
+	return asm
+}
+
+func mustContain(t *testing.T, asm string, wants ...string) {
+	t.Helper()
+	for _, w := range wants {
+		if !strings.Contains(asm, w) {
+			t.Fatalf("assembly missing %q:\n%s", w, asm)
+		}
+	}
+}
+
+func TestEmitX64WinArithmetic(t *testing.T) {
+	m := core.NewModule("arith", core.X86_64Windows())
+	fn, err := m.NewFunction("add", core.FuncOf(core.I64, []*core.Type{core.I64, core.I64}, false), []string{"a", "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	b.Ret(b.Add(fn.Params[0], fn.Params[1]))
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	asm := emitX64(t, m)
+	// Win64 args arrive in rcx/rdx; the result leaves in rax.
+	mustContain(t, asm, "add:", "ret", "add ", "mov ", "rcx", "rdx")
+	if strings.Contains(asm, "phi") {
+		t.Fatalf("phi survived emission:\n%s", asm)
+	}
+}
+
+func TestEmitX64SysVArgs(t *testing.T) {
+	m := core.NewModule("sysv", core.X86_64Linux())
+	sig := core.FuncOf(core.I64, []*core.Type{core.I64, core.I64, core.I64, core.I64, core.I64, core.I64}, false)
+	fn, err := m.NewFunction("six", sig, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	acc := fn.Params[0]
+	for i := 1; i < 6; i++ {
+		acc = b.Add(acc, fn.Params[i])
+	}
+	b.Ret(acc)
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	asm := emitX64(t, m)
+	// SysV64 integer args arrive in rdi, rsi, rdx, rcx, r8, r9.
+	mustContain(t, asm, "rdi", "rsi", "rdx", "rcx", "r8", "r9")
+}
+
+func TestEmitX64WinStackArgsAndShadow(t *testing.T) {
+	m := core.NewModule("stackargs", core.X86_64Windows())
+	eight := make([]*core.Type, 8)
+	for i := range eight {
+		eight[i] = core.I64
+	}
+	fn, err := m.NewFunction("eight", core.FuncOf(core.I64, eight, false), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	b.Ret(fn.Params[7])
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	asm := emitX64(t, m)
+	// First four in rcx/rdx/r8/r9, the rest loaded from the incoming stack
+	// area (a [rsp+N] load must exist).
+	mustContain(t, asm, "rcx", "rdx", "r8", "r9", "[rsp+")
+}
+
+func TestEmitX64CallAndShadowSpace(t *testing.T) {
+	m := core.NewModule("call", core.X86_64Windows())
+	if _, err := m.NewFunction("g", core.FuncOf(core.I64, nil, false), nil); err != nil {
+		t.Fatal(err)
+	}
+	// g is empty: builder must terminate it.
+	g := m.Functions[0]
+	gb := core.NewBuilder(g)
+	gb.Ret(gb.ConstInt(0, core.I64))
+
+	fn, err := m.NewFunction("f", core.FuncOf(core.I64, nil, false), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	b.Ret(b.Call(g))
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	asm := emitX64(t, m)
+	// The call site reserves Win64 shadow space (32) plus alignment (8).
+	mustContain(t, asm, "call g", "sub rsp, 40", "ret")
+}
+
+func TestEmitX64Branch(t *testing.T) {
+	m := core.NewModule("branch", core.X86_64Windows())
+	fn, err := m.NewFunction("max", core.FuncOf(core.I64, []*core.Type{core.I64, core.I64}, false), []string{"a", "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	thenBlk := fn.NewBlock("then")
+	elseBlk := fn.NewBlock("else")
+	cond := b.ICmp(core.CmpSlt, fn.Params[0], fn.Params[1])
+	b.CondBr(cond, thenBlk, elseBlk)
+	b.SetBlock(thenBlk)
+	b.Ret(fn.Params[1])
+	b.SetBlock(elseBlk)
+	b.Ret(fn.Params[0])
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	asm := emitX64(t, m)
+	mustContain(t, asm, "cmp ", "setl", "test ", "j")
+}
+
+func TestEmitX64LoopPhiElimination(t *testing.T) {
+	m := core.NewModule("loop", core.X86_64Windows())
+	fn, err := m.NewFunction("sum", core.FuncOf(core.I64, []*core.Type{core.I64}, false), []string{"n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	n := fn.Params[0]
+	header := fn.NewBlock("header")
+	body := fn.NewBlock("body")
+	exit := fn.NewBlock("exit")
+	b.Br(header)
+	b.SetBlock(header)
+	iv := b.Phi(core.I64)
+	acc := b.Phi(core.I64)
+	b.AddIncoming(iv, fn.Entry, b.ConstInt(0, core.I64))
+	b.AddIncoming(acc, fn.Entry, b.ConstInt(0, core.I64))
+	cond := b.ICmp(core.CmpSlt, iv.Result, n)
+	b.CondBr(cond, body, exit)
+	b.SetBlock(body)
+	nxt := b.Add(iv.Result, b.ConstInt(1, core.I64))
+	sum := b.Add(acc.Result, iv.Result)
+	b.AddIncoming(iv, body, nxt)
+	b.AddIncoming(acc, body, sum)
+	b.Br(header)
+	b.SetBlock(exit)
+	b.Ret(acc.Result)
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	asm := emitX64(t, m)
+	if strings.Contains(asm, "phi") {
+		t.Fatalf("phi not eliminated:\n%s", asm)
+	}
+	mustContain(t, asm, "sum:", "ret", "j")
+}
+
+func TestEmitX64Memory(t *testing.T) {
+	m := core.NewModule("mem", core.X86_64Windows())
+	fn, err := m.NewFunction("f", core.FuncOf(core.I64, []*core.Type{core.I64}, false), []string{"x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	p := b.Alloca(core.I64, 8)
+	b.Store(p, fn.Params[0], 8, false)
+	v := b.Load(p, 8, false)
+	b.Ret(v)
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	asm := emitX64(t, m)
+	mustContain(t, asm, "lea ", "mov ", "[rsp+", "ret")
+}
+
+func TestEmitX64DivRem(t *testing.T) {
+	m := core.NewModule("div", core.X86_64Windows())
+	fn, err := m.NewFunction("q", core.FuncOf(core.I64, []*core.Type{core.I64, core.I64}, false), []string{"a", "b"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	b.Ret(b.SDiv(fn.Params[0], fn.Params[1]))
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	asm := emitX64(t, m)
+	mustContain(t, asm, "cqo", "idiv ")
+}
+
+func TestEmitX64CalleeSaved(t *testing.T) {
+	// A function with many simultaneously-live values forces the allocator to
+	// use callee-saved registers, which the prologue/epilogue must save.
+	m := core.NewModule("saved", core.X86_64Windows())
+	fn, err := m.NewFunction("many", core.FuncOf(core.I64, []*core.Type{core.I64}, false), []string{"n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	n := fn.Params[0]
+	const count = 12
+	vals := make([]*core.Value, count)
+	for i := 0; i < count; i++ {
+		vals[i] = b.Add(n, b.ConstInt(int64(i), core.I64))
+	}
+	acc := vals[0]
+	for i := 1; i < count; i++ {
+		acc = b.Add(acc, vals[i])
+	}
+	b.Ret(acc)
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	asm := emitX64(t, m)
+	// Callee-saved GPRs (rbx/rbp/r12..r15) must be saved to and restored from
+	// the frame.
+	mustContain(t, asm, "[rsp+", "ret")
+	if !strings.Contains(asm, "rbx") && !strings.Contains(asm, "rbp") &&
+		!strings.Contains(asm, "r12") && !strings.Contains(asm, "r13") &&
+		!strings.Contains(asm, "r14") && !strings.Contains(asm, "r15") {
+		t.Fatalf("expected a callee-saved register to be used:\n%s", asm)
+	}
+}
+
+func TestEmitX64Casts(t *testing.T) {
+	m := core.NewModule("casts", core.X86_64Windows())
+	fn, err := m.NewFunction("f", core.FuncOf(core.I64, []*core.Type{core.I32}, false), []string{"x"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	z := b.ZExt(fn.Params[0], core.I64)
+	s := b.SExt(fn.Params[0], core.I64)
+	b.Ret(b.Add(z, s))
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	asm := emitX64(t, m)
+	// The i32 parameter is represented in a 64-bit register; ZExt/SExt widen
+	// via a 32-bit move / movsxd respectively.
+	mustContain(t, asm, "movsxd", "ret")
+}
+
+func TestEmitX64UnsupportedOpIsExplicit(t *testing.T) {
+	// OpMulhu is not produced by x64 lowering, so emitting it must be an
+	// explicit error rather than a silently wrong encoding.
+	e := &asmEmitter{
+		fn:    &machine.Function{Name: "f"},
+		color: map[int]int{},
+		abi:   newX64ABI(core.X86_64Windows()),
+		frame: &x64Frame{saveOffsets: map[int]int64{}, allocaOffsets: map[*machine.Instr]int64{}},
+	}
+	in := &machine.Instr{Op: machine.OpMulhu, Dst: -1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+		Args: []machine.Operand{machine.Reg(1), machine.Reg(2)}}
+	err := e.emitInstr(in)
+	if err == nil || !strings.Contains(err.Error(), "unsupported machine op") {
+		t.Fatalf("expected explicit unsupported-op error, got %v", err)
+	}
+}
