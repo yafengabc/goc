@@ -181,25 +181,15 @@ func TestLowerRV32MemoryAndGlobals(t *testing.T) {
 	}
 }
 
-func TestLowerRV32RejectsFloatAndI64(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		ret  *core.Type
-	}{
-		{"float", core.F32},
-		{"i64", core.I64},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			m := core.NewModule(tc.name, core.RV32())
-			fn, err := m.NewFunction("f", core.FuncOf(tc.ret, nil, false), nil)
-			if err != nil {
-				t.Fatal(err)
-			}
-			b := core.NewBuilder(fn)
-			b.Ret(b.ConstInt(0, core.I32))
-			if _, err := LowerModule(m); err == nil {
-				t.Fatalf("expected error for %s", tc.name)
-			}
-		})
+func TestLowerRV32RejectsF128(t *testing.T) {
+	m := core.NewModule("f128", core.RV32())
+	fn, err := m.NewFunction("f", core.FuncOf(core.F128, nil, false), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	b.Ret(b.ConstInt(0, core.I32))
+	if _, err := LowerModule(m); err == nil {
+		t.Fatalf("expected error for f128")
 	}
 }

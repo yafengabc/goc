@@ -1162,10 +1162,18 @@ func emitModule(m *machine.Module, opts EmitOptions, collect bool) (string, []Fu
 			allStats = append(allStats, fs)
 		}
 	}
-	for _, name := range rv32RuntimeHelpers {
-		if neededHelpers[name] && rv32RuntimeHelperAsm[name] != "" {
-			out.WriteString(rv32RuntimeHelperAsm[name])
+	if neededHelpers["__goc_udivdi3"] || neededHelpers["__goc_uremdi3"] {
+		out.WriteString(rv32UDivAsm)
+	}
+	needSoftFloat := false
+	for name := range neededHelpers {
+		if isSoftFloatHelper(name) {
+			needSoftFloat = true
+			break
 		}
+	}
+	if needSoftFloat && !moduleDefinesSoftFloatHelper(m) {
+		out.WriteString(softFloatRuntimeAsm)
 	}
 	return out.String(), allStats, nil
 }

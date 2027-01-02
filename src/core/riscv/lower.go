@@ -6,6 +6,7 @@ package riscv
 
 import (
 	"fmt"
+	"math"
 	"math/bits"
 
 	"goc/core"
@@ -99,7 +100,10 @@ type lowerer struct {
 }
 
 func isWide(t *core.Type) bool {
-	return t != nil && t.Kind == core.IntKind && t.Bits == 64
+	if t == nil || t.Bits != 64 {
+		return false
+	}
+	return t.Kind == core.IntKind || t.Kind == core.FloatKind
 }
 
 func lowerFunction(fn *core.Function, tl core.TargetLowering) (*machine.Function, error) {
@@ -258,7 +262,11 @@ func (l *lowerer) operand(v *core.Value) (machine.Operand, error) {
 	case core.VConstNull:
 		return machine.Imm(0), nil
 	case core.VConstFloat:
-		return machine.Operand{}, fmt.Errorf("floating constants are not supported in RV32 MIR yet")
+		if v.Type != nil && v.Type.Kind == core.FloatKind && v.Type.Bits == 32 {
+			bits := math.Float32bits(float32(v.Float))
+			return machine.Imm(int64(int32(bits))), nil
+		}
+		return machine.Operand{}, fmt.Errorf("RV32 MIR: unsupported scalar float constant %s", v.Type)
 	}
 	return machine.Operand{}, fmt.Errorf("unsupported operand kind %d", v.Kind)
 }
@@ -319,7 +327,13 @@ func (l *lowerer) pairOperand(v *core.Value) (machine.Operand, machine.Operand, 
 	case core.VConstNull:
 		return machine.Imm(0), machine.Imm(0), nil
 	case core.VConstFloat:
-		return machine.Operand{}, machine.Operand{}, fmt.Errorf("floating constants are not supported in RV32 MIR yet")
+		if v.Type != nil && v.Type.Kind == core.FloatKind && v.Type.Bits == 64 {
+			u := math.Float64bits(v.Float)
+			lo := int64(int32(uint32(u)))
+			hi := int64(int32(uint32(u >> 32)))
+			return machine.Imm(lo), machine.Imm(hi), nil
+		}
+		return machine.Operand{}, machine.Operand{}, fmt.Errorf("RV32 MIR: unsupported wide float constant %s", v.Type)
 	}
 	return machine.Operand{}, machine.Operand{}, fmt.Errorf("unsupported wide operand kind %d", v.Kind)
 }
@@ -732,7 +746,7 @@ func (l *lowerer) lowerLoad(in *core.Instr) error {
 	}
 	width, signed := 32, true
 	switch {
-	case t.IsPtr() || (t.IsInt() && t.Bits == 32):
+	case t.IsPtr() || (t.IsInt() && t.Bits == 32) || (t.Kind == core.FloatKind && t.Bits == 32):
 		width, signed = 32, true
 	case t.IsInt() && t.Bits == 16:
 		width, signed = 16, t.Signed
@@ -781,7 +795,7 @@ func (l *lowerer) lowerStore(in *core.Instr) error {
 	}
 	width := 32
 	switch {
-	case t.IsPtr() || (t.IsInt() && t.Bits == 32):
+	case t.IsPtr() || (t.IsInt() && t.Bits == 32) || (t.Kind == core.FloatKind && t.Bits == 32):
 		width = 32
 	case t.IsInt() && t.Bits == 16:
 		width = 16
@@ -1201,7 +1215,9 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 		case core.OpFCmp, core.OpFAdd, core.OpFSub, core.OpFMul, core.OpFDiv,
 			core.OpSIToFP, core.OpUIToFP, core.OpFPToSI, core.OpFPToUI,
 			core.OpFPExt, core.OpFPTrunc:
-			return fmt.Errorf("floating-point op %s is not implemented in RV32 MIR yet", in.Op)
+			if err := l.lowerFloatInstr(in); err != nil {
+				return err
+			}
 		case core.OpVaStart:
 			dst, ok := l.vreg[in.Result]
 			if !ok {

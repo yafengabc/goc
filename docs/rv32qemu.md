@@ -60,7 +60,7 @@ qemu: case=matmul value=0x33154f80 status=ok asm=1886 elf=6128 ms=806.0 oracle=0
 
 ## 与 testmatrix 集成
 
-`tools/testmatrix -categories qemu` 会构建 `rv32qemu` 和 `rv32run`，对 `bench/toscc/*.c` + `bench/input/*.c` 共 15 个用例以及 `tools/rv32qemu/testdata/printf.c`（输出/返回值对拍）执行上述流程；工具链不在 PATH 时该 cell 标记 `skip`，不影响默认矩阵。
+`tools/testmatrix -categories qemu` 会构建 `rv32qemu` 和 `rv32run`，对 `bench/toscc/*.c` + `bench/input/*.c` 共 15 个用例以及 `tools/rv32qemu/testdata/printf.c`（输出/返回值对拍）、`testdata/softfloat.c`（f32/f64 软浮点返回值）执行上述流程；工具链不在 PATH 时该 cell 标记 `skip`，不影响默认矩阵。
 
 ## 已验证结果（本机 Windows，MSYS2 UCRT64）
 

@@ -55,8 +55,14 @@ func TestRV32ABIAndLegalizerQueries(t *testing.T) {
 	if err != nil || lt.Kind != core.LegalPair || lt.WordCount() != 2 {
 		t.Fatalf("u64 legalize = %+v, %v", lt, err)
 	}
-	if _, err := tl.LegalizeType(core.F32); err == nil || !strings.Contains(err.Error(), "RV32 MIR") {
-		t.Fatalf("f32 error = %v", err)
+	if lt, err := tl.LegalizeType(core.F32); err != nil || lt.Kind != core.LegalScalar || lt.Bits != 32 {
+		t.Fatalf("f32 legalize = %+v, %v", lt, err)
+	}
+	if lt, err := tl.LegalizeType(core.F64); err != nil || lt.Kind != core.LegalPair || lt.WordCount() != 2 {
+		t.Fatalf("f64 legalize = %+v, %v", lt, err)
+	}
+	if _, err := tl.LegalizeType(core.F128); err == nil || !strings.Contains(err.Error(), "RV32 MIR") {
+		t.Fatalf("f128 error = %v", err)
 	}
 }
 
@@ -94,8 +100,14 @@ func TestRV32SignatureLocationsAndDiagnostics(t *testing.T) {
 	if _, err := tl.LowerSignature(core.FuncOf(st, nil, false)); err == nil || !strings.Contains(err.Error(), "sret") {
 		t.Fatalf("aggregate return diagnostic = %v", err)
 	}
-	if _, err := tl.LowerSignature(core.FuncOf(core.F32, nil, false)); err == nil || !strings.Contains(err.Error(), "RV32 MIR") {
-		t.Fatalf("float diagnostic = %v", err)
+	if sig, err := tl.LowerSignature(core.FuncOf(core.F32, nil, false)); err != nil || sig.Result.Kind != core.LegalScalar || sig.Result.Bits != 32 {
+		t.Fatalf("f32 signature = %+v, %v", sig, err)
+	}
+	if sig, err := tl.LowerSignature(core.FuncOf(core.F64, nil, false)); err != nil || sig.Result.Kind != core.LegalPair || len(sig.ResultLocations) != 2 {
+		t.Fatalf("f64 signature = %+v, %v", sig, err)
+	}
+	if _, err := tl.LowerSignature(core.FuncOf(core.F128, nil, false)); err == nil || !strings.Contains(err.Error(), "RV32 MIR") {
+		t.Fatalf("f128 diagnostic = %v", err)
 	}
 }
 

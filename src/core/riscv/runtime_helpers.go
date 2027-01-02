@@ -1,10 +1,60 @@
 package riscv
 
 import (
+	"sort"
+
 	"goc/core/machine"
 )
 
 var rv32RuntimeHelpers = []string{"__goc_udivdi3", "__goc_uremdi3"}
+
+// runtimeHelperSpec describes the machine-level ABI signature of a runtime
+// helper so the strong verifier can check direct calls before the helper
+// implementation is appended at emission time.
+type runtimeHelperSpec struct {
+	Params   int
+	RetBits  int
+	RetPtr   bool
+	RetWords int
+}
+
+var rv32RuntimeHelperSpecs = map[string]runtimeHelperSpec{
+	"__goc_udivdi3": {4, 64, false, 2},
+	"__goc_uremdi3": {4, 64, false, 2},
+
+	// double arithmetic / comparison / conversions (softfloat.c)
+	"__adddf3":       {4, 64, false, 2},
+	"__subdf3":       {4, 64, false, 2},
+	"__muldf3":       {4, 64, false, 2},
+	"__divdf3":       {4, 64, false, 2},
+	"__eqdf2":        {4, 32, false, 0},
+	"__ltdf2":        {4, 32, false, 0},
+	"__ledf2":        {4, 32, false, 0},
+	"__gtdf2":        {4, 32, false, 0},
+	"__gedf2":        {4, 32, false, 0},
+	"__extendsfdf2":  {1, 64, false, 2},
+	"__truncdfsf2":   {2, 32, false, 0},
+	"__fixdfdi":      {2, 64, false, 2},
+	"__fixunsdfdi":   {2, 64, false, 2},
+	"__floatdidf":    {2, 64, false, 2},
+	"__floatunsidf":  {1, 64, false, 2},
+	"__floatunsdfdi": {2, 64, false, 2},
+
+	// single-precision helpers (delegate to double inside softfloat.c)
+	"__addsf3":      {2, 32, false, 0},
+	"__subsf3":      {2, 32, false, 0},
+	"__mulsf3":      {2, 32, false, 0},
+	"__divsf3":      {2, 32, false, 0},
+	"__eqsf2":       {2, 32, false, 0},
+	"__ltsf2":       {2, 32, false, 0},
+	"__lesf2":       {2, 32, false, 0},
+	"__gtsf2":       {2, 32, false, 0},
+	"__gesf2":       {2, 32, false, 0},
+	"__floatsisf":   {1, 32, false, 0},
+	"__floatdisf":   {2, 32, false, 0},
+	"__floatunsisf": {1, 32, false, 0},
+	"__floatundisf": {2, 32, false, 0},
+}
 
 var rv32RuntimeHelperAsm = map[string]string{
 	"__goc_udivdi3": rv32UDivAsm,
@@ -56,7 +106,8 @@ __goc_uremdi3:
 
 // addRuntimeHelpers appends external declarations for runtime helper symbols
 // referenced by lowered functions so the strong verifier can check direct
-// call signatures. The emitter appends the matching assembly bodies.
+// call signatures. The emitter appends the matching assembly bodies (or the
+// soft-float library) when needed.
 func addRuntimeHelpers(m *machine.Module) {
 	if m == nil {
 		return
@@ -74,31 +125,42 @@ func addRuntimeHelpers(m *machine.Module) {
 				if in == nil || in.Op != machine.OpCall || in.Indirect {
 					continue
 				}
-				for _, name := range rv32RuntimeHelpers {
-					if in.Callee == name {
-						needed[name] = true
-					}
+				if _, ok := rv32RuntimeHelperSpecs[in.Callee]; ok {
+					needed[in.Callee] = true
 				}
 			}
 		}
 	}
-	for _, name := range rv32RuntimeHelpers {
-		if !needed[name] || m.Function(name) != nil {
+	var names []string
+	for name := range needed {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		if m.Function(name) != nil {
 			continue
 		}
+		spec := rv32RuntimeHelperSpecs[name]
 		mf := &machine.Function{
 			Name: name, External: true, Internal: true,
-			ParamBits: []int{32, 32, 32, 32},
-			ParamPtr:  []bool{false, false, false, false},
-			RetBits:   64,
-			RetWords:  2,
+			RetBits: spec.RetBits, RetPtr: spec.RetPtr, RetWords: spec.RetWords,
 		}
-		for i := 0; i < 4; i++ {
+		for i := 0; i < spec.Params; i++ {
+			mf.ParamBits = append(mf.ParamBits, 32)
+			mf.ParamPtr = append(mf.ParamPtr, false)
 			v := mf.NewVReg(machine.GPR32, 32, false, false, "")
 			mf.Params = append(mf.Params, v.ID)
 		}
 		m.Functions = append(m.Functions, mf)
 	}
+}
+
+func isSoftFloatHelper(name string) bool {
+	if name == "__goc_udivdi3" || name == "__goc_uremdi3" {
+		return false
+	}
+	_, ok := rv32RuntimeHelperSpecs[name]
+	return ok
 }
 
 func neededRuntimeHelpers(m *machine.Module) map[string]bool {
@@ -118,11 +180,30 @@ func neededRuntimeHelpers(m *machine.Module) map[string]bool {
 				if in == nil || in.Op != machine.OpCall || in.Indirect {
 					continue
 				}
-				if _, ok := rv32RuntimeHelperAsm[in.Callee]; ok {
-					needed[in.Callee] = true
+				name := in.Callee
+				if _, ok := rv32RuntimeHelperAsm[name]; ok || isSoftFloatHelper(name) {
+					needed[name] = true
 				}
 			}
 		}
 	}
 	return needed
+}
+
+// moduleDefinesSoftFloatHelper reports whether the module itself defines any
+// soft-float helper as a non-external function (for example when compiling
+// softfloat.c); in that case the embedded precompiled runtime is not appended.
+func moduleDefinesSoftFloatHelper(m *machine.Module) bool {
+	if m == nil {
+		return false
+	}
+	for _, fn := range m.Functions {
+		if fn == nil || fn.External {
+			continue
+		}
+		if isSoftFloatHelper(fn.Name) {
+			return true
+		}
+	}
+	return false
 }

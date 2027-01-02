@@ -220,6 +220,53 @@ int main(void) {
 	}
 }
 
+func TestCoreRiscvAsmRunSoftFloat(t *testing.T) {
+	src := `
+double da[4] = {1.5, -2.25, 3.75, 0.0};
+float fa[4] = {0.5f, 1.25f, -3.5f, 2.0f};
+double gd = 10.5;
+int id = -7;
+unsigned int uid = 4000000000u;
+long long lid = -1234567890123LL;
+unsigned long long ulid = 12345678901234567890ULL;
+int test(double a, double b, float c, float d) {
+    int r;
+    r = 0;
+    if (a == b) r += 1;
+    if (a != b) r += 2;
+    if (a < b) r += 4;
+    if (a <= b) r += 8;
+    if (a > b) r += 16;
+    if (a >= b) r += 32;
+    if (c == d) r += 64;
+    if (c != d) r += 128;
+    if (c < d) r += 256;
+    if (c <= d) r += 512;
+    if (c > d) r += 1024;
+    if (c >= d) r += 2048;
+    return r;
+}
+int main(void) {
+    int r;
+    double x;
+    float y;
+    long long l;
+    unsigned long long u;
+    x = (double)id + (double)uid;
+    y = (float)id + (float)uid;
+    l = (long long)(x * 100.0) + (long long)(y / 4.0f);
+    u = (unsigned long long)ulid;
+    x = x + da[0] + da[1] - da[2] + (double)fa[2] + gd;
+    y = y * fa[0] + fa[1] / fa[3];
+    r = test(x, gd, y, 3.25f);
+    x = (double)lid + (double)u + (double)ulid;
+    return (int)(x / 1000000000000000.0) + (int)(l % 1000LL) + r;
+}`
+	if got := runRiscvCoreSrc(t, src); got != 28241 {
+		t.Fatalf("rv32 soft-float program returned %d, want 28241", got)
+	}
+}
+
 func TestCoreRiscvAsmRunVariadicDefinitions(t *testing.T) {
 	src := `
 typedef char *va_list;

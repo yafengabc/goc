@@ -34,7 +34,7 @@ Set-Location ..
 | `diff` | `diff:core-interp`、`diff:goc-interp` | `src/core/interp` 单测；`src/goc` 的 `TestInterp|TestPassDiff` 三路/逐 pass 差分 |
 | `abi` | `abi:cross-toolchain` | `src/goc` 的 clang/gcc ABI 互调与 COFF/ELF 互操作测试；缺少外部工具链时由测试自身 skip |
 | `snapshot` | `snapshot:bench` | 编译 `bench/input/*.c` + `bench/toscc/*.c` 共 15 个用例，记录 `.text`/文件/汇编大小与编译耗时；与基线比较大小回退 |
-| `qemu`（可选） | `qemu:rv32-bench` | 用外部 RV32 交叉工具链 + `qemu-system-riscv32` 跑 15 个 bench 用例 + `tools/rv32qemu/testdata/printf.c`（输出/返回值对拍，共 16 例），与仓内 `rv32run -host-runtime` 对拍；工具缺失时 skip；不在默认类别列表中 |
+| `qemu`（可选） | `qemu:rv32-bench` | 用外部 RV32 交叉工具链 + `qemu-system-riscv32` 跑 15 个 bench 用例 + `tools/rv32qemu/testdata/{printf,softfloat}.c`（输出/软浮点返回值对拍，共 17 例），与仓内 `rv32run -host-runtime` 对拍；工具缺失时 skip；不在默认类别列表中 |
 
 默认矩阵为 `x64,rv32` × `off,light,full` × 全部 6 类。Windows 上完整默认矩阵约 7 分钟，主要耗时是 82 个 golden 的编译/执行（本机约 334s）；只跑门禁可先跑 `-categories smoke,snapshot`（约 25s）。
 
