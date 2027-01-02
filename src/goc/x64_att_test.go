@@ -1,6 +1,7 @@
 package compiler
 
 import (
+	"debug/elf"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -176,10 +177,89 @@ int main(void) {
 		{[]string{"-emit-x64-asm", "-x64-syntax=bogus", "a.c"}, "bad -x64-syntax"},
 		{[]string{"-x64-syntax=att", "a.c"}, "requires -emit-x64-asm"},
 		{[]string{"-target", "rv32", "-emit-x64-asm", "a.c"}, "not valid with -target rv32"},
+		{[]string{"-target", "rv32", "-emit-x64-obj", "a.c"}, "not valid with -target rv32"},
 	} {
 		cfg, _ := parseArgs(tc.args)
 		if _, err := emitProgram(nil, cfg, false); err == nil || !strings.Contains(err.Error(), tc.want) {
 			t.Errorf("args %v: err=%v, want %q", tc.args, err, tc.want)
 		}
+	}
+}
+
+func TestX64MIRObjCLI(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "t.c")
+	const source = `
+static int sg = 9;
+int g = 7;
+int add(int a, int b) { return a + b + sg; }
+int main(void) { return add(g, 1); }`
+	if err := os.WriteFile(src, []byte(source), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// AT&T route: ELF64 relocatable object through goa.AssembleATTObject,
+	// preserving exported symbols and tagging file-scope statics internal.
+	elfObj := filepath.Join(dir, "t.o")
+	cfg, _ := parseArgs([]string{"-emit-x64-obj", "-x64-syntax=att", "-target", "linux64", "-o", elfObj, src})
+	if cfg.x64SyntaxErr != "" {
+		t.Fatal(cfg.x64SyntaxErr)
+	}
+	if !cfg.emitX64Obj || !cfg.linux || cfg.x64Syntax != amd64.SyntaxATT {
+		t.Fatalf("object flags not captured: %+v", cfg)
+	}
+	if out, err := buildProgram(cfg, false); err != nil {
+		t.Fatalf("buildProgram AT&T object: %v", err)
+	} else if out != elfObj {
+		t.Fatalf("object path = %q, want %q", out, elfObj)
+	}
+	f, err := elf.Open(elfObj)
+	if err != nil {
+		t.Fatalf("open ELF object: %v", err)
+	}
+	syms, err := f.Symbols()
+	if err != nil {
+		f.Close()
+		t.Fatalf("read ELF symbols: %v", err)
+	}
+	found := map[string]bool{}
+	for _, s := range syms {
+		found[s.Name] = true
+	}
+	if !found["main"] || !found["g"] {
+		f.Close()
+		t.Fatalf("missing expected symbols in ELF object: %v", found)
+	}
+	staticSym := ""
+	for name := range found {
+		if strings.HasSuffix(name, "_sg") {
+			staticSym = name
+		}
+	}
+	if staticSym == "" || !strings.HasPrefix(staticSym, "t") || found["sg"] {
+		f.Close()
+		t.Fatalf("internal global was not classified/renamed: %v", found)
+	}
+	if text := f.Section(".text"); text == nil || text.Size == 0 {
+		f.Close()
+		t.Fatal("missing/empty .text in ELF object")
+	}
+	f.Close()
+
+	// Intel route (default): COFF AMD64 object through goa.AssembleObject.
+	coffObj := filepath.Join(dir, "t-win.o")
+	cfg, _ = parseArgs([]string{"-emit-x64-obj", "-o", coffObj, src})
+	if cfg.x64SyntaxErr != "" || cfg.x64Syntax != amd64.SyntaxIntel || !cfg.emitX64Obj {
+		t.Fatalf("Intel object flags: %+v", cfg)
+	}
+	if _, err := buildProgram(cfg, false); err != nil {
+		t.Fatalf("buildProgram Intel object: %v", err)
+	}
+	data, err := os.ReadFile(coffObj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data) < 20 || data[0] != 0x64 || data[1] != 0x86 {
+		t.Fatalf("not a COFF AMD64 object: % x", data[:min(20, len(data))])
 	}
 }

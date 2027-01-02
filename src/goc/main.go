@@ -474,11 +474,11 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 	if cfg.x64SyntaxErr != "" {
 		return "", errors.New(cfg.x64SyntaxErr)
 	}
-	if cfg.x64SyntaxSet && !cfg.emitX64Asm {
-		return "", errors.New("goc: -x64-syntax requires -emit-x64-asm (legacy -emit-asm/-S stays Intel syntax)")
+	if cfg.x64SyntaxSet && !(cfg.emitX64Asm || cfg.emitX64Obj) {
+		return "", errors.New("goc: -x64-syntax requires -emit-x64-asm or -emit-x64-obj (legacy -emit-asm/-S stays Intel syntax)")
 	}
-	if cfg.emitX64Asm && cfg.riscv32 {
-		return "", errors.New("goc: -emit-x64-asm is not valid with -target rv32")
+	if (cfg.emitX64Asm || cfg.emitX64Obj) && cfg.riscv32 {
+		return "", errors.New("goc: -emit-x64-asm/-emit-x64-obj is not valid with -target rv32")
 	}
 	if cfg.rir8 || cfg.emitBytecode {
 		return "", errors.New("goc: RIR8 bytecode output is not implemented yet (planned for P3; use -emit-ir/-emit-mir/-emit-asm/-emit-disasm for now)")
@@ -492,7 +492,7 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 	// An object file is one translation unit of several, so it is checked as
 	// one: main may live in a sibling, and the link is what settles the entry.
 	check := frontend.Check
-	if cfg.mode == "object" || cfg.coreIR || cfg.emitRiscvMIR || cfg.emitRiscvAsm || cfg.emitX64MIR || cfg.emitX64Asm {
+	if cfg.mode == "object" || cfg.coreIR || cfg.emitRiscvMIR || cfg.emitRiscvAsm || cfg.emitX64MIR || cfg.emitX64Asm || cfg.emitX64Obj {
 		check = frontend.CheckUnit
 	}
 	if errs := check(prog); len(errs) > 0 {
@@ -610,7 +610,7 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 		}
 		return "", nil
 	}
-	if cfg.emitX64Asm {
+	if cfg.emitX64Asm || cfg.emitX64Obj {
 		collector := newStatsCollector(cfg)
 		ti := core.X86_64Windows()
 		if cfg.linux {
@@ -646,6 +646,39 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 			return "", fmt.Errorf("x64 asm: %w", err)
 		}
 		collector.flush()
+		if cfg.emitX64Obj {
+			_, outPath := outputPaths(cfg.inputs[0], cfg.outFile, cfg.linux, false)
+			objPath := outPath
+			if objPath == "" || !strings.HasSuffix(strings.ToLower(objPath), ".o") {
+				objPath = strings.TrimSuffix(objPath, filepath.Ext(objPath)) + ".o"
+			}
+			if dir := filepath.Dir(objPath); dir != "" && dir != "." {
+				if err := os.MkdirAll(dir, 0755); err != nil {
+					return "", err
+				}
+			}
+			libSyms, err := CoreLibrarySymbols(prog, cfg.linux)
+			if err != nil {
+				return "", fmt.Errorf("core library symbols: %w", err)
+			}
+			opts := goa.AssembleOpts{
+				InternalSyms: amd64.InternalSymbols(mir),
+				LibSyms:      libSyms,
+			}
+			var n int64
+			if cfg.x64Syntax == amd64.SyntaxATT {
+				n, err = goa.AssembleATTObject(text, objPath, cfg.linux, opts)
+			} else {
+				n, err = goa.AssembleObject(text, objPath, cfg.linux, opts)
+			}
+			if err != nil {
+				return "", fmt.Errorf("x64 object: %w", err)
+			}
+			if !isCC {
+				fmt.Printf("compiled %s -> %s (%d bytes, x64 MIR)\n", cfg.inputs[0], objPath, n)
+			}
+			return objPath, nil
+		}
 		if cfg.outFile != "" && !isDir(cfg.outFile) {
 			if err := os.WriteFile(cfg.outFile, []byte(text), 0644); err != nil {
 				return "", err
@@ -1027,6 +1060,7 @@ type buildCfg struct {
 	riscvMIROpt    bool                // -riscv-mir-opt: run MachineIR passes with stats
 	emitX64MIR     bool                // -emit-x64-mir: lower for x64 and dump MachineIR
 	emitX64Asm     bool                // -emit-x64-asm: lower, allocate and emit x64 MachineIR assembly
+	emitX64Obj     bool                // -emit-x64-obj: lower, allocate, emit and assemble an x64 MachineIR object
 	x64MIROpt      bool                // -x64-mir-opt: run MachineIR passes with stats
 	x64Syntax      amd64.OutputSyntax  // -x64-syntax=att|intel (default Intel)
 	x64SyntaxSet   bool                // -x64-syntax was supplied explicitly
@@ -1269,6 +1303,10 @@ func parseArgs(args []string) (buildCfg, bool) {
 		}
 		if arg == "-emit-x64-asm" {
 			cfg.emitX64Asm = true
+			continue
+		}
+		if arg == "-emit-x64-obj" {
+			cfg.emitX64Obj = true
 			continue
 		}
 		if arg == "-x64-syntax" || strings.HasPrefix(arg, "-x64-syntax=") {

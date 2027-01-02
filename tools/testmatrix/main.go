@@ -588,6 +588,21 @@ func (r *runner) runSmoke() {
 			}
 			return fmt.Sprintf("bytes=%d", len(data)), nil
 		})
+		r.runCell("smoke:x64-mir-obj", "x64", "smoke", "full", func() (string, error) {
+			out := filepath.Join(r.tempDir, "smoke-x64-att.o")
+			_, err := r.exec(r.root, r.goc, "-emit-x64-obj", "-x64-syntax=att", "-target", "linux64", "-verify-mir", "-o", out, sample)
+			if err != nil {
+				return "", err
+			}
+			data, err := os.ReadFile(out)
+			if err != nil {
+				return "", err
+			}
+			if len(data) < 4 || string(data[:4]) != "\x7fELF" {
+				return "", fmt.Errorf("x64 MIR AT&T object is not an ELF file")
+			}
+			return fmt.Sprintf("bytes=%d", len(data)), nil
+		})
 		r.runCell("smoke:x64-dump", "x64", "smoke", "full", func() (string, error) {
 			out := filepath.Join(r.tempDir, "smoke-dump.mir")
 			text, err := r.exec(r.root, r.goc, "-emit-mir", "-dump=core", "-verify-mir", "-o", out, sample)
