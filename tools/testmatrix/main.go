@@ -572,6 +572,22 @@ func (r *runner) runSmoke() {
 		}
 	}
 	if r.hasTarget("x64") {
+		r.runCell("smoke:x64-mir-att", "x64", "smoke", "full", func() (string, error) {
+			out := filepath.Join(r.tempDir, "smoke-x64-att.s")
+			_, err := r.exec(r.root, r.goc, "-emit-x64-asm", "-x64-syntax=att", "-verify-mir", "-o", out, sample)
+			if err != nil {
+				return "", err
+			}
+			data, err := os.ReadFile(out)
+			if err != nil {
+				return "", err
+			}
+			text := string(data)
+			if !strings.Contains(text, ".section .text") || !strings.Contains(text, "movq ") || !strings.Contains(text, "%r") {
+				return "", fmt.Errorf("x64 MIR AT&T assembly missing expected GAS forms")
+			}
+			return fmt.Sprintf("bytes=%d", len(data)), nil
+		})
 		r.runCell("smoke:x64-dump", "x64", "smoke", "full", func() (string, error) {
 			out := filepath.Join(r.tempDir, "smoke-dump.mir")
 			text, err := r.exec(r.root, r.goc, "-emit-mir", "-dump=core", "-verify-mir", "-o", out, sample)

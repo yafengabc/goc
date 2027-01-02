@@ -89,3 +89,97 @@ int main(void) {
 		}
 	}
 }
+
+func TestX64MIRATTCLI(t *testing.T) {
+	dir := t.TempDir()
+	src := filepath.Join(dir, "t.c")
+	const source = `
+int g = 7;
+int add(int a, int b) { return a + b; }
+int main(void) {
+    int s = 0;
+    int i;
+    for (i = 0; i < 5; i++) s += add(i, g);
+    if (s > 50) s -= 1;
+    return s;
+}`
+	if err := os.WriteFile(src, []byte(source), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Default syntax for -emit-x64-asm stays Intel; -x64-syntax=att switches
+	// the same MIR pipeline to GAS text.
+	attOut := filepath.Join(dir, "t.att.s")
+	cfg, _ := parseArgs([]string{"-emit-x64-asm", "-x64-syntax=att", "-o", attOut, src})
+	if cfg.x64SyntaxErr != "" {
+		t.Fatal(cfg.x64SyntaxErr)
+	}
+	if !cfg.emitX64Asm || !cfg.x64SyntaxSet || cfg.x64Syntax != amd64.SyntaxATT {
+		t.Fatalf("AT&T flags not captured: %+v", cfg)
+	}
+	if _, err := buildProgram(cfg, false); err != nil {
+		t.Fatalf("buildProgram AT&T: %v", err)
+	}
+	data, err := os.ReadFile(attOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attAsm := string(data)
+	for _, want := range []string{".section .text", ".section .data", ".globl main", "movq", "addq", "ret"} {
+		if !strings.Contains(attAsm, want) {
+			t.Fatalf("CLI AT&T asm missing %q:\n%s", want, attAsm)
+		}
+	}
+	if strings.Contains(attAsm, "section .text\n") && !strings.Contains(attAsm, "\tmovq ") {
+		t.Fatalf("CLI AT&T asm looks like Intel:\n%s", attAsm)
+	}
+	if _, err := goa.AssembleATTObject(attAsm, filepath.Join(dir, "t.o"), true, goa.AssembleOpts{}); err != nil {
+		t.Fatalf("CLI AT&T output rejected by goa: %v\n%s", err, attAsm)
+	}
+
+	intelOut := filepath.Join(dir, "t.intel.s")
+	cfg, _ = parseArgs([]string{"-emit-x64-asm", "-o", intelOut, src})
+	if cfg.x64SyntaxErr != "" || cfg.x64Syntax != amd64.SyntaxIntel || cfg.x64SyntaxSet {
+		t.Fatalf("default syntax should be unset Intel: %+v", cfg)
+	}
+	if _, err := buildProgram(cfg, false); err != nil {
+		t.Fatalf("buildProgram Intel: %v", err)
+	}
+	data, err = os.ReadFile(intelOut)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intelAsm := string(data)
+	if !strings.Contains(intelAsm, "section .text") || !strings.Contains(intelAsm, "main:") {
+		t.Fatalf("CLI Intel asm missing expected labels:\n%s", intelAsm)
+	}
+	if strings.Contains(intelAsm, "%rcx") || strings.Contains(intelAsm, "movq ") {
+		t.Fatalf("default CLI output must stay Intel:\n%s", intelAsm)
+	}
+
+	// Separate-value form and aliases.
+	cfg, _ = parseArgs([]string{"-emit-x64-asm", "-x64-syntax", "intel", "a.c"})
+	if !cfg.x64SyntaxSet || cfg.x64Syntax != amd64.SyntaxIntel {
+		t.Fatalf("-x64-syntax intel = %+v", cfg)
+	}
+	cfg, _ = parseArgs([]string{"-emit-x64-asm", "-x64-syntax=gnu", "a.c"})
+	if cfg.x64Syntax != amd64.SyntaxATT {
+		t.Fatalf("-x64-syntax=gnu = %+v", cfg)
+	}
+
+	// Invalid or misplaced syntax flags and invalid target combinations must
+	// be explicit errors, never silently ignored.
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"-emit-x64-asm", "-x64-syntax=bogus", "a.c"}, "bad -x64-syntax"},
+		{[]string{"-x64-syntax=att", "a.c"}, "requires -emit-x64-asm"},
+		{[]string{"-target", "rv32", "-emit-x64-asm", "a.c"}, "not valid with -target rv32"},
+	} {
+		cfg, _ := parseArgs(tc.args)
+		if _, err := emitProgram(nil, cfg, false); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("args %v: err=%v, want %q", tc.args, err, tc.want)
+		}
+	}
+}

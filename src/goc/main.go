@@ -471,6 +471,15 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 	if cfg.targetErr != "" {
 		return "", errors.New(cfg.targetErr)
 	}
+	if cfg.x64SyntaxErr != "" {
+		return "", errors.New(cfg.x64SyntaxErr)
+	}
+	if cfg.x64SyntaxSet && !cfg.emitX64Asm {
+		return "", errors.New("goc: -x64-syntax requires -emit-x64-asm (legacy -emit-asm/-S stays Intel syntax)")
+	}
+	if cfg.emitX64Asm && cfg.riscv32 {
+		return "", errors.New("goc: -emit-x64-asm is not valid with -target rv32")
+	}
 	if cfg.rir8 || cfg.emitBytecode {
 		return "", errors.New("goc: RIR8 bytecode output is not implemented yet (planned for P3; use -emit-ir/-emit-mir/-emit-asm/-emit-disasm for now)")
 	}
@@ -483,7 +492,7 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 	// An object file is one translation unit of several, so it is checked as
 	// one: main may live in a sibling, and the link is what settles the entry.
 	check := frontend.Check
-	if cfg.mode == "object" || cfg.coreIR || cfg.emitRiscvMIR || cfg.emitRiscvAsm || cfg.emitX64MIR {
+	if cfg.mode == "object" || cfg.coreIR || cfg.emitRiscvMIR || cfg.emitRiscvAsm || cfg.emitX64MIR || cfg.emitX64Asm {
 		check = frontend.CheckUnit
 	}
 	if errs := check(prog); len(errs) > 0 {
@@ -592,6 +601,51 @@ func emitProgram(prog *frontend.Program, cfg buildCfg, isCC bool) (string, error
 		dumpStage(cfg, "mir", "riscv32", mir.String())
 		collector.flush()
 		text := mir.String()
+		if cfg.outFile != "" && !isDir(cfg.outFile) {
+			if err := os.WriteFile(cfg.outFile, []byte(text), 0644); err != nil {
+				return "", err
+			}
+		} else {
+			os.Stdout.WriteString(text)
+		}
+		return "", nil
+	}
+	if cfg.emitX64Asm {
+		collector := newStatsCollector(cfg)
+		ti := core.X86_64Windows()
+		if cfg.linux {
+			ti = core.X86_64Linux()
+		}
+		collector.setTarget(ti.Name)
+		mod, err := GenCoreModuleTarget(prog, ti, coreUnit)
+		if err != nil {
+			return "", fmt.Errorf("core IR: %w", err)
+		}
+		if err := optimizeCoreForMIRWithStats(mod, collector); err != nil {
+			return "", err
+		}
+		dumpStage(cfg, "core", ti.Name, mod.String())
+		mir, err := amd64.LowerModuleWithOptions(mod, amd64.LowerOptions{Verify: cfg.mirVerify})
+		if err != nil {
+			return "", fmt.Errorf("x64 MIR: %w", err)
+		}
+		collector.addMIRStage("after-lower", mir, nil)
+		if cfg.x64MIROpt {
+			reports := optimizeMIRModuleForStats(mir, cfg, "x64-mir-opt", true)
+			collector.addMIRStage("after-opt", mir, reports)
+			if err := mir.VerifyLevel(cfg.mirVerify); err != nil {
+				return "", fmt.Errorf("x64 MIR verify after passes: %w", err)
+			}
+		}
+		dumpStage(cfg, "mir", ti.Name, mir.String())
+		text, err := amd64.EmitModuleWithOptions(mir, amd64.EmitOptions{
+			Verify: cfg.mirVerify,
+			Syntax: cfg.x64Syntax,
+		})
+		if err != nil {
+			return "", fmt.Errorf("x64 asm: %w", err)
+		}
+		collector.flush()
 		if cfg.outFile != "" && !isDir(cfg.outFile) {
 			if err := os.WriteFile(cfg.outFile, []byte(text), 0644); err != nil {
 				return "", err
@@ -972,7 +1026,11 @@ type buildCfg struct {
 	emitRiscvAsm   bool                // -emit-riscv-asm: lower, allocate and emit RV32 assembly text
 	riscvMIROpt    bool                // -riscv-mir-opt: run MachineIR passes with stats
 	emitX64MIR     bool                // -emit-x64-mir: lower for x64 and dump MachineIR
+	emitX64Asm     bool                // -emit-x64-asm: lower, allocate and emit x64 MachineIR assembly
 	x64MIROpt      bool                // -x64-mir-opt: run MachineIR passes with stats
+	x64Syntax      amd64.OutputSyntax  // -x64-syntax=att|intel (default Intel)
+	x64SyntaxSet   bool                // -x64-syntax was supplied explicitly
+	x64SyntaxErr   string              // invalid -x64-syntax diagnostic, reported by emitProgram
 	riscv32        bool                // -target rv32: RV32 target for unified -emit-* selectors
 	rir8           bool                // -target rir8: reserved bytecode target (P3)
 	emitDisasm     bool                // -emit-disasm: RV32 disassembly text
@@ -1207,6 +1265,28 @@ func parseArgs(args []string) (buildCfg, bool) {
 		}
 		if arg == "-emit-x64-mir" || arg == "--emit-x64-mir" {
 			cfg.emitX64MIR = true
+			continue
+		}
+		if arg == "-emit-x64-asm" {
+			cfg.emitX64Asm = true
+			continue
+		}
+		if arg == "-x64-syntax" || strings.HasPrefix(arg, "-x64-syntax=") {
+			val := ""
+			if eq := strings.IndexByte(arg, '='); eq >= 0 {
+				val = arg[eq+1:]
+			} else {
+				val = takeVal("")
+			}
+			cfg.x64SyntaxSet = true
+			switch strings.ToLower(val) {
+			case "att", "gas", "gnu", "at&t":
+				cfg.x64Syntax = amd64.SyntaxATT
+			case "intel", "nasm", "goa":
+				cfg.x64Syntax = amd64.SyntaxIntel
+			default:
+				cfg.x64SyntaxErr = fmt.Sprintf("goc: bad -x64-syntax %q (want att|intel)", val)
+			}
 			continue
 		}
 		if arg == "-x64-mir-opt" || arg == "--x64-mir-opt" {
