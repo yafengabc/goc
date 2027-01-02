@@ -280,6 +280,7 @@ func emitModule(m *machine.Module, opts EmitOptions) (string, error) {
 		if err := eliminatePhis(fn, res.Color); err != nil {
 			return "", fmt.Errorf("x64 phi elimination @%s: %w", fn.Name, err)
 		}
+		x64CoalescePhiCopies(fn, res.Color)
 		fr, err := layoutFrame(fn, res.Color, abi)
 		if err != nil {
 			return "", err

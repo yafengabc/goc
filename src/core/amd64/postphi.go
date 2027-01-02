@@ -1,0 +1,306 @@
+package amd64
+
+import (
+	"goc/core/machine"
+)
+
+// x64CoalesceableOp reports whether a producer's SSA destination color can be
+// retargeted to the destination of an immediately following phi copy. These
+// ops have ordinary three-address MIR semantics and any target-private
+// constraints are handled by their emitter (which supports source/dest
+// aliasing, including in-place lea and two-address arithmetic).
+func x64CoalesceableOp(op machine.Op) bool {
+	switch op {
+	case machine.OpMv, machine.OpLi, machine.OpLa,
+		machine.OpAdd, machine.OpSub, machine.OpMul, machine.OpAnd, machine.OpOr, machine.OpXor,
+		machine.OpAddImm, machine.OpAndImm, machine.OpOrImm, machine.OpXorImm,
+		machine.OpShlImm, machine.OpShrImm, machine.OpSarImm,
+		machine.OpLoad, machine.OpSExt, machine.OpZExt, machine.OpTrunc, machine.OpBitCast,
+		machine.OpCmp, machine.OpSelect, OpX64Lea, OpX64LeaIdx, OpX64CmpSelect:
+		return true
+	}
+	return false
+}
+
+// x64CoalescePalette reports whether r is an allocatable GPR that is not a
+// reserved scratch or implicit fixed register. Restricting coalescing to this
+// set keeps post-phi liveness independent of implicit ABI/div/shift clobbers.
+func x64CoalescePalette(r int) bool {
+	for _, p := range x64Palette() {
+		if p == r {
+			return true
+		}
+	}
+	return false
+}
+
+func x64ResolvePhys(op machine.Operand, color map[int]int) (int, bool) {
+	switch op.Kind {
+	case machine.OpndPhys:
+		return op.Phys, true
+	case machine.OpndReg:
+		c, ok := color[op.Reg]
+		return c, ok
+	}
+	return 0, false
+}
+
+type x64PhysLive struct {
+	liveOut   []machine.Bitset
+	liveAfter [][]machine.Bitset
+}
+
+// x64ComputePhysLive computes conservative physical-register liveness over a
+// post-phi mixed MIR function: SSA operands resolve through color and physical
+// operands already carry their register number. Calls are treated as not
+// clobbering registers (over-approximation), which is safe for deciding that a
+// register is dead.
+func x64ComputePhysLive(fn *machine.Function, color map[int]int) *x64PhysLive {
+	n := len(fn.Blocks)
+	res := &x64PhysLive{
+		liveOut:   make([]machine.Bitset, n),
+		liveAfter: make([][]machine.Bitset, n),
+	}
+	if n == 0 {
+		return res
+	}
+	for i := range res.liveOut {
+		res.liveOut[i] = machine.NewBitset(32)
+	}
+	cfg := machine.BuildCFG(fn)
+	transfer := func(bi int, out machine.Bitset) machine.Bitset {
+		live := out.Clone()
+		b := fn.Blocks[bi]
+		if b == nil {
+			return live
+		}
+		for ii := len(b.Instrs) - 1; ii >= 0; ii-- {
+			in := b.Instrs[ii]
+			if in == nil {
+				continue
+			}
+			if in.HasPhysDst {
+				live = live.Clear(in.DstPhys)
+			} else if in.Dst >= 0 {
+				if c, ok := color[in.Dst]; ok {
+					live = live.Clear(c)
+				}
+			}
+			if in.HasDstHi {
+				if c, ok := color[in.DstHi]; ok {
+					live = live.Clear(c)
+				}
+			}
+			for _, a := range in.Args {
+				if r, ok := x64ResolvePhys(a, color); ok {
+					live = live.Set(r)
+				}
+			}
+		}
+		return live
+	}
+	liveIn := make([]machine.Bitset, n)
+	for i := range liveIn {
+		liveIn[i] = machine.NewBitset(32)
+	}
+	for iter := 0; iter < n+5; iter++ {
+		changed := false
+		for bi := n - 1; bi >= 0; bi-- {
+			if fn.Blocks[bi] == nil {
+				continue
+			}
+			out := machine.NewBitset(32)
+			for _, s := range cfg.Succs[bi] {
+				if s >= 0 && s < n {
+					out = out.OrWith(liveIn[s])
+				}
+			}
+			if !out.Equal(res.liveOut[bi]) {
+				res.liveOut[bi] = out
+				changed = true
+			}
+			in := transfer(bi, res.liveOut[bi])
+			if !in.Equal(liveIn[bi]) {
+				liveIn[bi] = in
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	for bi, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		res.liveAfter[bi] = make([]machine.Bitset, len(b.Instrs))
+		live := res.liveOut[bi].Clone()
+		for ii := len(b.Instrs) - 1; ii >= 0; ii-- {
+			res.liveAfter[bi][ii] = live.Clone()
+			in := b.Instrs[ii]
+			if in == nil {
+				continue
+			}
+			if in.HasPhysDst {
+				live = live.Clear(in.DstPhys)
+			} else if in.Dst >= 0 {
+				if c, ok := color[in.Dst]; ok {
+					live = live.Clear(c)
+				}
+			}
+			if in.HasDstHi {
+				if c, ok := color[in.DstHi]; ok {
+					live = live.Clear(c)
+				}
+			}
+			for _, a := range in.Args {
+				if r, ok := x64ResolvePhys(a, color); ok {
+					live = live.Set(r)
+				}
+			}
+		}
+	}
+	return res
+}
+
+func x64InstrPhysAccess(in *machine.Instr, color map[int]int) (reads, writes uint32) {
+	if in == nil {
+		return 0, 0
+	}
+	if in.HasPhysDst {
+		if in.DstPhys >= 0 && in.DstPhys < 32 {
+			writes |= uint32(1) << uint(in.DstPhys)
+		}
+	} else if in.Dst >= 0 {
+		if c, ok := color[in.Dst]; ok && c >= 0 && c < 32 {
+			writes |= uint32(1) << uint(c)
+		}
+	}
+	if in.HasDstHi {
+		if c, ok := color[in.DstHi]; ok && c >= 0 && c < 32 {
+			writes |= uint32(1) << uint(c)
+		}
+	}
+	for _, a := range in.Args {
+		if r, ok := x64ResolvePhys(a, color); ok && r >= 0 && r < 32 {
+			reads |= uint32(1) << uint(r)
+		}
+	}
+	return reads, writes
+}
+
+func x64CoalesceBarrier(in *machine.Instr) bool {
+	if in == nil {
+		return true
+	}
+	switch in.Op {
+	case machine.OpCall, machine.OpDiv, machine.OpRem,
+		machine.OpVaStart, machine.OpAlloca,
+		machine.OpBr, machine.OpCondBr, machine.OpSwitch, machine.OpRet,
+		machine.OpUnreachable, OpX64CmpJcc, OpX64Jcc, OpX64CmpLoadJcc,
+		OpX64BitTestBranch, OpX64InlineAsm:
+		return true
+	}
+	return false
+}
+
+// x64CoalescePhiCopies retargets a producer directly into the destination of a
+// later physical phi copy in the same block when no intervening instruction
+// touches either register and the producer's old physical register is dead
+// after the copy. Example:
+//
+//	x64lea v1, rbx, 4      ; color[v1] = r9
+//	...                    ; does not touch r9 or rbx
+//	mv     rbx, r9         ; phi copy inserted after RA
+//
+// becomes `x64lea v1, rbx, 4` with color[v1] = rbx and the copy removed. This
+// recovers in-place `lea rbx, [rbx+4]` / extended loop induction updates that
+// register allocation cannot coalesce across phi-driven copies. The pass is
+// careful to keep implicit-reserved registers out of the rewrite and skips
+// functions containing opaque inline asm.
+func x64CoalescePhiCopies(fn *machine.Function, color map[int]int) int {
+	if fn == nil || color == nil {
+		return 0
+	}
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in != nil && in.Op == OpX64InlineAsm {
+				return 0
+			}
+		}
+	}
+	params := map[int]bool{}
+	for _, p := range fn.Params {
+		params[p] = true
+	}
+	changes := 0
+	for {
+		lv := x64ComputePhysLive(fn, color)
+		did := false
+		for bi, b := range fn.Blocks {
+			if b == nil || len(b.Instrs) < 2 {
+				continue
+			}
+			for ii := 0; ii+1 < len(b.Instrs); ii++ {
+				p := b.Instrs[ii]
+				if p == nil {
+					continue
+				}
+				if p.HasPhysDst || p.Dst < 0 || p.HasDstHi || params[p.Dst] {
+					continue
+				}
+				if !x64CoalesceableOp(p.Op) {
+					continue
+				}
+				pReg, ok := color[p.Dst]
+				if !ok || !x64CoalescePalette(pReg) {
+					continue
+				}
+				pMask := uint32(1) << uint(pReg)
+				touched := uint32(0)
+				for jj := ii + 1; jj < len(b.Instrs); jj++ {
+					m := b.Instrs[jj]
+					if m == nil {
+						break
+					}
+					if m.HasPhysDst && m.Op == machine.OpMv && len(m.Args) == 1 &&
+						m.Args[0].Kind == machine.OpndPhys && m.Args[0].Offset == 0 &&
+						m.Args[0].Phys == pReg {
+						q := m.DstPhys
+						qMask := uint32(1) << uint(q)
+						if q != pReg && q >= 0 && q < 32 && x64CoalescePalette(q) &&
+							touched&qMask == 0 && bi < len(lv.liveAfter) &&
+							jj < len(lv.liveAfter[bi]) && !lv.liveAfter[bi][jj].Has(pReg) {
+							color[p.Dst] = q
+							b.Instrs = append(b.Instrs[:jj], b.Instrs[jj+1:]...)
+							changes++
+							did = true
+							break
+						}
+					}
+					if x64CoalesceBarrier(m) {
+						break
+					}
+					reads, writes := x64InstrPhysAccess(m, color)
+					if (reads|writes)&pMask != 0 {
+						break
+					}
+					touched |= reads | writes
+				}
+				if did {
+					break
+				}
+			}
+			if did {
+				break
+			}
+		}
+		if !did {
+			break
+		}
+	}
+	return changes
+}
