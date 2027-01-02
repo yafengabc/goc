@@ -60,8 +60,8 @@ func parseModule(text string, ti *TargetInfo) (*Module, error) {
 				mod.Info = ti
 			}
 			m = mod
-			if m.Info != nil && m.Info.WordBits > 0 {
-				wordBits = m.Info.WordBits
+			if m.Info != nil && m.Info.WordBits() > 0 {
+				wordBits = m.Info.WordBits()
 			}
 			continue
 		}

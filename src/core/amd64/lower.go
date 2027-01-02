@@ -8,6 +8,7 @@ import (
 	"math/bits"
 
 	"goc/core"
+	"goc/core/lowering"
 	"goc/core/machine"
 )
 
@@ -50,26 +51,27 @@ func LowerModuleWithOptions(m *core.Module, opts LowerOptions) (*machine.Module,
 		return nil, fmt.Errorf("x64 MIR requires a 64-bit target (got %s/%d)", m.Target.Name, m.Target.PointerBits)
 	}
 	out := machine.NewModule(m.Name, TargetName)
-	out.Info = machine.NewTargetInfo(TargetName, 64, 64)
+	out.Info = newTargetInfoFor(m.Target)
+	tl := newTargetLowering(m.Target)
 	for _, fn := range m.Functions {
 		if fn == nil {
 			continue
 		}
 		if fn.External {
-			mf, err := lowerExternalFunction(fn)
+			mf, err := lowering.LowerExternalFunction(fn, tl, machine.GPR64)
 			if err != nil {
 				return nil, fmt.Errorf("x64 MIR external @%s: %w", fn.Name, err)
 			}
 			out.Functions = append(out.Functions, mf)
 			continue
 		}
-		mf, err := lowerFunction(fn, m.Target)
+		mf, err := lowerFunction(fn, tl)
 		if err != nil {
 			return nil, fmt.Errorf("x64 MIR func @%s: %w", fn.Name, err)
 		}
 		out.Functions = append(out.Functions, mf)
 	}
-	globals, err := lowerGlobals(m, m.Target)
+	globals, err := lowering.LowerGlobals(m, m.Target)
 	if err != nil {
 		return nil, fmt.Errorf("x64 MIR globals: %w", err)
 	}
@@ -80,25 +82,10 @@ func LowerModuleWithOptions(m *core.Module, opts LowerOptions) (*machine.Module,
 	return out, nil
 }
 
-func legalScalarType(t *core.Type) (bits int, signed, ptr bool, err error) {
-	if t == nil {
-		return 0, false, false, fmt.Errorf("nil type")
-	}
-	switch t.Kind {
-	case core.IntKind:
-		if t.Bits <= 0 || t.Bits > 64 {
-			return 0, false, false, fmt.Errorf("x64 MIR cannot represent %s", t)
-		}
-		return t.Bits, t.Signed, false, nil
-	case core.PtrKind:
-		return 64, false, true, nil
-	}
-	return 0, false, false, fmt.Errorf("x64 MIR does not support type %s yet", t)
-}
-
 type lowerer struct {
 	fn       *core.Function
 	ti       *core.TargetInfo
+	tl       core.TargetLowering
 	mir      *machine.Function
 	vreg     map[*core.Value]int
 	blockIdx map[*core.Block]int
@@ -107,37 +94,40 @@ type lowerer struct {
 	prelude  []*machine.Instr
 }
 
-func lowerFunction(fn *core.Function, ti *core.TargetInfo) (*machine.Function, error) {
+func lowerFunction(fn *core.Function, tl core.TargetLowering) (*machine.Function, error) {
 	if fn.Type == nil || fn.Type.Kind != core.FuncKind {
 		return nil, fmt.Errorf("function has no function type")
 	}
 	if fn.Type.Variadic {
 		return nil, fmt.Errorf("variadic functions are not implemented")
 	}
+	sig, err := tl.LowerFunctionSignature(fn)
+	if err != nil {
+		return nil, err
+	}
 	retBits, retPtr := 0, false
-	if fn.Type.Ret != nil && !fn.Type.Ret.IsVoid() {
-		b, _, p, err := legalScalarType(fn.Type.Ret)
-		if err != nil {
-			return nil, fmt.Errorf("return type: %w", err)
-		}
-		retBits, retPtr = b, p
+	if sig.Result.Kind != core.LegalVoid {
+		retBits, retPtr = sig.Result.Bits, sig.Result.Ptr
 	}
 	l := &lowerer{
-		fn: fn, ti: ti,
+		fn: fn, ti: tl.DataLayout(), tl: tl,
 		mir:      &machine.Function{Name: fn.Name, Entry: 0, Internal: fn.Internal, RetBits: retBits, RetPtr: retPtr},
 		vreg:     map[*core.Value]int{},
 		blockIdx: map[*core.Block]int{},
 	}
-	for _, p := range fn.Params {
-		b, signed, ptr, err := legalScalarType(p.Type)
-		if err != nil {
-			return nil, fmt.Errorf("param type: %w", err)
+	for i, p := range fn.Params {
+		if i >= len(sig.Params) {
+			return nil, fmt.Errorf("param %d: missing legalized parameter", i)
 		}
-		v := l.mir.NewVReg(machine.GPR64, b, signed, ptr, p.Name)
+		lt := sig.Params[i].Legal
+		if lt.Kind != core.LegalScalar {
+			return nil, fmt.Errorf("param type: %s requires scalar lowering", p.Type)
+		}
+		v := l.mir.NewVReg(machine.GPR64, lt.Bits, lt.Signed, lt.Ptr, p.Name)
 		l.vreg[p] = v.ID
 		l.mir.Params = append(l.mir.Params, v.ID)
-		l.mir.ParamBits = append(l.mir.ParamBits, b)
-		l.mir.ParamPtr = append(l.mir.ParamPtr, ptr)
+		l.mir.ParamBits = append(l.mir.ParamBits, lt.Bits)
+		l.mir.ParamPtr = append(l.mir.ParamPtr, lt.Ptr)
 	}
 	for _, v := range fn.Values {
 		if v == nil || v.Kind != core.VReg {
@@ -146,11 +136,14 @@ func lowerFunction(fn *core.Function, ti *core.TargetInfo) (*machine.Function, e
 		if _, ok := l.vreg[v]; ok {
 			continue
 		}
-		b, signed, ptr, err := legalScalarType(v.Type)
+		lt, err := tl.LegalizeType(v.Type)
 		if err != nil {
 			return nil, fmt.Errorf("value %s: %w", v, err)
 		}
-		r := l.mir.NewVReg(machine.GPR64, b, signed, ptr, v.Name)
+		if lt.Kind != core.LegalScalar {
+			return nil, fmt.Errorf("value %s: %s requires scalar lowering", v, v.Type)
+		}
+		r := l.mir.NewVReg(machine.GPR64, lt.Bits, lt.Signed, lt.Ptr, v.Name)
 		l.vreg[v] = r.ID
 	}
 	for _, b := range fn.Blocks {
@@ -852,7 +845,7 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 				if a == nil || a.Type == nil {
 					return fmt.Errorf("call argument has no type")
 				}
-				if _, _, _, err := legalScalarType(a.Type); err != nil {
+				if _, err := l.tl.LegalizeType(a.Type); err != nil {
 					return fmt.Errorf("call argument: %w", err)
 				}
 				r, err := l.regOperand(a)

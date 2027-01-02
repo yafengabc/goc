@@ -1,4 +1,8 @@
-package riscv
+// Package lowering holds shared core-to-MachineIR lowering helpers used by all
+// target backends. Target packages keep instruction selection and frame
+// conventions local while reusing data/global encoding and external symbol
+// signature lowering through core.TargetLowering.
+package lowering
 
 import (
 	"encoding/binary"
@@ -8,6 +12,51 @@ import (
 	"goc/core"
 	"goc/core/machine"
 )
+
+// LowerExternalFunction lowers the signature and parameter virtual registers
+// of an external declaration. The target lowering supplies legalized words and
+// ABI locations; class selects the target's native register class (GPR32 or
+// GPR64).
+func LowerExternalFunction(fn *core.Function, tl core.TargetLowering, class machine.RegClass) (*machine.Function, error) {
+	if fn == nil {
+		return nil, fmt.Errorf("nil function")
+	}
+	if tl == nil {
+		return nil, fmt.Errorf("nil target lowering")
+	}
+	sig, err := tl.LowerFunctionSignature(fn)
+	if err != nil {
+		return nil, err
+	}
+	mf := &machine.Function{
+		Name: fn.Name, External: true, Internal: fn.Internal,
+		Variadic: fn.Type.Variadic, ImportLibrary: fn.ImportLibrary,
+	}
+	if sig.Result.Kind != core.LegalVoid {
+		mf.RetBits = sig.Result.Bits
+		mf.RetPtr = sig.Result.Ptr
+		if sig.Result.Kind == core.LegalPair {
+			mf.RetWords = sig.Result.WordCount()
+		}
+	}
+	for _, p := range sig.Params {
+		lt := p.Legal
+		if lt.Kind == core.LegalPair {
+			for _, w := range lt.WordWidths() {
+				v := mf.NewVReg(class, w, false, false, "")
+				mf.Params = append(mf.Params, v.ID)
+				mf.ParamBits = append(mf.ParamBits, w)
+				mf.ParamPtr = append(mf.ParamPtr, false)
+			}
+			continue
+		}
+		v := mf.NewVReg(class, lt.Bits, lt.Signed, lt.Ptr, "")
+		mf.Params = append(mf.Params, v.ID)
+		mf.ParamBits = append(mf.ParamBits, lt.Bits)
+		mf.ParamPtr = append(mf.ParamPtr, lt.Ptr)
+	}
+	return mf, nil
+}
 
 func lowerGlobalReloc(off int64, v *core.Value) (machine.Reloc, error) {
 	if v == nil {
@@ -131,56 +180,18 @@ func encodeGlobalElems(ti *core.TargetInfo, t *core.Type, off int64, elems []*co
 	return encodeGlobalValue(ti, t, off, v, data, relocs)
 }
 
-func lowerExternalFunction(fn *core.Function) (*machine.Function, error) {
-	if fn.Type == nil || fn.Type.Kind != core.FuncKind {
-		return nil, fmt.Errorf("function has no function type")
+// LowerGlobals converts core globals and their initializers to MachineIR
+// globals using the target data layout for sizes, alignments and field offsets.
+func LowerGlobals(m *core.Module, ti *core.TargetInfo) ([]*machine.Global, error) {
+	if m == nil {
+		return nil, nil
 	}
-	mf := &machine.Function{
-		Name: fn.Name, External: true, Internal: fn.Internal,
-		Variadic: fn.Type.Variadic, ImportLibrary: fn.ImportLibrary,
+	if ti == nil {
+		ti = m.Target
 	}
-	if fn.Type.Ret != nil && !fn.Type.Ret.IsVoid() {
-		if isWide(fn.Type.Ret) {
-			mf.RetBits, mf.RetWords = 64, 2
-		} else {
-			b, _, p, err := legalScalarType(fn.Type.Ret)
-			if err != nil {
-				return nil, fmt.Errorf("return type: %w", err)
-			}
-			mf.RetBits, mf.RetPtr = b, p
-		}
+	if ti == nil {
+		return nil, fmt.Errorf("nil target data layout")
 	}
-	paramTypes := fn.Type.Params
-	if len(paramTypes) == 0 && len(fn.Params) > 0 {
-		for _, p := range fn.Params {
-			if p == nil {
-				return nil, fmt.Errorf("nil parameter")
-			}
-			paramTypes = append(paramTypes, p.Type)
-		}
-	}
-	for _, pt := range paramTypes {
-		if isWide(pt) {
-			lo := mf.NewVReg(machine.GPR32, 32, false, false, "")
-			hi := mf.NewVReg(machine.GPR32, 32, false, false, "")
-			mf.Params = append(mf.Params, lo.ID, hi.ID)
-			mf.ParamBits = append(mf.ParamBits, 32, 32)
-			mf.ParamPtr = append(mf.ParamPtr, false, false)
-			continue
-		}
-		b, signed, ptr, err := legalScalarType(pt)
-		if err != nil {
-			return nil, fmt.Errorf("param type: %w", err)
-		}
-		v := mf.NewVReg(machine.GPR32, b, signed, ptr, "")
-		mf.Params = append(mf.Params, v.ID)
-		mf.ParamBits = append(mf.ParamBits, b)
-		mf.ParamPtr = append(mf.ParamPtr, ptr)
-	}
-	return mf, nil
-}
-
-func lowerGlobals(m *core.Module, ti *core.TargetInfo) ([]*machine.Global, error) {
 	var out []*machine.Global
 	for _, g := range m.Globals {
 		if g == nil {

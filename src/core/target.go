@@ -310,3 +310,14 @@ func (ti *TargetInfo) NeedsSplit64() bool {
 	}
 	return ti.PointerBits == 32 && !ti.LegalWidth(64)
 }
+
+// WordBits returns the width in bits of a native integer/address register.
+// All currently supported targets use pointer-width general registers; keeping
+// this derived from TargetInfo gives machine-level consumers one source of
+// truth instead of a second copy of the word width.
+func (ti *TargetInfo) WordBits() int {
+	if ti == nil || ti.PointerBits <= 0 {
+		return 32
+	}
+	return ti.PointerBits
+}

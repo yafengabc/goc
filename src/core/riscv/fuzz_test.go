@@ -26,7 +26,7 @@ func FuzzEmitModuleParsed(f *testing.F) {
 		if err != nil || m.Target != TargetName {
 			return
 		}
-		if m.Info != nil && m.Info.WordBits != 0 && m.Info.WordBits != 32 {
+		if m.Info != nil && m.Info.WordBits() != 0 && m.Info.WordBits() != 32 {
 			return
 		}
 		if err := m.Verify(); err != nil {

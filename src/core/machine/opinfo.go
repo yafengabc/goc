@@ -1,5 +1,7 @@
 package machine
 
+import "goc/core"
+
 // OpTargetBase is the first opcode reserved for target-specific instructions.
 // Opcodes below OpTargetBase are target-independent MachineIR operations whose
 // semantics are described by OpInfo. Target packages may define private ops at
@@ -109,21 +111,94 @@ func (t *OpTable) CloneGeneric() *OpTable {
 	return out
 }
 
-// TargetInfo is the explicit target description owned by a Module.
+// TargetInfo is the explicit target description owned by a Module. Name is
+// the MachineIR target name (for example "x64" or "riscv32"); Layout points at
+// the authoritative core TargetInfo data layout so word/pointer widths and
+// future alignment/legal-width queries are not duplicated here.
 type TargetInfo struct {
-	Name        string
-	PointerBits int
-	WordBits    int
-	Ops         *OpTable
+	Name   string
+	Layout *core.TargetInfo
+	Ops    *OpTable
+
+	// Compatibility fallbacks used only by legacy synthetic target infos
+	// created without a core.TargetInfo (for example parser-only descriptors
+	// in tests). Production lowerings use NewTargetInfoFromLayout.
+	ptrBits  int
+	wordBits int
 }
 
-// NewTargetInfo creates a target descriptor with its own copy of the generic
-// op table. Target packages extend Info.Ops with their private opcodes and
-// attach the descriptor to the Module explicitly.
+// NewTargetInfo creates a synthetic target descriptor with its own copy of the
+// generic op table. Target packages should prefer NewTargetInfoFromLayout so
+// the data layout has a single source of truth; this constructor is kept for
+// textual parser fixtures and tests.
 func NewTargetInfo(name string, ptrBits, wordBits int) *TargetInfo {
+	if ptrBits <= 0 {
+		ptrBits = wordBits
+	}
+	if ptrBits <= 0 {
+		ptrBits = 32
+	}
+	if wordBits <= 0 {
+		wordBits = ptrBits
+	}
+	layout := &core.TargetInfo{
+		Name:         name,
+		PointerBits:  ptrBits,
+		PointerAlign: (ptrBits + 7) / 8,
+		Endian:       core.LittleEndian,
+		StackAlign:   16,
+		MaxAlign:     16,
+		LegalInts:    []int{wordBits},
+	}
+	ti := NewTargetInfoFromLayout(name, layout)
+	ti.wordBits = wordBits
+	return ti
+}
+
+// NewTargetInfoFromLayout creates a target descriptor whose data layout is
+// projected from core.TargetInfo. The module still owns its own mutable
+// OpTable copy for target-private opcodes.
+func NewTargetInfoFromLayout(name string, layout *core.TargetInfo) *TargetInfo {
+	if layout == nil {
+		layout = &core.TargetInfo{Name: name, PointerBits: 32, PointerAlign: 4}
+	}
 	ops := genericOpTable.CloneGeneric()
 	ops.name = name
-	return &TargetInfo{Name: name, PointerBits: ptrBits, WordBits: wordBits, Ops: ops}
+	return &TargetInfo{Name: name, Layout: layout, Ops: ops}
+}
+
+// PointerBits returns the address width from the shared data layout.
+func (ti *TargetInfo) PointerBits() int {
+	if ti == nil {
+		return 0
+	}
+	if ti.Layout != nil && ti.Layout.PointerBits > 0 {
+		return ti.Layout.PointerBits
+	}
+	return ti.ptrBits
+}
+
+// WordBits returns the native integer register width from the shared data
+// layout, falling back to the legacy synthetic field when present.
+func (ti *TargetInfo) WordBits() int {
+	if ti == nil {
+		return 0
+	}
+	if ti.wordBits > 0 {
+		return ti.wordBits
+	}
+	if ti.Layout != nil {
+		return ti.Layout.WordBits()
+	}
+	return ti.ptrBits
+}
+
+// DataLayout returns the authoritative core data layout, if attached.
+func (ti *TargetInfo) DataLayout() *core.TargetInfo {
+	if ti == nil {
+		return nil
+	}
+	return ti.Layout
 }
 
 // Target returns the target descriptor from the module, if any.

@@ -9,6 +9,7 @@ import (
 	"math/bits"
 
 	"goc/core"
+	"goc/core/lowering"
 	"goc/core/machine"
 )
 
@@ -51,27 +52,28 @@ func LowerModuleWithOptions(m *core.Module, opts LowerOptions) (*machine.Module,
 		return nil, fmt.Errorf("riscv MIR requires a 32-bit target (got %s/%d)", m.Target.Name, m.Target.PointerBits)
 	}
 	out := machine.NewModule(m.Name, TargetName)
-	out.Info = newTargetInfo()
+	out.Info = newTargetInfoFor(m.Target)
+	tl := newTargetLowering(m.Target)
 	for _, fn := range m.Functions {
 		if fn == nil {
 			continue
 		}
 		if fn.External {
-			mf, err := lowerExternalFunction(fn)
+			mf, err := lowering.LowerExternalFunction(fn, tl, machine.GPR32)
 			if err != nil {
 				return nil, fmt.Errorf("riscv MIR external @%s: %w", fn.Name, err)
 			}
 			out.Functions = append(out.Functions, mf)
 			continue
 		}
-		mf, err := lowerFunction(fn, m.Target)
+		mf, err := lowerFunction(fn, tl)
 		if err != nil {
 			return nil, fmt.Errorf("riscv MIR func @%s: %w", fn.Name, err)
 		}
 		out.Functions = append(out.Functions, mf)
 	}
 	addRuntimeHelpers(out)
-	globals, err := lowerGlobals(m, m.Target)
+	globals, err := lowering.LowerGlobals(m, m.Target)
 	if err != nil {
 		return nil, fmt.Errorf("riscv MIR globals: %w", err)
 	}
@@ -82,25 +84,10 @@ func LowerModuleWithOptions(m *core.Module, opts LowerOptions) (*machine.Module,
 	return out, nil
 }
 
-func legalScalarType(t *core.Type) (bits int, signed, ptr bool, err error) {
-	if t == nil {
-		return 0, false, false, fmt.Errorf("nil type")
-	}
-	switch t.Kind {
-	case core.IntKind:
-		if t.Bits <= 0 || t.Bits > 32 {
-			return 0, false, false, fmt.Errorf("RV32 MIR cannot represent %s (i64/wide lowering not implemented)", t)
-		}
-		return t.Bits, t.Signed, false, nil
-	case core.PtrKind:
-		return 32, false, true, nil
-	}
-	return 0, false, false, fmt.Errorf("RV32 MIR does not support type %s yet", t)
-}
-
 type lowerer struct {
 	fn       *core.Function
 	ti       *core.TargetInfo
+	tl       core.TargetLowering
 	mir      *machine.Function
 	vreg     map[*core.Value]int
 	hi       map[*core.Value]int // high 32-bit word for legalized i64 values
@@ -114,52 +101,55 @@ func isWide(t *core.Type) bool {
 	return t != nil && t.Kind == core.IntKind && t.Bits == 64
 }
 
-func lowerFunction(fn *core.Function, ti *core.TargetInfo) (*machine.Function, error) {
+func lowerFunction(fn *core.Function, tl core.TargetLowering) (*machine.Function, error) {
 	if fn.Type == nil || fn.Type.Kind != core.FuncKind {
 		return nil, fmt.Errorf("function has no function type")
 	}
 	if fn.Type.Variadic {
 		return nil, fmt.Errorf("variadic functions are not implemented")
 	}
+	sig, err := tl.LowerFunctionSignature(fn)
+	if err != nil {
+		return nil, err
+	}
 	retBits, retPtr, retWords := 0, false, 0
-	if fn.Type.Ret != nil && !fn.Type.Ret.IsVoid() {
-		if isWide(fn.Type.Ret) {
-			retBits, retWords = 64, 2
-		} else {
-			b, _, p, err := legalScalarType(fn.Type.Ret)
-			if err != nil {
-				return nil, fmt.Errorf("return type: %w", err)
-			}
-			retBits, retPtr = b, p
+	if sig.Result.Kind != core.LegalVoid {
+		retBits, retPtr = sig.Result.Bits, sig.Result.Ptr
+		if sig.Result.Kind == core.LegalPair {
+			retWords = sig.Result.WordCount()
 		}
 	}
 	l := &lowerer{
-		fn: fn, ti: ti,
+		fn: fn, ti: tl.DataLayout(), tl: tl,
 		mir:      &machine.Function{Name: fn.Name, Entry: 0, Internal: fn.Internal, RetBits: retBits, RetPtr: retPtr, RetWords: retWords},
 		vreg:     map[*core.Value]int{},
 		hi:       map[*core.Value]int{},
 		blockIdx: map[*core.Block]int{},
 	}
-	for _, p := range fn.Params {
-		if isWide(p.Type) {
-			lo := l.mir.NewVReg(machine.GPR32, 32, false, false, p.Name)
-			hi := l.mir.NewVReg(machine.GPR32, 32, false, false, "")
+	for i, p := range fn.Params {
+		if i >= len(sig.Params) {
+			return nil, fmt.Errorf("param %d: missing legalized parameter", i)
+		}
+		lt := sig.Params[i].Legal
+		if lt.Kind == core.LegalPair {
+			words := lt.WordWidths()
+			if len(words) != 2 {
+				return nil, fmt.Errorf("param %d: unexpected pair width count %d", i, len(words))
+			}
+			lo := l.mir.NewVReg(machine.GPR32, words[0], false, false, p.Name)
+			hi := l.mir.NewVReg(machine.GPR32, words[1], false, false, "")
 			l.vreg[p] = lo.ID
 			l.hi[p] = hi.ID
 			l.mir.Params = append(l.mir.Params, lo.ID, hi.ID)
-			l.mir.ParamBits = append(l.mir.ParamBits, 32, 32)
+			l.mir.ParamBits = append(l.mir.ParamBits, words[0], words[1])
 			l.mir.ParamPtr = append(l.mir.ParamPtr, false, false)
 			continue
 		}
-		b, signed, ptr, err := legalScalarType(p.Type)
-		if err != nil {
-			return nil, fmt.Errorf("param type: %w", err)
-		}
-		v := l.mir.NewVReg(machine.GPR32, b, signed, ptr, p.Name)
+		v := l.mir.NewVReg(machine.GPR32, lt.Bits, lt.Signed, lt.Ptr, p.Name)
 		l.vreg[p] = v.ID
 		l.mir.Params = append(l.mir.Params, v.ID)
-		l.mir.ParamBits = append(l.mir.ParamBits, b)
-		l.mir.ParamPtr = append(l.mir.ParamPtr, ptr)
+		l.mir.ParamBits = append(l.mir.ParamBits, lt.Bits)
+		l.mir.ParamPtr = append(l.mir.ParamPtr, lt.Ptr)
 	}
 	for _, v := range fn.Values {
 		if v == nil || v.Kind != core.VReg {
@@ -168,18 +158,22 @@ func lowerFunction(fn *core.Function, ti *core.TargetInfo) (*machine.Function, e
 		if _, ok := l.vreg[v]; ok {
 			continue
 		}
-		if isWide(v.Type) {
-			lo := l.mir.NewVReg(machine.GPR32, 32, false, false, v.Name)
-			hi := l.mir.NewVReg(machine.GPR32, 32, false, false, "")
+		lt, err := tl.LegalizeType(v.Type)
+		if err != nil {
+			return nil, fmt.Errorf("value %s: %w", v, err)
+		}
+		if lt.Kind == core.LegalPair {
+			words := lt.WordWidths()
+			if len(words) != 2 {
+				return nil, fmt.Errorf("value %s: unexpected pair width count %d", v, len(words))
+			}
+			lo := l.mir.NewVReg(machine.GPR32, words[0], false, false, v.Name)
+			hi := l.mir.NewVReg(machine.GPR32, words[1], false, false, "")
 			l.vreg[v] = lo.ID
 			l.hi[v] = hi.ID
 			continue
 		}
-		b, signed, ptr, err := legalScalarType(v.Type)
-		if err != nil {
-			return nil, fmt.Errorf("value %s: %w", v, err)
-		}
-		r := l.mir.NewVReg(machine.GPR32, b, signed, ptr, v.Name)
+		r := l.mir.NewVReg(machine.GPR32, lt.Bits, lt.Signed, lt.Ptr, v.Name)
 		l.vreg[v] = r.ID
 	}
 	for _, b := range fn.Blocks {
@@ -1145,7 +1139,7 @@ func (l *lowerer) lowerBlock(b *core.Block) error {
 					ci.Args = append(ci.Args, machine.Reg(lo), machine.Reg(hi))
 					continue
 				}
-				if _, _, _, err := legalScalarType(a.Type); err != nil {
+				if _, err := l.tl.LegalizeType(a.Type); err != nil {
 					return fmt.Errorf("call argument: %w", err)
 				}
 				r, err := l.regOperand(a)

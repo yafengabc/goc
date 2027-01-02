@@ -997,7 +997,7 @@ func emitModule(m *machine.Module, opts EmitOptions, collect bool) (string, []Fu
 	if m == nil {
 		return "", nil, fmt.Errorf("nil machine module")
 	}
-	if m.Info != nil && m.Info.WordBits != 0 && m.Info.WordBits != 32 {
+	if m.Info != nil && m.Info.WordBits() != 0 && m.Info.WordBits() != 32 {
 		return "", nil, fmt.Errorf("RV32 emission requires a 32-bit target (got %s)", m.Info.Name)
 	}
 	if err := m.VerifyLevel(opts.Verify); err != nil {
