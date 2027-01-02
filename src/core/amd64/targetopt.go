@@ -31,7 +31,162 @@ func x64TargetOpt(fn *machine.Function) int {
 			break
 		}
 	}
+	total += x64DropUnusedSignExtend(fn)
 	return total
+}
+
+// x64SignExtendProducer reports whether the emitter canonicalizes this op's
+// 32-bit result by consulting its destination vreg's Signed flag. Only these
+// producers can drop the trailing movsxd by marking the result unsigned when
+// every consumer only needs the low 32 bits.
+func x64SignExtendProducer(op machine.Op) bool {
+	switch op {
+	case machine.OpAdd, machine.OpSub, machine.OpMul, machine.OpAnd, machine.OpOr, machine.OpXor,
+		machine.OpAddImm, machine.OpAndImm, machine.OpOrImm, machine.OpXorImm,
+		machine.OpShl, machine.OpShr, machine.OpSar,
+		machine.OpShlImm, machine.OpShrImm, machine.OpSarImm, OpX64MulMem:
+		return true
+	}
+	return false
+}
+
+func x64InstrResultBits(fn *machine.Function, in *machine.Instr) int {
+	if fn == nil || in == nil || in.Dst < 0 || in.Dst >= len(fn.VRegs) || fn.VRegs[in.Dst] == nil {
+		return 64
+	}
+	b := fn.VRegs[in.Dst].Bits
+	if b <= 0 {
+		return 64
+	}
+	return b
+}
+
+// x64UseReadsLow32Only reports whether the use of operand arg only consumes
+// the low 32 bits (or narrower) of a signed i32 value. 32-bit ALU ops and
+// compares, narrow stores and low-byte/word masks are insensitive to the
+// upper half of the register, so the producer's sign-extension is dead.
+func x64UseReadsLow32Only(fn *machine.Function, in *machine.Instr, arg int) bool {
+	if in == nil {
+		return false
+	}
+	switch in.Op {
+	case machine.OpStore:
+		return arg == 1 && in.Width > 0 && in.Width <= 32
+	case machine.OpCmp:
+		return in.Width > 0 && in.Width <= 32
+	case OpX64CmpJcc:
+		return in.Width > 0 && in.Width <= 32
+	case OpX64CmpLoadJcc:
+		return arg == 0 && in.Width > 0 && in.Width <= 32
+	case OpX64CmpSelect:
+		return (arg == 0 || arg == 1) && in.Width > 0 && in.Width <= 32
+	case machine.OpAdd, machine.OpSub, machine.OpMul, machine.OpAnd, machine.OpOr, machine.OpXor:
+		return x64InstrResultBits(fn, in) <= 32
+	case machine.OpAddImm, machine.OpAndImm, machine.OpOrImm, machine.OpXorImm,
+		machine.OpShl, machine.OpShr, machine.OpSar,
+		machine.OpShlImm, machine.OpShrImm, machine.OpSarImm:
+		return arg == 0 && x64InstrResultBits(fn, in) <= 32
+	case OpX64MulMem:
+		return arg == 0 && x64InstrResultBits(fn, in) <= 32
+	}
+	return false
+}
+
+// x64DropUnusedSignExtend clears Signed on 32-bit producer vregs whose every
+// use only reads the low 32 bits. This avoids emitting a canonicalizing movsxd
+// that a following 32-bit operation or narrow store immediately ignores.
+func x64DropUnusedSignExtend(fn *machine.Function) int {
+	if fn == nil {
+		return 0
+	}
+	type use struct {
+		in  *machine.Instr
+		arg int
+		phi bool
+	}
+	defs := map[int]*machine.Instr{}
+	uses := map[int][]use{}
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in == nil {
+				continue
+			}
+			if in.Dst >= 0 && !in.HasPhysDst {
+				defs[in.Dst] = in
+			}
+			for ai, a := range in.Args {
+				if a.Kind == machine.OpndReg {
+					uses[a.Reg] = append(uses[a.Reg], use{in: in, arg: ai})
+				}
+			}
+			for _, inc := range in.Phi {
+				if inc.Value.Kind == machine.OpndReg {
+					uses[inc.Value.Reg] = append(uses[inc.Value.Reg], use{in: in, phi: true})
+				}
+			}
+		}
+	}
+	// Mark values whose uses only consume the low 32 bits. Copies and phis
+	// propagate the requirement to their sources, so loop counters that are
+	// only used by 32-bit compares/updates also lose their movsxd.
+	low32 := map[int]bool{}
+	for changed := true; changed; {
+		changed = false
+		for v, list := range uses {
+			if low32[v] || len(list) == 0 {
+				continue
+			}
+			ok := true
+			for _, u := range list {
+				propagate := false
+				switch {
+				case u.phi:
+					propagate = true
+				case u.in != nil && u.in.Op == machine.OpMv && u.arg == 0:
+					propagate = true
+				case u.in != nil && u.in.Op == machine.OpSelect && u.arg > 0:
+					propagate = true
+				case u.in != nil && u.in.Op == OpX64CmpSelect && u.arg >= 2:
+					propagate = true
+				case u.in != nil && u.in.Op == machine.OpSelect && u.arg == 0:
+					// A condition only tests zero/nonzero; zero- vs sign-
+					// extension of the low 32 bits both preserve that.
+					continue
+				}
+				if propagate {
+					if u.in == nil || u.in.Dst < 0 || !low32[u.in.Dst] {
+						ok = false
+						break
+					}
+					continue
+				}
+				if !x64UseReadsLow32Only(fn, u.in, u.arg) {
+					ok = false
+					break
+				}
+			}
+			if ok {
+				low32[v] = true
+				changed = true
+			}
+		}
+	}
+	changes := 0
+	for v, def := range defs {
+		if v < 0 || v >= len(fn.VRegs) || fn.VRegs[v] == nil {
+			continue
+		}
+		vr := fn.VRegs[v]
+		if vr.Bits != 32 || !vr.Signed || !x64SignExtendProducer(def.Op) || !low32[v] {
+			continue
+		}
+		vr.Signed = false
+		changes++
+	}
+	return changes
 }
 
 type x64UseSite struct {

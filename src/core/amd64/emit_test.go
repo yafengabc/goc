@@ -555,6 +555,59 @@ func TestEmitX64CompareUsesDestinationByte(t *testing.T) {
 	}
 }
 
+func TestX64DropUnusedSignExtendBeforeLow32Consumer(t *testing.T) {
+	fn := &machine.Function{Name: "f", Entry: 0}
+	for i := 0; i < 3; i++ {
+		fn.VRegs = append(fn.VRegs, &machine.VReg{ID: i, Class: machine.GPR64, Bits: 32, Signed: true})
+	}
+	b := fn.NewBlock("b0")
+	b.Instrs = []*machine.Instr{
+		{Op: machine.OpMul, Dst: 1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+			Args: []machine.Operand{machine.Reg(0), machine.Reg(0)}},
+		{Op: machine.OpAndImm, Dst: 2, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+			Args: []machine.Operand{machine.Reg(1), machine.Imm(255)}},
+		{Op: machine.OpRet, Dst: -1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+			Args: []machine.Operand{machine.Reg(2)}},
+	}
+	if got := x64DropUnusedSignExtend(fn); got != 1 {
+		t.Fatalf("changes = %d, want 1", got)
+	}
+	if fn.VRegs[1].Signed {
+		t.Fatal("multiply result feeding a low-byte mask should drop sign extension")
+	}
+	if !fn.VRegs[2].Signed {
+		t.Fatal("mask result returned to a 64-bit ABI register must keep sign extension")
+	}
+}
+
+func TestX64DropUnusedSignExtendThroughPhi(t *testing.T) {
+	fn := &machine.Function{Name: "loop", Entry: 0}
+	for i := 0; i < 3; i++ {
+		fn.VRegs = append(fn.VRegs, &machine.VReg{ID: i, Class: machine.GPR64, Bits: 32, Signed: true})
+	}
+	b := fn.NewBlock("b0")
+	phi := &machine.Instr{
+		Op: machine.OpPhi, Dst: 0, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+		Phi: []machine.PhiIncoming{{Block: 0, Value: machine.Reg(1)}},
+	}
+	b.Instrs = []*machine.Instr{
+		phi,
+		{Op: machine.OpAddImm, Dst: 1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+			Args: []machine.Operand{machine.Reg(0), machine.Imm(1)}},
+		{Op: machine.OpCmp, Dst: 2, Cond: machine.CondLt, Width: 32,
+			Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+			Args: []machine.Operand{machine.Reg(0), machine.Reg(0)}},
+		{Op: machine.OpRet, Dst: -1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+			Args: []machine.Operand{machine.Reg(2)}},
+	}
+	if got := x64DropUnusedSignExtend(fn); got != 1 {
+		t.Fatalf("changes = %d, want 1", got)
+	}
+	if fn.VRegs[1].Signed {
+		t.Fatal("increment feeding a low32-only loop phi should drop sign extension")
+	}
+}
+
 func TestX64LeafAllowsExtraGPR(t *testing.T) {
 	leaf := &machine.Function{Name: "leaf", Entry: 0}
 	b := leaf.NewBlock("b0")
