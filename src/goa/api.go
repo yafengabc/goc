@@ -126,7 +126,14 @@ func AssembleObject(src, outPath string, elf bool, opts AssembleOpts) (int64, er
 func AssembleATTObject(src, outPath string, elf bool, opts AssembleOpts) (int64, error) {
 	a := NewAssembler()
 	a.autoRelax = true
-	a.staticSyms = opts.InternalSyms
+	// Copy the caller's set: `.local` directives in the AT&T source add to
+	// the classification, and that must not mutate the caller's map.
+	if opts.InternalSyms != nil {
+		a.staticSyms = make(map[string]bool, len(opts.InternalSyms))
+		for name := range opts.InternalSyms {
+			a.staticSyms[name] = true
+		}
+	}
 	if elf {
 		a.target = targetELF
 	}

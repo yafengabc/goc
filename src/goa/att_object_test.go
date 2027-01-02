@@ -5,6 +5,7 @@ import (
 	"debug/elf"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -62,6 +63,39 @@ func TestAssembleATTObjectELF(t *testing.T) {
 	if !bytes.Contains(data, []byte{0x48, 0x8d, 0x04, 0x37, 0xc3}) ||
 		!bytes.Contains(data, []byte{0x48, 0x8b, 0xc7, 0xc3}) {
 		t.Fatalf("unexpected .text bytes: % x", data)
+	}
+}
+
+func TestAssembleATTELFLocalDirective(t *testing.T) {
+	src := "\t.text\n\t.local helper\nhelper:\n\tmovq\t%rdi, %rax\n\tretq\n"
+	dir := t.TempDir()
+	obj := filepath.Join(dir, "loc.o")
+	if _, err := AssembleATTObject(src, obj, true, AssembleOpts{}); err != nil {
+		t.Fatalf("AssembleATTObject: %v", err)
+	}
+	f, err := elf.Open(obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	syms, err := f.Symbols()
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := ""
+	for _, s := range syms {
+		if strings.HasSuffix(s.Name, "helper") {
+			found = s.Name
+			if s.Info>>4 != byte(elf.STB_LOCAL) {
+				t.Fatalf(".local symbol %q bind = %d, want STB_LOCAL", s.Name, s.Info>>4)
+			}
+		}
+		if s.Name == "helper" {
+			t.Fatalf(".local helper was written as a global symbol")
+		}
+	}
+	if found != "lochelper" {
+		t.Fatalf(".local helper symbol = %q, want lochelper (syms=%v)", found, syms)
 	}
 }
 

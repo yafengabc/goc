@@ -355,7 +355,18 @@ func (s *attState) directive(a *Assembler, name, rest, ln string) error {
 			}
 		}
 		return nil
-	case ".local", ".protected", ".hidden", ".weak", ".private":
+	case ".local":
+		if a.staticSyms == nil {
+			a.staticSyms = map[string]bool{}
+		}
+		for _, tok := range strings.Fields(strings.ReplaceAll(rest, ",", " ")) {
+			tok = strings.TrimSpace(tok)
+			if tok != "" {
+				a.staticSyms[a.qualify(tok)] = true
+			}
+		}
+		return nil
+	case ".protected", ".hidden", ".weak", ".private":
 		return nil
 
 	// ---- section / layout --------------------------------------------
