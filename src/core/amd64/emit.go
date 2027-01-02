@@ -551,6 +551,43 @@ func (e *asmEmitter) emitBinary(in *machine.Instr, a, b machine.Operand, mnem st
 	return nil
 }
 
+// emitMulMem emits `imul dst, dword/qword [addr]` for OpX64MulMem. The source
+// register is moved into dst when needed because x86 two-address imul keeps
+// one multiplicand in the destination register.
+func (e *asmEmitter) emitMulMem(in *machine.Instr) error {
+	if len(in.Args) != 2 {
+		return fmt.Errorf("x64mulmem needs 2 operands")
+	}
+	d, err := e.dstOf(in)
+	if err != nil {
+		return err
+	}
+	ar, err := e.regOf(in.Args[0])
+	if err != nil {
+		return err
+	}
+	mem, err := e.memOperand(in.Args[1])
+	if err != nil {
+		return err
+	}
+	bits, signed := e.dstWidthSigned(in)
+	if bits > 32 {
+		if ar != d {
+			e.emitf("mov %s, %s", regName(d), regName(ar))
+		}
+		e.emitf("imul %s, %s", regName(d), memWithWidth(mem, 64))
+		return nil
+	}
+	if ar != d {
+		e.emitf("mov %s, %s", reg32Name(d), reg32Name(ar))
+	}
+	e.emitf("imul %s, %s", reg32Name(d), memWithWidth(mem, 32))
+	if signed {
+		e.emitf("movsxd %s, %s", regName(d), reg32Name(d))
+	}
+	return nil
+}
+
 // emitLeaIdx emits the scaled-index LEA selected by target lowering:
 // dst = base + index*scale + disp (scale 1/2/4/8, disp imm32).
 func (e *asmEmitter) emitLeaIdx(in *machine.Instr) error {
@@ -2087,6 +2124,8 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		return e.emitCmpLoadJcc(in)
 	case OpX64CmpSelect:
 		return e.emitCmpSelect(in)
+	case OpX64MulMem:
+		return e.emitMulMem(in)
 	case OpX64CmpJcc:
 		return e.emitCmpJcc(in)
 	case OpX64Cmp:

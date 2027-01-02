@@ -423,6 +423,34 @@ func TestEmitX64BranchlessSelect(t *testing.T) {
 	}
 }
 
+func TestEmitX64FoldsLoadMultiplyIntoMemoryOperand(t *testing.T) {
+	m := core.NewModule("loadmul", core.X86_64Windows())
+	fn, err := m.NewFunction("f", core.FuncOf(core.I32, []*core.Type{core.PtrTo(core.I32), core.I32}, false), []string{"p", "i"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := core.NewBuilder(fn)
+	val := b.Load(fn.Params[0], 4, false)
+	mask := b.And(fn.Params[1], b.ConstInt(7, core.I32))
+	b.Ret(b.Mul(val, mask))
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	asm := emitX64(t, m)
+	found := false
+	for _, ln := range strings.Split(asm, "\n") {
+		if strings.Contains(ln, "imul ") && strings.Contains(ln, "dword [") {
+			found = true
+		}
+		if strings.Contains(ln, "movsxd ") && strings.Contains(ln, "dword [") {
+			t.Fatalf("load feeding multiply was not folded:\n%s", asm)
+		}
+	}
+	if !found {
+		t.Fatalf("multiply did not use a memory operand:\n%s", asm)
+	}
+}
+
 func TestEmitX64FoldsLoadCompareBranch(t *testing.T) {
 	m := core.NewModule("loadcmp", core.X86_64Windows())
 	g := m.NewGlobal("g", core.ArrayOf(core.I32, 4), 4)

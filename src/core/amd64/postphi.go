@@ -16,7 +16,7 @@ func x64CoalesceableOp(op machine.Op) bool {
 		machine.OpAddImm, machine.OpAndImm, machine.OpOrImm, machine.OpXorImm,
 		machine.OpShlImm, machine.OpShrImm, machine.OpSarImm,
 		machine.OpLoad, machine.OpSExt, machine.OpZExt, machine.OpTrunc, machine.OpBitCast,
-		machine.OpCmp, machine.OpSelect, OpX64Lea, OpX64LeaIdx, OpX64CmpSelect:
+		machine.OpCmp, machine.OpSelect, OpX64Lea, OpX64LeaIdx, OpX64CmpSelect, OpX64MulMem:
 		return true
 	}
 	return false

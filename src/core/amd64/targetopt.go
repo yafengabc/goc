@@ -21,6 +21,7 @@ func x64TargetOpt(fn *machine.Function) int {
 		changed += x64FoldCmpSelect(fn)
 		changed += x64FoldMulImm(fn)
 		changed += x64FoldStoreImm(fn)
+		changed += x64FoldLoadMul(fn)
 		changed += x64FoldLoadCmpBranch(fn)
 		changed += x64FoldRedundantExtend(fn)
 		changed += x64FoldShlAdd(fn)
@@ -332,6 +333,121 @@ func x64SwapCond(c machine.Cond) (machine.Cond, bool) {
 		return machine.CondLeu, true
 	}
 	return 0, false
+}
+
+// x64FoldLoadMulBarrier reports whether an instruction between a load and its
+// consuming multiply may write memory, alter the stack, or otherwise prevent
+// moving the memory read into the multiply. Pure reads and register-only work
+// can be crossed safely.
+func x64FoldLoadMulBarrier(in *machine.Instr) bool {
+	if in == nil {
+		return false
+	}
+	switch in.Op {
+	case machine.OpStore, machine.OpCall, machine.OpVaStart, machine.OpAlloca,
+		machine.OpBr, machine.OpCondBr, machine.OpSwitch, machine.OpRet,
+		machine.OpUnreachable, OpX64CmpJcc, OpX64Jcc, OpX64BitTestBranch,
+		OpX64CmpLoadJcc, OpX64InlineAsm:
+		return true
+	}
+	if in.Op.IsTargetSpecific() {
+		switch in.Op {
+		case OpX64Lea, OpX64LeaIdx, OpX64CmpSelect, OpX64MulMem:
+			return false
+		}
+		return true
+	}
+	return false
+}
+
+// x64FoldLoadMul folds a single-use 32-bit load feeding a 32-bit multiply into
+// OpX64MulMem, emitted as a two-address `imul dst, dword [addr]`. The low 32
+// bits of a multiply depend only on the low 32 bits of each operand, so the
+// load's sign/zero extension is irrelevant. This removes the load instruction
+// and shortens the live range of the loaded value.
+func x64FoldLoadMul(fn *machine.Function) int {
+	uses, single := x64UseInfo(fn)
+	defOp := map[int]machine.Op{}
+	for _, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for _, in := range b.Instrs {
+			if in != nil && in.Dst >= 0 && !in.HasPhysDst {
+				defOp[in.Dst] = in.Op
+			}
+		}
+	}
+	removed := map[*machine.Instr]bool{}
+	changes := 0
+	for bi, b := range fn.Blocks {
+		if b == nil {
+			continue
+		}
+		for ii, ld := range b.Instrs {
+			if ld == nil || ld.Op != machine.OpLoad || ld.Dst < 0 || ld.Width != 32 ||
+				len(ld.Args) != 1 || removed[ld] || uses[ld.Dst] != 1 {
+				continue
+			}
+			site, ok := single[ld.Dst]
+			if !ok || site.phi || site.bi != bi || site.ii <= ii || site.ii >= len(b.Instrs) {
+				continue
+			}
+			mul := b.Instrs[site.ii]
+			if mul == nil || mul.Op != machine.OpMul || mul.Dst < 0 || removed[mul] || len(mul.Args) != 2 {
+				continue
+			}
+			if site.arg < 0 || site.arg > 1 {
+				continue
+			}
+			if mul.Dst >= len(fn.VRegs) || fn.VRegs[mul.Dst] == nil {
+				continue
+			}
+			bits := fn.VRegs[mul.Dst].Bits
+			if bits <= 0 {
+				bits = 64
+			}
+			if bits > 32 {
+				continue
+			}
+			other := mul.Args[1-site.arg]
+			if other.Kind != machine.OpndReg && other.Kind != machine.OpndPhys {
+				continue
+			}
+			if other.Offset != 0 {
+				continue
+			}
+			if other.Kind == machine.OpndReg && defOp[other.Reg] == machine.OpLoad && uses[other.Reg] == 1 {
+				continue
+			}
+			addr := ld.Args[0]
+			switch addr.Kind {
+			case machine.OpndPhys, machine.OpndReg, machine.OpndSlot, machine.OpndSym:
+			default:
+				continue
+			}
+			barrier := false
+			for k := ii + 1; k < site.ii; k++ {
+				if x64FoldLoadMulBarrier(b.Instrs[k]) {
+					barrier = true
+					break
+				}
+			}
+			if barrier {
+				continue
+			}
+			nm := *mul
+			nm.Op = OpX64MulMem
+			nm.Args = []machine.Operand{other, addr}
+			b.Instrs[site.ii] = &nm
+			removed[ld] = true
+			changes++
+		}
+	}
+	if len(removed) > 0 {
+		x64RemoveInstrs(fn, removed)
+	}
+	return changes
 }
 
 // x64FoldLoadCmpBranch folds the adjacent tail pattern
