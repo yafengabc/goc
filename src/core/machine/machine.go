@@ -169,29 +169,22 @@ const (
 	OpSlt
 	OpSltu
 
-	OpAddi
-	OpAndi
-	OpOri
-	OpXori
-	OpSlli
-	OpSrli
-	OpSrai
-	OpSlti
-	OpSltiu
-	OpSeqz
-	OpSnez
+	OpAddImm
+	OpAndImm
+	OpOrImm
+	OpXorImm
+	OpShlImm
+	OpShrImm
+	OpSarImm
+	OpSltImm
+	OpSltuImm
 	OpCmp
 
-	OpLb
-	OpLbu
-	OpLh
-	OpLhu
-	OpLw
-	OpLd
-	OpSb
-	OpSh
-	OpSw
-	OpSt
+	// OpLoad and OpStore are the target-independent memory operations. The
+	// access width (8/16/32/64) is carried in Instr.Width; OpLoad sign-extends
+	// the loaded value to the register width iff Instr.Signed is set.
+	OpLoad
+	OpStore
 
 	OpSelect
 	OpPhi
@@ -210,11 +203,10 @@ var opNames = [...]string{
 	OpAdd: "add", OpSub: "sub", OpMul: "mul", OpMulhu: "mulhu", OpDiv: "div", OpRem: "rem",
 	OpAnd: "and", OpOr: "or", OpXor: "xor", OpShl: "shl", OpShr: "shr",
 	OpSar: "sar", OpSlt: "slt", OpSltu: "sltu",
-	OpAddi: "addi", OpAndi: "andi", OpOri: "ori", OpXori: "xori",
-	OpSlli: "slli", OpSrli: "srli", OpSrai: "srai", OpSlti: "slti",
-	OpSltiu: "sltiu", OpSeqz: "seqz", OpSnez: "snez", OpCmp: "cmp",
-	OpLb: "lb", OpLbu: "lbu", OpLh: "lh", OpLhu: "lhu", OpLw: "lw", OpLd: "ld",
-	OpSb: "sb", OpSh: "sh", OpSw: "sw", OpSt: "st",
+	OpAddImm: "addimm", OpAndImm: "andimm", OpOrImm: "orimm", OpXorImm: "xorimm",
+	OpShlImm: "shlimm", OpShrImm: "shrimm", OpSarImm: "sarimm", OpSltImm: "sltimm",
+	OpSltuImm: "sltuimm", OpCmp: "cmp",
+	OpLoad: "load", OpStore: "store",
 	OpSelect: "select", OpPhi: "phi", OpBr: "br", OpCondBr: "condbr",
 	OpSwitch: "switch", OpCall: "call", OpRet: "ret", OpUnreachable: "unreachable",
 }
@@ -297,11 +289,12 @@ type Instr struct {
 	Slot       int // OpAlloca symbolic stack slot (-1 = unassigned)
 	Args       []Operand
 	Cond       Cond
-	Width      int // comparison/branch operand width in bits (0 = unspecified)
-	Target     int // OpBr
-	True       int // OpCondBr
-	False      int // OpCondBr
-	Default    int // OpSwitch
+	Width      int  // comparison/branch operand width, or OpLoad/OpStore access width in bits
+	Signed     bool // OpLoad: sign-extend to register width (false = zero-extend)
+	Target     int  // OpBr
+	True       int  // OpCondBr
+	False      int  // OpCondBr
+	Default    int  // OpSwitch
 	Cases      []SwitchCase
 	Phi        []PhiIncoming
 	Callee     string    // OpCall direct callee
@@ -419,7 +412,26 @@ func (in *Instr) IsTerminator() bool {
 	return in != nil && in.Op.IsTerminator()
 }
 
-func (in *Instr) String() string {
+func (in *Instr) String() string { return in.stringWithOps(nil) }
+
+func (in *Instr) memToken(ops *OpTable) string {
+	switch in.Op {
+	case OpLoad:
+		kind := "u"
+		if in.Signed {
+			kind = "s"
+		}
+		return fmt.Sprintf("load.%s%d", kind, in.Width)
+	case OpStore:
+		return fmt.Sprintf("store.%d", in.Width)
+	}
+	if ops != nil {
+		return ops.NameOf(in.Op)
+	}
+	return in.Op.String()
+}
+
+func (in *Instr) stringWithOps(ops *OpTable) string {
 	if in == nil {
 		return "<nil>"
 	}
@@ -433,7 +445,7 @@ func (in *Instr) String() string {
 			fmt.Fprintf(&b, "v%d = ", in.Dst)
 		}
 	}
-	b.WriteString(in.Op.String())
+	b.WriteString(in.memToken(ops))
 	switch in.Op {
 	case OpPhi:
 		for i, inc := range in.Phi {
@@ -506,7 +518,9 @@ func (in *Instr) String() string {
 	return b.String()
 }
 
-func (f *Function) String() string {
+func (f *Function) String() string { return f.stringWithOps(nil) }
+
+func (f *Function) stringWithOps(ops *OpTable) string {
 	if f == nil {
 		return "<nil>"
 	}
@@ -574,7 +588,7 @@ func (f *Function) String() string {
 				}
 				b.WriteString("\n")
 			} else {
-				fmt.Fprintf(&b, "  %s\n", in.String())
+				fmt.Fprintf(&b, "  %s\n", in.stringWithOps(ops))
 			}
 		}
 	}
@@ -615,7 +629,7 @@ func (m *Module) String() string {
 		if f == nil {
 			continue
 		}
-		b.WriteString(f.String())
+		b.WriteString(f.stringWithOps(m.OpTable()))
 	}
 	return b.String()
 }

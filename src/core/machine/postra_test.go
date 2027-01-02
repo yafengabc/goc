@@ -170,8 +170,8 @@ func TestVerifyPhysicalPostRA(t *testing.T) {
 	blk.Instrs = []*Instr{
 		{Op: OpLi, Dst: -1, HasPhysDst: true, DstPhys: 10, Args: []Operand{Imm(7)}},
 		{Op: OpAdd, Dst: -1, HasPhysDst: true, DstPhys: 11, Args: []Operand{Phys(10), Phys(11)}},
-		{Op: OpSw, Dst: -1, Args: []Operand{{Kind: OpndSlot, Slot: 0, Offset: 0}, Phys(11)}},
-		{Op: OpLw, Dst: -1, HasPhysDst: true, DstPhys: 12, Args: []Operand{{Kind: OpndSlot, Slot: 0, Offset: 0}}},
+		{Op: OpStore, Width: 32, Dst: -1, Args: []Operand{{Kind: OpndSlot, Slot: 0, Offset: 0}, Phys(11)}},
+		{Op: OpLoad, Width: 32, Signed: true, Dst: -1, HasPhysDst: true, DstPhys: 12, Args: []Operand{{Kind: OpndSlot, Slot: 0, Offset: 0}}},
 		{Op: OpRet, Dst: -1, Args: []Operand{Phys(12)}},
 	}
 	color := map[int]int{}

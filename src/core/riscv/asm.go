@@ -656,8 +656,8 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		}
 		e.emitf("%s %s, %s, %s", mn, regName(d), regName(a), regName(b))
 		return nil
-	case machine.OpAddi, machine.OpAndi, machine.OpOri, machine.OpXori,
-		machine.OpSlli, machine.OpSrli, machine.OpSrai, machine.OpSlti, machine.OpSltiu:
+	case machine.OpAddImm, machine.OpAndImm, machine.OpOrImm, machine.OpXorImm,
+		machine.OpShlImm, machine.OpShrImm, machine.OpSarImm, machine.OpSltImm, machine.OpSltuImm:
 		d, err := e.dstOf(in)
 		if err != nil {
 			return err
@@ -674,7 +674,7 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 			return err
 		}
 		return nil
-	case machine.OpSeqz:
+	case OpSeqz:
 		d, err := e.dstOf(in)
 		if err != nil {
 			return err
@@ -685,7 +685,7 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		}
 		e.emitf("sltiu %s, %s, 1", regName(d), regName(a))
 		return nil
-	case machine.OpSnez:
+	case OpSnez:
 		d, err := e.dstOf(in)
 		if err != nil {
 			return err
@@ -696,7 +696,7 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		}
 		e.emitf("sltu %s, zero, %s", regName(d), regName(a))
 		return nil
-	case machine.OpLw, machine.OpLb, machine.OpLbu, machine.OpLh, machine.OpLhu:
+	case machine.OpLoad:
 		d, err := e.dstOf(in)
 		if err != nil {
 			return err
@@ -704,13 +704,41 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 		if len(in.Args) != 1 {
 			return fmt.Errorf("%s needs address operand", in.Op)
 		}
-		mn := map[machine.Op]string{machine.OpLw: "lw", machine.OpLb: "lb", machine.OpLbu: "lbu", machine.OpLh: "lh", machine.OpLhu: "lhu"}[in.Op]
+		mn := ""
+		switch in.Width {
+		case 32:
+			mn = "lw"
+		case 16:
+			if in.Signed {
+				mn = "lh"
+			} else {
+				mn = "lhu"
+			}
+		case 8:
+			if in.Signed {
+				mn = "lb"
+			} else {
+				mn = "lbu"
+			}
+		default:
+			return fmt.Errorf("RV32 emission: unsupported load width %d", in.Width)
+		}
 		return e.emitMemLoad(mn, d, in.Args[0])
-	case machine.OpSw, machine.OpSb, machine.OpSh:
+	case machine.OpStore:
 		if len(in.Args) != 2 {
 			return fmt.Errorf("%s needs address and value", in.Op)
 		}
-		mn := map[machine.Op]string{machine.OpSw: "sw", machine.OpSb: "sb", machine.OpSh: "sh"}[in.Op]
+		mn := ""
+		switch in.Width {
+		case 32:
+			mn = "sw"
+		case 16:
+			mn = "sh"
+		case 8:
+			mn = "sb"
+		default:
+			return fmt.Errorf("RV32 emission: unsupported store width %d", in.Width)
+		}
 		return e.emitMemStore(mn, in.Args[0], in.Args[1])
 	case machine.OpBr:
 		if in.Target < 0 || in.Target >= len(e.fn.Blocks) {
@@ -795,20 +823,20 @@ func (e *asmEmitter) emitInstr(in *machine.Instr) error {
 func (e *asmEmitter) emitImmBin(op machine.Op, d, a int, imm int64) error {
 	rd, ra := regName(d), regName(a)
 	switch op {
-	case machine.OpSlli:
+	case machine.OpShlImm:
 		e.emitf("slli %s, %s, %d", rd, ra, imm&31)
 		return nil
-	case machine.OpSrli:
+	case machine.OpShrImm:
 		e.emitf("srli %s, %s, %d", rd, ra, imm&31)
 		return nil
-	case machine.OpSrai:
+	case machine.OpSarImm:
 		e.emitf("srai %s, %s, %d", rd, ra, imm&31)
 		return nil
 	}
 	if fitsImm12(imm) {
 		mn := map[machine.Op]string{
-			machine.OpAddi: "addi", machine.OpAndi: "andi", machine.OpOri: "ori",
-			machine.OpXori: "xori", machine.OpSlti: "slti", machine.OpSltiu: "sltiu",
+			machine.OpAddImm: "addi", machine.OpAndImm: "andi", machine.OpOrImm: "ori",
+			machine.OpXorImm: "xori", machine.OpSltImm: "slti", machine.OpSltuImm: "sltiu",
 		}[op]
 		e.emitf("%s %s, %s, %d", mn, rd, ra, imm)
 		return nil
@@ -817,17 +845,17 @@ func (e *asmEmitter) emitImmBin(op machine.Op, d, a int, imm int64) error {
 	e.emitf("li %s, %d", regName(scratch1), imm)
 	var mn string
 	switch op {
-	case machine.OpAddi:
+	case machine.OpAddImm:
 		mn = "add"
-	case machine.OpAndi:
+	case machine.OpAndImm:
 		mn = "and"
-	case machine.OpOri:
+	case machine.OpOrImm:
 		mn = "or"
-	case machine.OpXori:
+	case machine.OpXorImm:
 		mn = "xor"
-	case machine.OpSlti:
+	case machine.OpSltImm:
 		mn = "slt"
-	case machine.OpSltiu:
+	case machine.OpSltuImm:
 		mn = "sltu"
 	}
 	if mn == "" {

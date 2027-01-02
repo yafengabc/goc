@@ -3,7 +3,7 @@ package machine
 // CleanupSpillSlots is a post-allocation, block-local cleanup over explicit
 // spill stack slots (slots created by the register allocator, StackSlot.VReg >=
 // 0). It is alias-safe by construction: spill slots are compiler-private and
-// never have their address exposed, so only OpLw/OpSw with OpndSlot operands
+// never have their address exposed, so only 4-byte OpLoad/OpStore with OpndSlot operands
 // can access them; calls cannot alias them.
 //
 // Transformations:
@@ -61,8 +61,8 @@ func CleanupSpillSlots(fn *Function) int {
 			if in == nil {
 				continue
 			}
-			switch in.Op {
-			case OpSw:
+			switch {
+			case in.Op == OpStore && in.Width == 32:
 				if len(in.Args) == 2 && in.Args[0].Kind == OpndSlot {
 					slot := in.Args[0].Slot
 					if isSpillSlot(in.Args[0]) {
@@ -88,7 +88,7 @@ func CleanupSpillSlots(fn *Function) int {
 						delete(known, slot)
 					}
 				}
-			case OpLw:
+			case in.Op == OpLoad && in.Width == 32:
 				if len(in.Args) == 1 && in.Args[0].Kind == OpndSlot && in.Dst >= 0 {
 					slot := in.Args[0].Slot
 					if isSpillSlot(in.Args[0]) {

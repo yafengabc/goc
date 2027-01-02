@@ -22,7 +22,7 @@ func FuzzEmitModuleParsed(f *testing.F) {
 		if len(text) > 32<<10 {
 			return
 		}
-		m, err := machine.ParseModule(text)
+		m, err := machine.ParseModuleWithTargetInfo(text, newTargetInfo())
 		if err != nil || m.Target != TargetName {
 			return
 		}

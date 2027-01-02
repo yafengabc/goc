@@ -146,9 +146,9 @@ func TestStatsSlotsAndCleanup(t *testing.T) {
 	slotOp := StackOperand(slot.ID)
 	blk := fn.NewBlock("entry")
 	blk.Instrs = []*Instr{
-		{Op: OpSw, Dst: -1, Args: []Operand{slotOp, Imm(7)}},
-		{Op: OpSw, Dst: -1, Args: []Operand{slotOp, Imm(7)}},
-		{Op: OpLw, Dst: out.ID, Args: []Operand{slotOp}},
+		{Op: OpStore, Width: 32, Dst: -1, Args: []Operand{slotOp, Imm(7)}},
+		{Op: OpStore, Width: 32, Dst: -1, Args: []Operand{slotOp, Imm(7)}},
+		{Op: OpLoad, Width: 32, Signed: true, Dst: out.ID, Args: []Operand{slotOp}},
 		{Op: OpRet, Dst: -1, Args: []Operand{Reg(out.ID)}},
 	}
 	before := fn.Stats()

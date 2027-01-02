@@ -344,11 +344,11 @@ func spillVReg(fn *Function, old, slot int) {
 	}
 	slotOp := StackOperand(slot)
 	store := func(valReg int) *Instr {
-		return &Instr{Op: OpSw, Dst: -1, Target: -1, True: -1, False: -1, Default: -1,
+		return &Instr{Op: OpStore, Width: 32, Dst: -1, Target: -1, True: -1, False: -1, Default: -1,
 			Args: []Operand{slotOp, Reg(valReg)}}
 	}
 	load := func(dst int) *Instr {
-		return &Instr{Op: OpLw, Dst: dst, Target: -1, True: -1, False: -1, Default: -1,
+		return &Instr{Op: OpLoad, Width: 32, Signed: true, Dst: dst, Target: -1, True: -1, False: -1, Default: -1,
 			Args: []Operand{slotOp}}
 	}
 	// Parameters: record that the incoming argument is stored directly to the

@@ -32,7 +32,7 @@ func buildLoopModule() *Module {
 		{Op: OpCondBr, Dst: -1, Args: []Operand{Reg(cond.ID)}, True: body.Index, False: exit.Index},
 	}
 	body.Instrs = []*Instr{
-		{Op: OpAddi, Dst: nxt.ID, Args: []Operand{Reg(iv.ID), Imm(1)}},
+		{Op: OpAddImm, Dst: nxt.ID, Args: []Operand{Reg(iv.ID), Imm(1)}},
 		{Op: OpAdd, Dst: sum.ID, Args: []Operand{Reg(acc.ID), Reg(iv.ID)}},
 		{Op: OpBr, Dst: -1, Target: hdr.Index},
 	}

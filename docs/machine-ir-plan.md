@@ -177,13 +177,15 @@ Core SSA IR → RIR8/V2 lowering/合法化 → RIR8/V2 bytecode IR（CFG/虚拟�
 
 ### P1.5 — 多后端公共基础设施收口（P2/P3 前置，当前优先）
 
+> **实现状态（P1.5 第 2 项已完成）**：共享 `machine.OpTable` 已收口为纯目标无关 opcode：立即数运算改用 `addimm/andimm/.../sltuimm`，内存访问统一为带 `Width`(bits)/`Signed` 的 `OpLoad`/`OpStore`（文本 `load.s32`/`store.32` 等），RISC-V 伪指令 `seqz/snez` 迁入 `core/riscv` 的 `OpTargetBase+` 私有区并由 `riscv.newTargetInfo()` 注册。`OpTable` 增加基于表自身的 `LookupName/NameOf` 反向查询；verifier/parse/print/共享 pass/RA spill/栈槽清理与 `riscv`/`amd64` lowering、RV32 emitter、`mirtool` 已同步切换；`machine.ParseModuleWithTargetInfo` 支持显式目标表解析，泛型 `ParseModule` 不接受目标私有 opcode。测试见 `machine_test.go`（泛型表无 RISC-V 名称）、`riscv/target_test.go`（目标表隔离/往返/负例）。验证：`src/core` 全测、`src/goc` Core 相关测试与 `testmatrix smoke,snapshot` 通过，快照 bytes 未变化。P1.5 第 1、3–7 项待推进。
+
 目的：趁 x64 MIR parity 和 RIR8/V2 尚未大规模展开，把已经验证的 RV32/旧 x64 经验收口成共享接口，避免后续每个目标重复实现 lowering/ABI/alias/emitter。本阶段只做接口化、抽取和现有代码迁移，不追求 LLVM 级完整实现；暂不实现的项保留 hook 与明确边界，但接口契约先冻结。
 
 1. **统一 Target/DataLayout/ABI/Legalizer**
    - 统一 `core.TargetInfo` 与 `machine.TargetInfo` 的关系（单一主描述或明确投影），消除两份指针宽度/字宽/对齐/合法宽度来源漂移；继续遵循目标描述显式挂载到 Module/流水线。
    - 定义 `TargetABI`/`TargetLowering` 等价接口：类型合法化（整数/浮点/指针宽度、合法宽度集合）、聚合体布局与分类、参数/返回/varargs/sret/byval 位置、栈对齐、callee/caller-save 与 call-clobber、常量和全局寻址。目标私有规则通过 hook 提供。
    - 抽取 `riscv/lower.go`、`amd64/lower.go` 中的公共合法化/ABI 逻辑到共享框架；暂不支持特性返回明确诊断，不做静默截断。
-2. **清理共享 MachineIR 的 opcode 边界**
+2. **清理共享 MachineIR 的 opcode 边界（已完成）**
    - 泛型 `machine` OpTable 只保留真正目标无关的 op（move/copy、基本算术/比较、通用 load/store、转换、控制流等）；将当前泛型表中的 RISC-V 风格 op（如 `Addi/Seqz/Snez/Lw/Sw/...`）迁到 `core/riscv` 的目标私有区（`>= OpTargetBase`）。
    - 同步更新 verifier/parse/print/共享 pass 和 riscv/amd64 lowering/emitter；保证同一进程加载多个目标时 TargetInfo/OpTable 隔离，不通过字符串名称猜测 op 语义。
 3. **Alias/Memory-effects 接口**
@@ -442,3 +444,10 @@ Core SSA IR → RIR8/V2 lowering/合法化 → RIR8/V2 bytecode IR（CFG/虚拟�
    - 基线：`tools/testmatrix/snapshots/windows-amd64.json`（`x64_target=win64`，15 例，x64 `.text` 合计 1909 B、文件 23040 B、rv32 汇编 13581 B）与 `linux-amd64.json`（`x64_target=linux64`，15 例，x64 `.text` 7912 B、文件 29167 B、rv32 汇编 13581 B；当前由 Windows 交叉编译生成，`-core-x64` 只支持 Win64，Linux64 暂用 legacy `-target linux64` ELF 口径，P2 补齐 core x64 SysV 后切换并更新基线）。`-update` 按用例名合并以保留未选中目标字段；基线 target 与当前 `-x64-target` 不一致直接报错；大小增长输出结构化 `Regression` 摘要并退出 1，基线缺失为 `missing` 提示 bootstrap 不阻塞。
    - 验证：新增 `tools/testmatrix/main_test.go`（解析规范化、COFF 填充裁剪、大小回归排序/零值跳过、耗时门禁、跨目标合并、摘要 delta、JSON 往返与 schema/坏对象拒绝）；Windows 实测 `unit` 8 pass/1 skip、`smoke` 9 pass、`golden` 82 pass（约 334s）、`diff+abi` 4 pass（约 71s）、Windows/Linux 基线 snapshot 均 `ok`；注入 `arith.x64_text_bytes` 下调用例得到 1 条回归、`fail=1`、退出码 1。
    - CI：`.github/workflows/ci.yml` gofmt 列表加入 `tools/testmatrix`；Linux 构建 `testmatrix` 并跑 `-categories smoke,snapshot`（golden 按 Windows-only 规则跳过），Windows 在模块单测之外构建并跑 `-categories smoke,snapshot` 对 PE/RV32 基线门禁。RIR8 bytecode verifier/disassembler/VM 对拍按计划随 P3 接入，P1.6 第 1–5 项至此全部收口。
+17. **P1.5 第 2 项（清理共享 MachineIR 的 opcode 边界，已完成）**：
+   - `src/core/machine/machine.go`：移除 `OpAddi/.../OpSltiu/OpSeqz/OpSnez/OpLb/.../OpSt`；立即数运算改为 `OpAddImm/OpAndImm/OpOrImm/OpXorImm/OpShlImm/OpShrImm/OpSarImm/OpSltImm/OpSltuImm`，内存访问统一为 `OpLoad`/`OpStore`，访问宽度（bits，8/16/32/64）存 `Instr.Width`，符号/零扩展存 `Instr.Signed`；文本打印为 `load.s32`/`load.u8`/`store.32`，`Module.String` 通过模块 `OpTable` 解析目标私有 op 名称。
+   - `src/core/machine/opinfo.go` / `parse.go`：`OpTable` 增加 `LookupName`/`NameOf` 表内反向查询，泛型表不再暴露 RISC-V 助记符；新增 `ParseModuleWithTargetInfo`，显式绑定目标表解析私有 op，泛型 `ParseModule` 对 `seqz` 等私有名称报错。
+   - `src/core/riscv/target.go`：`OpSeqz/OpSnez` 定义在 `machine.OpTargetBase+` 并由 `newTargetInfo()` 注册为 `riscv32` 私有 op；`LowerModuleWithOptions` 挂载该表，`FuzzEmitModuleParsed` 用显式目标表解析；`riscv/target_test.go` 覆盖泛型表隔离、私有 op 仅目标表验过、打印/解析往返与泛型解析负例。
+   - 共享 pass：`cfg.go` verifier 校验 load/store 宽度；`postra.go` 按 `Instr.Width/8` 检查栈槽访问边界；`slotcleanup.go` 仅跟踪 32 位 `OpLoad/OpStore` 栈槽访问；`regalloc.go` spill/reload 发射 `Width:32` 的通用 `OpStore/OpLoad`。
+   - 目标 lowering/emitter：`amd64/lower.go` 与 `riscv/lower.go`、`riscv/lower_wide.go` 全部改用通用立即数/访存 op；`riscv/asm.go` 按宽度/符号映射回 `lb/lbu/lh/lhu/lw` 与 `sb/sh/sw`，立即数 op 映射回原 RISC-V 助记符；`cmd/mirtool` 夹具改用 `OpAddImm`。
+   - 验证：`cd src/core && go test ./...`、`go vet ./machine ./amd64 ./riscv ./cmd/mirtool`、`goa` 测试、`src/goc -run 'TestCoreX64|TestCoreGen|TestCoreRiscv'`、`tools/testmatrix -categories smoke,snapshot` 全部通过，Windows 快照保持 `x64_text=1909 x64_file=23040 rv32_asm=13581` 不变。

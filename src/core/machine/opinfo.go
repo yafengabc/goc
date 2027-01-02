@@ -32,13 +32,14 @@ type OpInfo struct {
 // init(), so multiple targets can coexist in one process without opcode
 // numbering or import-order conflicts.
 type OpTable struct {
-	name string
-	info map[Op]OpInfo
+	name  string
+	info  map[Op]OpInfo
+	names map[string]Op
 }
 
 // NewOpTable returns an empty op table with the given owner name.
 func NewOpTable(name string) *OpTable {
-	return &OpTable{name: name, info: map[Op]OpInfo{}}
+	return &OpTable{name: name, info: map[Op]OpInfo{}, names: map[string]Op{}}
 }
 
 // Name returns the table owner name.
@@ -55,7 +56,32 @@ func (t *OpTable) Register(op Op, info OpInfo) {
 	if t == nil {
 		return
 	}
+	info.Target = op.IsTargetSpecific()
 	t.info[op] = info
+	if info.Name != "" {
+		t.names[info.Name] = op
+	}
+}
+
+// LookupName resolves a textual opcode name using this table only. It never
+// consults another target's table, so target-private names cannot leak across
+// targets in the same process.
+func (t *OpTable) LookupName(name string) (Op, bool) {
+	if t == nil {
+		return 0, false
+	}
+	op, ok := t.names[name]
+	return op, ok
+}
+
+// NameOf returns the table's name for op, falling back to Op.String.
+func (t *OpTable) NameOf(op Op) string {
+	if t != nil {
+		if info, ok := t.info[op]; ok && info.Name != "" {
+			return info.Name
+		}
+	}
+	return op.String()
 }
 
 // Lookup returns metadata for op.
@@ -77,6 +103,7 @@ func (t *OpTable) CloneGeneric() *OpTable {
 	out := NewOpTable("")
 	for op, info := range genericOpTable.info {
 		out.info[op] = info
+		out.names[info.Name] = op
 	}
 	out.name = name
 	return out
@@ -172,29 +199,19 @@ func buildGenericOpTable() *OpTable {
 	reg(OpSlt, "slt")
 	reg(OpSltu, "sltu")
 
-	imm(OpAddi, "addi")
-	imm(OpAndi, "andi")
-	imm(OpOri, "ori")
-	imm(OpXori, "xori")
-	imm(OpSlli, "slli")
-	imm(OpSrli, "srli")
-	imm(OpSrai, "srai")
-	imm(OpSlti, "slti")
-	imm(OpSltiu, "sltiu")
-	un(OpSeqz, "seqz")
-	un(OpSnez, "snez")
+	imm(OpAddImm, "addimm")
+	imm(OpAndImm, "andimm")
+	imm(OpOrImm, "orimm")
+	imm(OpXorImm, "xorimm")
+	imm(OpShlImm, "shlimm")
+	imm(OpShrImm, "shrimm")
+	imm(OpSarImm, "sarimm")
+	imm(OpSltImm, "sltimm")
+	imm(OpSltuImm, "sltuimm")
 	reg(OpCmp, "cmp")
 
-	load(OpLb, "lb")
-	load(OpLbu, "lbu")
-	load(OpLh, "lh")
-	load(OpLhu, "lhu")
-	load(OpLw, "lw")
-	load(OpLd, "ld")
-	store(OpSb, "sb")
-	store(OpSh, "sh")
-	store(OpSw, "sw")
-	store(OpSt, "st")
+	load(OpLoad, "load")
+	store(OpStore, "store")
 
 	t.Register(OpSelect, mustInfo("select", 3, true, false, true, true))
 	t.Register(OpPhi, mustInfo("phi", 0, true, false, true, false))

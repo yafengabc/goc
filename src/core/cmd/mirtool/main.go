@@ -203,7 +203,7 @@ func fixtureModule() *machine.Module {
 		{Op: machine.OpRet, Dst: -1, Args: []machine.Operand{machine.Reg(sum.ID)}},
 	}
 	no.Instrs = []*machine.Instr{
-		{Op: machine.OpAddi, Dst: alt.ID, Args: []machine.Operand{machine.Reg(p.ID), machine.Imm(2)}},
+		{Op: machine.OpAddImm, Dst: alt.ID, Args: []machine.Operand{machine.Reg(p.ID), machine.Imm(2)}},
 		{Op: machine.OpRet, Dst: -1, Args: []machine.Operand{machine.Reg(alt.ID)}},
 	}
 	return m

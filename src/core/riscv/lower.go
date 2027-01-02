@@ -18,6 +18,18 @@ func newInstr(op machine.Op) *machine.Instr {
 	return &machine.Instr{Op: op, Dst: -1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1}
 }
 
+func newLoadInstr(width int, signed bool) *machine.Instr {
+	in := newInstr(machine.OpLoad)
+	in.Width, in.Signed = width, signed
+	return in
+}
+
+func newStoreInstr(width int) *machine.Instr {
+	in := newInstr(machine.OpStore)
+	in.Width = width
+	return in
+}
+
 // LowerOptions controls MIR lowering behavior.
 type LowerOptions struct {
 	// Verify selects the verification performed on the lowered module.
@@ -39,7 +51,7 @@ func LowerModuleWithOptions(m *core.Module, opts LowerOptions) (*machine.Module,
 		return nil, fmt.Errorf("riscv MIR requires a 32-bit target (got %s/%d)", m.Target.Name, m.Target.PointerBits)
 	}
 	out := machine.NewModule(m.Name, TargetName)
-	out.Info = machine.NewTargetInfo(TargetName, 32, 32)
+	out.Info = newTargetInfo()
 	for _, fn := range m.Functions {
 		if fn == nil {
 			continue
@@ -396,13 +408,13 @@ func (l *lowerer) emitNarrowExtend(dst int, srcOp machine.Operand, bits int, sig
 	shift := int64(32 - bits)
 	// SSA single definition: the shifted intermediate gets its own vreg.
 	sh := l.temp()
-	in := newInstr(machine.OpSlli)
+	in := newInstr(machine.OpShlImm)
 	in.Dst = sh
 	in.Args = []machine.Operand{machine.Reg(src), machine.Imm(shift)}
 	l.emit(in)
-	rop := machine.OpSrli
+	rop := machine.OpShrImm
 	if signed {
-		rop = machine.OpSrai
+		rop = machine.OpSarImm
 	}
 	l.emitImmBin(rop, dst, sh, shift)
 	return nil
@@ -447,7 +459,7 @@ func (l *lowerer) lowerBinary(in *core.Instr) error {
 	unsigned := false
 	switch in.Op {
 	case core.OpAdd:
-		op, immOp = machine.OpAdd, machine.OpAddi
+		op, immOp = machine.OpAdd, machine.OpAddImm
 	case core.OpSub:
 		op = machine.OpSub
 	case core.OpMul:
@@ -461,17 +473,17 @@ func (l *lowerer) lowerBinary(in *core.Instr) error {
 	case core.OpSRem:
 		op = machine.OpRem
 	case core.OpAnd:
-		op, immOp = machine.OpAnd, machine.OpAndi
+		op, immOp = machine.OpAnd, machine.OpAndImm
 	case core.OpOr:
-		op, immOp = machine.OpOr, machine.OpOri
+		op, immOp = machine.OpOr, machine.OpOrImm
 	case core.OpXor:
-		op, immOp = machine.OpXor, machine.OpXori
+		op, immOp = machine.OpXor, machine.OpXorImm
 	case core.OpShl:
-		op, immOp = machine.OpShl, machine.OpSlli
+		op, immOp = machine.OpShl, machine.OpShlImm
 	case core.OpLShr:
-		op, immOp = machine.OpShr, machine.OpSrli
+		op, immOp = machine.OpShr, machine.OpShrImm
 	case core.OpAShr:
-		op, immOp = machine.OpSar, machine.OpSrai
+		op, immOp = machine.OpSar, machine.OpSarImm
 	default:
 		return fmt.Errorf("unsupported binary op %s", in.Op)
 	}
@@ -484,7 +496,7 @@ func (l *lowerer) lowerBinary(in *core.Instr) error {
 	if opB.Kind == machine.OpndImm {
 		imm := opB.Imm
 		if immOp != machine.OpNop {
-			if immOp == machine.OpSlli || immOp == machine.OpSrli || immOp == machine.OpSrai {
+			if immOp == machine.OpShlImm || immOp == machine.OpShrImm || immOp == machine.OpSarImm {
 				rg, err := l.operandRegFrom(opA)
 				if err != nil {
 					return err
@@ -507,7 +519,7 @@ func (l *lowerer) lowerBinary(in *core.Instr) error {
 			if err != nil {
 				return err
 			}
-			l.emitImmBin(machine.OpAddi, dst, rg, -imm)
+			l.emitImmBin(machine.OpAddImm, dst, rg, -imm)
 			return nil
 		}
 	}
@@ -602,7 +614,7 @@ func (l *lowerer) lowerGEP(in *core.Instr) error {
 		}
 		t := l.temp()
 		if fitsImm12(constOff) {
-			l.emitImmBin(machine.OpAddi, t, resReg, constOff)
+			l.emitImmBin(machine.OpAddImm, t, resReg, constOff)
 		} else {
 			c := l.temp()
 			l.emitLi(c, constOff)
@@ -673,7 +685,7 @@ func (l *lowerer) lowerGEP(in *core.Instr) error {
 		var scaled int
 		if sh, ok := isPow2(scale); ok && scale > 1 {
 			scaled = l.temp()
-			l.emitImmBin(machine.OpSlli, scaled, ir, int64(sh))
+			l.emitImmBin(machine.OpShlImm, scaled, ir, int64(sh))
 		} else if scale == 1 {
 			scaled = ir
 		} else {
@@ -688,7 +700,7 @@ func (l *lowerer) lowerGEP(in *core.Instr) error {
 	}
 	if constOff != 0 {
 		if fitsImm12(constOff) {
-			in := newInstr(machine.OpAddi)
+			in := newInstr(machine.OpAddImm)
 			in.Dst = dst
 			in.Args = []machine.Operand{machine.Reg(resReg), machine.Imm(constOff)}
 			l.emit(in)
@@ -715,42 +727,34 @@ func (l *lowerer) lowerLoad(in *core.Instr) error {
 		if !ok {
 			return fmt.Errorf("i64 load result has no high vreg")
 		}
-		loLd := newInstr(machine.OpLw)
+		loLd := newLoadInstr(32, true)
 		loLd.Dst = dst
 		loLd.Args = []machine.Operand{machine.Reg(addr)}
 		l.emit(loLd)
-		hiLd := newInstr(machine.OpLw)
+		hiLd := newLoadInstr(32, true)
 		hiLd.Dst = hi
 		hiLd.Args = []machine.Operand{machine.RegOff(addr, 4)}
 		l.emit(hiLd)
 		return nil
 	}
-	op := machine.OpLw
+	width, signed := 32, true
 	switch {
 	case t.IsPtr() || (t.IsInt() && t.Bits == 32):
-		op = machine.OpLw
+		width, signed = 32, true
 	case t.IsInt() && t.Bits == 16:
-		if t.Signed {
-			op = machine.OpLh
-		} else {
-			op = machine.OpLhu
-		}
+		width, signed = 16, t.Signed
 	case t.IsInt() && (t.Bits == 8 || t.Bits == 1):
-		if t.Bits == 8 && t.Signed {
-			op = machine.OpLb
-		} else {
-			op = machine.OpLbu
-		}
+		width, signed = 8, t.Bits == 8 && t.Signed
 	default:
 		return fmt.Errorf("load of type %s is not supported in RV32 MIR", t)
 	}
-	ld := newInstr(op)
+	ld := newLoadInstr(width, signed)
 	if t.IsInt() && t.Bits == 1 {
 		raw := l.temp()
 		ld.Dst = raw
 		ld.Args = []machine.Operand{machine.Reg(addr)}
 		l.emit(ld)
-		l.emitImmBin(machine.OpAndi, dst, raw, 1)
+		l.emitImmBin(machine.OpAndImm, dst, raw, 1)
 		return nil
 	}
 	ld.Dst = dst
@@ -770,10 +774,10 @@ func (l *lowerer) lowerStore(in *core.Instr) error {
 		if err != nil {
 			return err
 		}
-		loSt := newInstr(machine.OpSw)
+		loSt := newStoreInstr(32)
 		loSt.Args = []machine.Operand{machine.Reg(addr), machine.Reg(lo)}
 		l.emit(loSt)
-		hiSt := newInstr(machine.OpSw)
+		hiSt := newStoreInstr(32)
 		hiSt.Args = []machine.Operand{machine.RegOff(addr, 4), machine.Reg(hi)}
 		l.emit(hiSt)
 		return nil
@@ -782,18 +786,18 @@ func (l *lowerer) lowerStore(in *core.Instr) error {
 	if err != nil {
 		return err
 	}
-	op := machine.OpSw
+	width := 32
 	switch {
 	case t.IsPtr() || (t.IsInt() && t.Bits == 32):
-		op = machine.OpSw
+		width = 32
 	case t.IsInt() && t.Bits == 16:
-		op = machine.OpSh
+		width = 16
 	case t.IsInt() && (t.Bits == 8 || t.Bits == 1):
-		op = machine.OpSb
+		width = 8
 	default:
 		return fmt.Errorf("store of type %s is not supported in RV32 MIR", t)
 	}
-	st := newInstr(op)
+	st := newStoreInstr(width)
 	st.Args = []machine.Operand{machine.Reg(addr), machine.Reg(val)}
 	l.emit(st)
 	return nil
@@ -883,7 +887,7 @@ func (l *lowerer) lowerCast(in *core.Instr) error {
 				l.emitMv(dst, machine.Reg(r))
 			}
 			if signed {
-				l.emitImmBin(machine.OpSrai, dstHi, dst, 31)
+				l.emitImmBin(machine.OpSarImm, dstHi, dst, 31)
 			} else {
 				l.emitLi(dstHi, 0)
 			}

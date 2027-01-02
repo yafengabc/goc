@@ -200,7 +200,7 @@ func VerifyPhysical(fn *Function, color map[int]int, opts PhysicalOptions) error
 		if slot.Size <= 0 || slot.Align <= 0 || slot.Align&(slot.Align-1) != 0 {
 			return fmt.Errorf("b%d:%d %s slot%d has bad size/align %d/%d", bi, ii, in.Op, op.Slot, slot.Size, slot.Align)
 		}
-		width := slotAccessWidth(in.Op, ai)
+		width := slotAccessWidth(in, ai)
 		if width > 0 {
 			if op.Offset < 0 || op.Offset+width > slot.Size {
 				return fmt.Errorf("b%d:%d %s slot%d offset %d width %d exceeds slot size %d",
@@ -296,40 +296,16 @@ func VerifyPhysical(fn *Function, color map[int]int, opts PhysicalOptions) error
 	return nil
 }
 
-func slotAccessWidth(op Op, ai int) int64 {
-	switch op {
-	case OpLb, OpLbu:
-		if ai == 0 {
-			return 1
+func slotAccessWidth(in *Instr, ai int) int64 {
+	if in == nil || ai != 0 {
+		return 0
+	}
+	switch in.Op {
+	case OpLoad, OpStore:
+		if in.Width <= 0 {
+			return 0
 		}
-	case OpLh, OpLhu:
-		if ai == 0 {
-			return 2
-		}
-	case OpLw:
-		if ai == 0 {
-			return 4
-		}
-	case OpLd:
-		if ai == 0 {
-			return 8
-		}
-	case OpSb:
-		if ai == 0 {
-			return 1
-		}
-	case OpSh:
-		if ai == 0 {
-			return 2
-		}
-	case OpSw:
-		if ai == 0 {
-			return 4
-		}
-	case OpSt:
-		if ai == 0 {
-			return 8
-		}
+		return int64(in.Width / 8)
 	}
 	return 0
 }

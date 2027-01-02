@@ -84,11 +84,11 @@ func TestMachineCleanupSpillSlots(t *testing.T) {
 	slotOp := StackOperand(slot.ID)
 	blk := fn.NewBlock("entry")
 	blk.Instrs = []*Instr{
-		{Op: OpSw, Dst: -1, Args: []Operand{slotOp, Imm(7)}},
-		{Op: OpSw, Dst: -1, Args: []Operand{slotOp, Imm(7)}}, // redundant
-		{Op: OpLw, Dst: a.ID, Args: []Operand{slotOp}},
-		{Op: OpSw, Dst: -1, Args: []Operand{slotOp, Imm(7)}}, // redundant
-		{Op: OpLw, Dst: b.ID, Args: []Operand{slotOp}},
+		{Op: OpStore, Width: 32, Dst: -1, Args: []Operand{slotOp, Imm(7)}},
+		{Op: OpStore, Width: 32, Dst: -1, Args: []Operand{slotOp, Imm(7)}}, // redundant
+		{Op: OpLoad, Width: 32, Signed: true, Dst: a.ID, Args: []Operand{slotOp}},
+		{Op: OpStore, Width: 32, Dst: -1, Args: []Operand{slotOp, Imm(7)}}, // redundant
+		{Op: OpLoad, Width: 32, Signed: true, Dst: b.ID, Args: []Operand{slotOp}},
 		{Op: OpAdd, Dst: b.ID, Args: []Operand{Reg(b.ID), Reg(a.ID)}},
 		{Op: OpRet, Dst: -1, Args: []Operand{Reg(b.ID)}},
 	}
@@ -111,7 +111,7 @@ func TestMachineCleanupSpillSlots(t *testing.T) {
 	for _, in := range blk.Instrs {
 		ops = append(ops, in.Op)
 	}
-	want := []Op{OpSw, OpLi, OpLi, OpAdd, OpRet}
+	want := []Op{OpStore, OpLi, OpLi, OpAdd, OpRet}
 	if len(ops) != len(want) {
 		t.Fatalf("ops = %v, want %v\n%s", ops, want, fn)
 	}
@@ -136,8 +136,8 @@ func TestMachineCleanupSpillSlotsRegForwarding(t *testing.T) {
 	slotOp := StackOperand(slot.ID)
 	blk := fn.NewBlock("entry")
 	blk.Instrs = []*Instr{
-		{Op: OpSw, Dst: -1, Args: []Operand{slotOp, Reg(p.ID)}},
-		{Op: OpLw, Dst: a.ID, Args: []Operand{slotOp}},
+		{Op: OpStore, Width: 32, Dst: -1, Args: []Operand{slotOp, Reg(p.ID)}},
+		{Op: OpLoad, Width: 32, Signed: true, Dst: a.ID, Args: []Operand{slotOp}},
 		{Op: OpAdd, Dst: sum.ID, Args: []Operand{Reg(a.ID), Reg(p.ID)}},
 		{Op: OpRet, Dst: -1, Args: []Operand{Reg(sum.ID)}},
 	}

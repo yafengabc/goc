@@ -176,8 +176,8 @@ func TestLowerRV32MemoryAndGlobals(t *testing.T) {
 		t.Fatalf("mir verify: %v", err)
 	}
 	dump := mir.Functions[0].String()
-	if !strings.Contains(dump, "lw") || !strings.Contains(dump, "sw") {
-		t.Fatalf("expected lw/sw in:\n%s", dump)
+	if !strings.Contains(dump, "load.") || !strings.Contains(dump, "store.") {
+		t.Fatalf("expected generic load/store in:\n%s", dump)
 	}
 }
 

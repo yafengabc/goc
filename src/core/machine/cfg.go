@@ -366,6 +366,14 @@ func verifyFunctionStrong(m *Module, f *Function, ops *OpTable) error {
 				return fmt.Errorf("func @%s: b%d:%d %s must not define a result", f.Name, bi, ii, in.Op)
 			}
 			switch in.Op {
+			case OpLoad:
+				if in.Width != 8 && in.Width != 16 && in.Width != 32 && in.Width != 64 {
+					return fmt.Errorf("func @%s: b%d:%d load bad width %d", f.Name, bi, ii, in.Width)
+				}
+			case OpStore:
+				if in.Width != 8 && in.Width != 16 && in.Width != 32 && in.Width != 64 {
+					return fmt.Errorf("func @%s: b%d:%d store bad width %d", f.Name, bi, ii, in.Width)
+				}
 			case OpCmp:
 				if in.Width != 0 && (in.Width < 8 || in.Width > 64) {
 					return fmt.Errorf("func @%s: b%d:%d cmp bad width %d", f.Name, bi, ii, in.Width)

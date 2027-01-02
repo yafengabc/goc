@@ -14,6 +14,20 @@ import (
 // used by cmd/mirtool and round-trip tests; full-fidelity source parsing is not
 // a prerequisite for any compiler phase.
 func ParseModule(text string) (*Module, error) {
+	return parseModule(text, nil)
+}
+
+// ParseModuleWithTargetInfo parses a module using an explicit target
+// descriptor (including its private opcode names). The target name in the
+// module header must match ti.Name.
+func ParseModuleWithTargetInfo(text string, ti *TargetInfo) (*Module, error) {
+	if ti == nil {
+		return nil, fmt.Errorf("nil target info")
+	}
+	return parseModule(text, ti)
+}
+
+func parseModule(text string, ti *TargetInfo) (*Module, error) {
 	lines := strings.Split(text, "\n")
 	var m *Module
 	var fn *Function
@@ -38,6 +52,12 @@ func ParseModule(text string) (*Module, error) {
 			mod, err := parseModuleHeader(line)
 			if err != nil {
 				return nil, fmt.Errorf("line %d: %w", lineNo, err)
+			}
+			if ti != nil {
+				if mod.Target != ti.Name {
+					return nil, fmt.Errorf("line %d: module target %q does not match target table %q", lineNo, mod.Target, ti.Name)
+				}
+				mod.Info = ti
 			}
 			m = mod
 			if m.Info != nil && m.Info.WordBits > 0 {
@@ -95,7 +115,7 @@ func ParseModule(text string) (*Module, error) {
 		if blk == nil {
 			return nil, fmt.Errorf("line %d: instruction outside block: %q", lineNo, line)
 		}
-		in, err := parseInstr(fn, line, wordBits)
+		in, err := parseInstr(fn, line, wordBits, m.OpTable())
 		if err != nil {
 			return nil, fmt.Errorf("line %d: %w", lineNo, err)
 		}
@@ -385,17 +405,7 @@ func ensureParseVReg(f *Function, id int, cls RegClass, bits int, signed, ptr bo
 	return v
 }
 
-var opByName = func() map[string]Op {
-	t := map[string]Op{}
-	for op, name := range opNames {
-		if name != "" {
-			t[name] = Op(op)
-		}
-	}
-	return t
-}()
-
-func parseInstr(fn *Function, line string, wordBits int) (*Instr, error) {
+func parseInstr(fn *Function, line string, wordBits int, ops *OpTable) (*Instr, error) {
 	in := &Instr{Op: OpNop, Dst: -1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1}
 	rest := line
 	if strings.HasPrefix(rest, "v") {
@@ -485,11 +495,31 @@ func parseInstr(fn *Function, line string, wordBits int) (*Instr, error) {
 		in.Args = ops
 		return in, nil
 	}
-	op, ok := opByName[opTok]
-	if !ok {
-		return nil, fmt.Errorf("unknown opcode %q", opTok)
+	var op Op
+	if strings.HasPrefix(opTok, "load.") {
+		spec := strings.TrimPrefix(opTok, "load.")
+		if len(spec) < 2 || (spec[0] != 's' && spec[0] != 'u') {
+			return nil, fmt.Errorf("bad load opcode %q", opTok)
+		}
+		w, err := strconv.Atoi(spec[1:])
+		if err != nil || w != 8 && w != 16 && w != 32 && w != 64 {
+			return nil, fmt.Errorf("bad load width in %q", opTok)
+		}
+		in.Op, in.Width, in.Signed = OpLoad, w, spec[0] == 's'
+	} else if strings.HasPrefix(opTok, "store.") {
+		w, err := strconv.Atoi(strings.TrimPrefix(opTok, "store."))
+		if err != nil || w != 8 && w != 16 && w != 32 && w != 64 {
+			return nil, fmt.Errorf("bad store width in %q", opTok)
+		}
+		in.Op, in.Width = OpStore, w
+	} else {
+		var ok bool
+		op, ok = ops.LookupName(opTok)
+		if !ok {
+			return nil, fmt.Errorf("unknown opcode %q for target table %q", opTok, ops.Name())
+		}
+		in.Op = op
 	}
-	in.Op = op
 	if strings.HasSuffix(argStr, "[unsigned]") {
 		in.Unsigned = true
 		argStr = strings.TrimSpace(strings.TrimSuffix(argStr, "[unsigned]"))

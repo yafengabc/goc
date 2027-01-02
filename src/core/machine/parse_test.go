@@ -36,7 +36,7 @@ func buildRoundTripModule() *Module {
 	entry.Instrs = []*Instr{
 		{Op: OpAlloca, Dst: slot.ID, Size: 16, Align: 8},
 		{Op: OpLa, Dst: base.ID, Args: []Operand{Sym("g", 4)}},
-		{Op: OpLd, Dst: val.ID, Args: []Operand{RegOff(base.ID, 8)}},
+		{Op: OpLoad, Width: 64, Signed: true, Dst: val.ID, Args: []Operand{RegOff(base.ID, 8)}},
 		{Op: OpCmp, Dst: cond.ID, Cond: CondLt, Width: 64, Args: []Operand{Reg(val.ID), Imm(3)}},
 		{Op: OpSelect, Dst: sel.ID, Args: []Operand{Reg(cond.ID), Reg(val.ID), Imm(0)}},
 		{Op: OpCondBr, Dst: -1, Args: []Operand{Reg(cond.ID)}, True: one.Index, False: two.Index},

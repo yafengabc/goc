@@ -18,7 +18,7 @@ func TestMachineCopyPropAndDCE(t *testing.T) {
 	blk := fn.NewBlock("entry")
 	// a = mv x; b = add a, 1; dead = li 9; c = add b, a; ret c
 	mv := &Instr{Op: OpMv, Dst: a.ID, Args: []Operand{Reg(p.ID)}}
-	add1 := &Instr{Op: OpAddi, Dst: b.ID, Args: []Operand{Reg(a.ID), Imm(1)}}
+	add1 := &Instr{Op: OpAddImm, Dst: b.ID, Args: []Operand{Reg(a.ID), Imm(1)}}
 	dead := &Instr{Op: OpLi, Dst: de.ID, Args: []Operand{Imm(9)}}
 	add2 := &Instr{Op: OpAdd, Dst: c.ID, Args: []Operand{Reg(b.ID), Reg(a.ID)}}
 	ret := &Instr{Op: OpRet, Dst: -1, Args: []Operand{Reg(c.ID)}}
@@ -291,7 +291,7 @@ func TestMachineOpTableOwnershipAndDefUse(t *testing.T) {
 	r := fn.NewVReg(GPR32, 32, true, false, "")
 	blk := fn.NewBlock("entry")
 	blk.Instrs = []*Instr{
-		{Op: OpAddi, Dst: r.ID, Args: []Operand{Reg(p.ID), Imm(1)}},
+		{Op: OpAddImm, Dst: r.ID, Args: []Operand{Reg(p.ID), Imm(1)}},
 		{Op: OpRet, Dst: -1, Args: []Operand{Reg(r.ID)}},
 	}
 	du := AnalyzeDefUse(fn)
@@ -306,6 +306,20 @@ func TestMachineOpTableOwnershipAndDefUse(t *testing.T) {
 		t.Fatalf("param def missing: %+v", d)
 	}
 
+	// The shared generic table must not contain RISC-V-flavoured mnemonics;
+	// its memory operations are width-parameterized generic load/store.
+	for _, bad := range []string{"addi", "andi", "ori", "xori", "slli", "srli", "srai", "slti", "sltiu", "seqz", "snez", "lb", "lbu", "lh", "lhu", "lw", "ld", "sb", "sh", "sw", "st"} {
+		if _, ok := GenericOpTable().LookupName(bad); ok {
+			t.Fatalf("generic op table still exposes target-style opcode %q", bad)
+		}
+	}
+	if op, ok := GenericOpTable().LookupName("load"); !ok || op != OpLoad {
+		t.Fatalf("generic load opcode missing from table: op=%v ok=%v", op, ok)
+	}
+	if op, ok := GenericOpTable().LookupName("store"); !ok || op != OpStore {
+		t.Fatalf("generic store opcode missing from table: op=%v ok=%v", op, ok)
+	}
+
 	// Explicit target table: clone generic + private op range; unknown ops are
 	// rejected by the verifier and no global registration is involved.
 	ti := NewTargetInfo("test", 64, 64)
@@ -314,7 +328,7 @@ func TestMachineOpTableOwnershipAndDefUse(t *testing.T) {
 	}
 	const opTestMagic Op = OpTargetBase + 1
 	ti.Ops.Register(opTestMagic, OpInfo{Name: "test.magic", NArgs: 0, HasResult: true, Pure: true, Target: true})
-	if !opTestMagic.IsTargetSpecific() || OpAddi.IsTargetSpecific() {
+	if !opTestMagic.IsTargetSpecific() || OpAddImm.IsTargetSpecific() {
 		t.Fatalf("target opcode range boundary broken")
 	}
 	m.Info = ti
@@ -421,7 +435,7 @@ func TestMachineVerifyLoopPhiEdgeDomination(t *testing.T) {
 		{Op: OpCondBr, Dst: -1, Args: []Operand{Reg(iv.ID)}, True: body.Index, False: body.Index},
 	}
 	body.Instrs = []*Instr{
-		{Op: OpAddi, Dst: nxt.ID, Args: []Operand{Reg(iv.ID), Imm(1)}},
+		{Op: OpAddImm, Dst: nxt.ID, Args: []Operand{Reg(iv.ID), Imm(1)}},
 		{Op: OpBr, Dst: -1, Target: hdr.Index},
 	}
 	if err := m.Verify(); err != nil {

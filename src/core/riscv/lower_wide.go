@@ -118,9 +118,9 @@ func (l *lowerer) lowerWideShift(in *core.Instr, op core.Opcode, dstLo, dstHi, a
 			case k == 0:
 				tlo, thi = aLo, aHi
 			case k < 32:
-				tlo = l.tempImm(machine.OpSlli, aLo, int64(k))
-				t1 := l.tempImm(machine.OpSlli, aHi, int64(k))
-				t2 := l.tempImm(machine.OpSrli, aLo, int64(32-k))
+				tlo = l.tempImm(machine.OpShlImm, aLo, int64(k))
+				t1 := l.tempImm(machine.OpShlImm, aHi, int64(k))
+				t2 := l.tempImm(machine.OpShrImm, aLo, int64(32-k))
 				thi = l.tempBin(machine.OpOr, t1, t2, false)
 			default:
 				tlo = l.tempLi(0)
@@ -128,7 +128,7 @@ func (l *lowerer) lowerWideShift(in *core.Instr, op core.Opcode, dstLo, dstHi, a
 				if s == 0 {
 					thi = aLo
 				} else {
-					thi = l.tempImm(machine.OpSlli, aLo, int64(s))
+					thi = l.tempImm(machine.OpShlImm, aLo, int64(s))
 				}
 			}
 		case core.OpLShr:
@@ -136,16 +136,16 @@ func (l *lowerer) lowerWideShift(in *core.Instr, op core.Opcode, dstLo, dstHi, a
 			case k == 0:
 				tlo, thi = aLo, aHi
 			case k < 32:
-				t1 := l.tempImm(machine.OpSrli, aLo, int64(k))
-				t2 := l.tempImm(machine.OpSlli, aHi, int64(32-k))
+				t1 := l.tempImm(machine.OpShrImm, aLo, int64(k))
+				t2 := l.tempImm(machine.OpShlImm, aHi, int64(32-k))
 				tlo = l.tempBin(machine.OpOr, t1, t2, false)
-				thi = l.tempImm(machine.OpSrli, aHi, int64(k))
+				thi = l.tempImm(machine.OpShrImm, aHi, int64(k))
 			default:
 				s := k - 32
 				if s == 0 {
 					tlo = aHi
 				} else {
-					tlo = l.tempImm(machine.OpSrli, aHi, int64(s))
+					tlo = l.tempImm(machine.OpShrImm, aHi, int64(s))
 				}
 				thi = l.tempLi(0)
 			}
@@ -154,18 +154,18 @@ func (l *lowerer) lowerWideShift(in *core.Instr, op core.Opcode, dstLo, dstHi, a
 			case k == 0:
 				tlo, thi = aLo, aHi
 			case k < 32:
-				t1 := l.tempImm(machine.OpSrli, aLo, int64(k))
-				t2 := l.tempImm(machine.OpSlli, aHi, int64(32-k))
+				t1 := l.tempImm(machine.OpShrImm, aLo, int64(k))
+				t2 := l.tempImm(machine.OpShlImm, aHi, int64(32-k))
 				tlo = l.tempBin(machine.OpOr, t1, t2, false)
-				thi = l.tempImm(machine.OpSrai, aHi, int64(k))
+				thi = l.tempImm(machine.OpSarImm, aHi, int64(k))
 			default:
 				s := k - 32
 				if s == 0 {
 					tlo = aHi
 				} else {
-					tlo = l.tempImm(machine.OpSrai, aHi, int64(s))
+					tlo = l.tempImm(machine.OpSarImm, aHi, int64(s))
 				}
-				thi = l.tempImm(machine.OpSrai, aHi, 31)
+				thi = l.tempImm(machine.OpSarImm, aHi, 31)
 			}
 		}
 		l.finishPair(dstLo, dstHi, tlo, thi)
@@ -181,17 +181,17 @@ func (l *lowerer) lowerWideShift(in *core.Instr, op core.Opcode, dstLo, dstHi, a
 	if err != nil {
 		return err
 	}
-	s := l.tempImm(machine.OpAndi, cr, 31)
+	s := l.tempImm(machine.OpAndImm, cr, 31)
 	zero := l.tempLi(0)
 	c32 := l.tempLi(32)
 	revRaw := l.tempBin(machine.OpSub, c32, s, false)
-	rev := l.tempImm(machine.OpAndi, revRaw, 31)
-	snez := l.tempUnary(machine.OpSnez, s)
+	rev := l.tempImm(machine.OpAndImm, revRaw, 31)
+	snez := l.tempUnary(OpSnez, s)
 	sMask := l.tempBin(machine.OpSub, zero, snez, false)
-	flag := l.tempImm(machine.OpSrli, cr, 5)
-	flag1 := l.tempImm(machine.OpAndi, flag, 1)
+	flag := l.tempImm(machine.OpShrImm, cr, 5)
+	flag1 := l.tempImm(machine.OpAndImm, flag, 1)
 	mask32 := l.tempBin(machine.OpSub, zero, flag1, false)
-	notMask := l.tempImm(machine.OpXori, mask32, -1)
+	notMask := l.tempImm(machine.OpXorImm, mask32, -1)
 	switch op {
 	case core.OpShl:
 		loNo := l.tempBin(machine.OpShl, aLo, s, false)
@@ -221,7 +221,7 @@ func (l *lowerer) lowerWideShift(in *core.Instr, op core.Opcode, dstLo, dstHi, a
 		hiCarry := l.tempBin(machine.OpAnd, hiCarryRaw, sMask, false)
 		loNo := l.tempBin(machine.OpOr, loT, hiCarry, false)
 		hiNo := l.tempBin(machine.OpSar, aHi, s, false)
-		signFill := l.tempImm(machine.OpSrai, aHi, 31)
+		signFill := l.tempImm(machine.OpSarImm, aHi, 31)
 		loA := l.tempBin(machine.OpAnd, loNo, notMask, false)
 		loB := l.tempBin(machine.OpAnd, hiNo, mask32, false)
 		lo := l.tempBin(machine.OpOr, loA, loB, false)
@@ -274,8 +274,8 @@ func (l *lowerer) lowerWideDivRem(in *core.Instr, dstLo, dstHi, aLo, aHi int) er
 		l.callPairHelper(helper, dstLo, dstHi, aLo, aHi, bLo, bHi)
 		return nil
 	}
-	maskA := l.tempImm(machine.OpSrai, aHi, 31)
-	maskB := l.tempImm(machine.OpSrai, bHi, 31)
+	maskA := l.tempImm(machine.OpSarImm, aHi, 31)
+	maskB := l.tempImm(machine.OpSarImm, bHi, 31)
 	uaLo, uaHi := l.absPair(aLo, aHi, maskA)
 	ubLo, ubHi := l.absPair(bLo, bHi, maskB)
 	resLo := l.temp()
