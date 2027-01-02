@@ -501,6 +501,16 @@ func FoldPostRAStackReloads(fn *Function) int {
 					loadAcc := alias.Access{Kind: alias.Read, Loc: loc, Align: int(loc.Align)}
 					if kv, ok := known[key]; ok && effects.CanForward(kv.acc, loadAcc) && in.Width == 32 {
 						forwarded := false
+						trackForwarded := func() {
+							switch {
+							case in.HasPhysDst:
+								known[key] = knownVal{kind: 3, phys: in.DstPhys, loc: kv.loc, acc: kv.acc}
+							case in.Dst >= 0:
+								known[key] = knownVal{kind: 2, reg: in.Dst, loc: kv.loc, acc: kv.acc}
+							default:
+								delete(known, key)
+							}
+						}
 						switch kv.kind {
 						case 1:
 							out = append(out, newDstInstr(in, OpLi, []Operand{Imm(kv.imm)}))
@@ -508,12 +518,12 @@ func FoldPostRAStackReloads(fn *Function) int {
 						case 2:
 							if idx < len(vregAfter) && vregAfter[idx].Has(kv.reg) {
 								out = append(out, newDstInstr(in, OpMv, []Operand{Reg(kv.reg)}))
-								known[key] = knownVal{kind: 2, reg: in.Dst, loc: kv.loc, acc: kv.acc}
+								trackForwarded()
 								forwarded = true
 							}
 						case 3:
 							out = append(out, newDstInstr(in, OpMv, []Operand{Phys(kv.phys)}))
-							known[key] = knownVal{kind: 3, phys: in.DstPhys, loc: kv.loc, acc: kv.acc}
+							trackForwarded()
 							forwarded = true
 						}
 						if forwarded {
@@ -562,6 +572,9 @@ func newDstInstr(src *Instr, op Op, args []Operand) *Instr {
 		DstHi:      src.DstHi,
 		HasPhysDst: src.HasPhysDst,
 		DstPhys:    src.DstPhys,
+		Width:      src.Width,
+		Unsigned:   src.Unsigned,
+		Loc:        src.Loc,
 		Slot:       -1,
 		Target:     -1,
 		True:       -1,

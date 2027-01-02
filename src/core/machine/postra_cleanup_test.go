@@ -253,6 +253,37 @@ func TestFoldPostRAStackReloadsForwardPhysReg(t *testing.T) {
 	}
 }
 
+func TestFoldPostRAStackReloadsMixedPhysStoreVRegLoad(t *testing.T) {
+	// A physical store followed by virtual-destination loads must track the
+	// loaded vreg as the new source, not a bogus physical register derived from
+	// the virtual destination's empty DstPhys field.
+	fn := &Function{Name: "mixed", Entry: 0, RetBits: 32}
+	a := fn.NewVReg(GPR32, 32, true, false, "a")
+	b := fn.NewVReg(GPR32, 32, true, false, "b")
+	c := fn.NewVReg(GPR32, 32, true, false, "c")
+	slot := fn.NewStackSlot(4, 4)
+	slot.VReg = a.ID
+	slotOp := StackOperand(slot.ID)
+	blk := fn.NewBlock("entry")
+	blk.Instrs = []*Instr{
+		{Op: OpStore, Width: 32, Dst: -1, Args: []Operand{slotOp, Phys(5)}},
+		{Op: OpLoad, Width: 32, Dst: a.ID, Args: []Operand{slotOp}},
+		{Op: OpLoad, Width: 32, Dst: b.ID, Args: []Operand{slotOp}},
+		{Op: OpAdd, Dst: c.ID, Width: 32, Args: []Operand{Reg(a.ID), Reg(b.ID)}},
+		{Op: OpRet, Dst: -1, Args: []Operand{Reg(c.ID)}},
+	}
+	if n := FoldPostRAStackReloads(fn); n != 2 {
+		t.Fatalf("FoldPostRAStackReloads = %d, want 2\n%s", n, fn)
+	}
+	got := blk.Instrs
+	if got[1].Op != OpMv || got[1].Args[0].Kind != OpndPhys || got[1].Args[0].Phys != 5 {
+		t.Fatalf("first reload = %+v, want mv v%d, r5", got[1], a.ID)
+	}
+	if got[2].Op != OpMv || got[2].Args[0].Kind != OpndReg || got[2].Args[0].Reg != a.ID {
+		t.Fatalf("second reload = %+v, want mv v%d, v%d", got[2], b.ID, a.ID)
+	}
+}
+
 func TestFoldPostRAStackReloadsRegisterRedefined(t *testing.T) {
 	// The source register is redefined between the store and the load; the
 	// forward must be suppressed.
