@@ -362,6 +362,7 @@ func optimizeMachine(fn *Function, report *OptimizeReport) int {
 		run("FoldTrivialPhis", FoldTrivialPhis)
 		run("SimplifyBranches", SimplifyBranches)
 		run("ThreadBranches", ThreadBranches)
+		run("MergeBlocks", MergeBlocks)
 		run("DeadCodeElim", DeadCodeElim)
 		total += changed
 		if report != nil {

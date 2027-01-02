@@ -72,6 +72,54 @@ func TestMachineFoldSharedEpilogues(t *testing.T) {
 	}
 }
 
+func TestMachineMergeBlocksUpdatesPhi(t *testing.T) {
+	m := NewModule("mergeblk", "test")
+	m.Info = NewTargetInfo("test", 64, 64)
+	fn := &Function{Name: "f", Entry: 0, RetBits: 64}
+	m.Functions = append(m.Functions, fn)
+	x := fn.NewVReg(GPR64, 64, true, false, "x")
+	y := fn.NewVReg(GPR64, 64, true, false, "y")
+	a := fn.NewBlock("entry")
+	b := fn.NewBlock("mid")
+	c := fn.NewBlock("exit")
+	a.Instrs = []*Instr{{Op: OpBr, Dst: -1, Target: b.Index, True: -1, False: -1, Default: -1}}
+	b.Instrs = []*Instr{
+		{Op: OpLi, Dst: x.ID, Slot: -1, Target: -1, True: -1, False: -1, Default: -1, Args: []Operand{Imm(7)}},
+		{Op: OpBr, Dst: -1, Slot: -1, Target: c.Index, True: -1, False: -1, Default: -1},
+	}
+	c.Instrs = []*Instr{
+		{Op: OpPhi, Dst: y.ID, Slot: -1, Target: -1, True: -1, False: -1, Default: -1,
+			Phi: []PhiIncoming{{Block: b.Index, Value: Reg(x.ID)}}},
+		{Op: OpRet, Dst: -1, Slot: -1, Target: -1, True: -1, False: -1, Default: -1, Args: []Operand{Reg(y.ID)}},
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	if n := MergeBlocks(fn); n == 0 {
+		t.Fatalf("MergeBlocks made no change:\n%s", fn)
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify after MergeBlocks: %v\n%s", err, fn)
+	}
+	if len(fn.Blocks) != 2 {
+		t.Fatalf("blocks = %d, want 2 (mid merged; phi exit kept)\n%s", len(fn.Blocks), fn)
+	}
+	found := false
+	for _, blk := range fn.Blocks {
+		for _, in := range blk.Instrs {
+			if in.Op == OpPhi {
+				if len(in.Phi) != 1 || in.Phi[0].Block != fn.Blocks[0].Index {
+					t.Fatalf("phi incoming not retargeted to merged block: %+v", in.Phi)
+				}
+				found = true
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("phi lost:\n%s", fn)
+	}
+}
+
 func TestMachineFoldReturnBlocksWithPhi(t *testing.T) {
 	m := NewModule("retphi", "test")
 	m.Info = NewTargetInfo("test", 64, 64)

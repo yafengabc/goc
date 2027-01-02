@@ -201,6 +201,77 @@ func ThreadBranches(fn *Function) int {
 	}
 }
 
+// MergeBlocks merges a block B into its sole predecessor A when A ends in an
+// unconditional branch to B and B has no phis. B's instructions replace the
+// branch, successor phi incoming edges are retargeted from B to A, and B is
+// pruned. It returns the number of merged/removed blocks.
+func MergeBlocks(fn *Function) int {
+	if fn == nil || len(fn.Blocks) == 0 {
+		return 0
+	}
+	changes := 0
+	for iter := 0; iter < 64; iter++ {
+		cfg := BuildCFG(fn)
+		merged := false
+		for a := 0; a < len(fn.Blocks); a++ {
+			A := fn.Blocks[a]
+			if A == nil || len(A.Instrs) == 0 {
+				continue
+			}
+			term := A.Instrs[len(A.Instrs)-1]
+			if term == nil || term.Op != OpBr {
+				continue
+			}
+			b := term.Target
+			if b < 0 || b >= len(fn.Blocks) || b == a || b == fn.Entry {
+				continue
+			}
+			B := fn.Blocks[b]
+			if B == nil || len(B.Instrs) == 0 {
+				continue
+			}
+			if len(cfg.Preds[b]) != 1 || cfg.Preds[b][0] != a {
+				continue
+			}
+			hasPhi := false
+			for _, in := range B.Instrs {
+				if in != nil && in.Op == OpPhi {
+					hasPhi = true
+					break
+				}
+			}
+			if hasPhi {
+				continue
+			}
+			body := append([]*Instr(nil), B.Instrs...)
+			A.Instrs = append(A.Instrs[:len(A.Instrs)-1], body...)
+			for _, s := range cfg.Succs[b] {
+				if s < 0 || s >= len(fn.Blocks) || fn.Blocks[s] == nil {
+					continue
+				}
+				for _, in := range fn.Blocks[s].Instrs {
+					if in == nil || in.Op != OpPhi {
+						break
+					}
+					for i := range in.Phi {
+						if in.Phi[i].Block == b {
+							in.Phi[i].Block = a
+						}
+					}
+				}
+			}
+			removed := PruneUnreachable(fn)
+			changes += 1 + removed
+			merged = true
+			break
+		}
+		if !merged {
+			return changes
+		}
+	}
+	return changes
+}
+
 type retGroup struct {
 	args   []Operand
 	blocks []*Block
