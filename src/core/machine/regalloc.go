@@ -112,6 +112,13 @@ func AllocateRegisters(fn *Function, spec RegAllocSpec) (*RegAllocResult, error)
 	clobber := spec.callClobberRegs()
 	spills := 0
 	var spilledVRegs []int
+	// Reload/definition temporaries introduced by spillVReg are deliberately
+	// excluded from further spill selection: spilling such a short-lived
+	// temporary cannot reduce pressure at its use point (the reload still
+	// needs a register there) and would loop forever choosing the same
+	// low-cost temporary each round. Pressure must be relieved by spilling an
+	// original long-lived value instead.
+	spillExempt := map[int]bool{}
 	for round := 0; round <= spec.MaxSpills; round++ {
 		lv := ComputeLiveness(fn)
 		nodes, adj, callLive, err := buildInterference(fn, lv, spec)
@@ -121,7 +128,7 @@ func AllocateRegisters(fn *Function, spec RegAllocSpec) (*RegAllocResult, error)
 		if err := validatePrecolored(fn, spec, adj, callLive, nodes, clobber); err != nil {
 			return nil, err
 		}
-		colors, spillV, err := colorGraph(fn, nodes, adj, callLive, spec)
+		colors, spillV, err := colorGraph(fn, nodes, adj, callLive, spec, spillExempt)
 		if err != nil {
 			return nil, err
 		}
@@ -150,6 +157,9 @@ func AllocateRegisters(fn *Function, spec RegAllocSpec) (*RegAllocResult, error)
 		if _, fixed := spec.Precolored[spillV]; fixed {
 			return nil, fmt.Errorf("allocator attempted to spill precolored v%d", spillV)
 		}
+		if spillExempt[spillV] {
+			return nil, fmt.Errorf("register allocation cannot reduce pressure: selected spill-generated v%d", spillV)
+		}
 		if spills >= spec.MaxSpills {
 			return nil, fmt.Errorf("register allocation exceeded %d spill rounds (last spilled v%d)", spec.MaxSpills, spillV)
 		}
@@ -170,7 +180,9 @@ func AllocateRegisters(fn *Function, spec RegAllocSpec) (*RegAllocResult, error)
 		}
 		slot := fn.NewStackSlot(slotSpec.Size, slotSpec.Align)
 		slot.VReg = spillV
-		spillVReg(fn, spillV, slot.ID)
+		for _, id := range spillVReg(fn, spillV, slot.ID) {
+			spillExempt[id] = true
+		}
 		spilledVRegs = append(spilledVRegs, spillV)
 		spills++
 	}
@@ -328,7 +340,7 @@ func buildInterference(fn *Function, lv *Liveness, spec RegAllocSpec) (map[int]b
 	return nodes, adj, callLive, nil
 }
 
-func colorGraph(fn *Function, nodes map[int]bool, adj []map[int]bool, callLive map[int]bool, spec RegAllocSpec) (map[int]int, int, error) {
+func colorGraph(fn *Function, nodes map[int]bool, adj []map[int]bool, callLive map[int]bool, spec RegAllocSpec, spillExempt map[int]bool) (map[int]int, int, error) {
 	clobber := spec.callClobberRegs()
 	fixedColors := map[int]int{}
 	for v, reg := range spec.Precolored {
@@ -412,6 +424,9 @@ func colorGraph(fn *Function, nodes map[int]bool, adj []map[int]bool, callLive m
 				found = v
 				break
 			}
+			if spillExempt[v] {
+				continue
+			}
 			c, err := cost(v)
 			if err != nil {
 				return nil, -1, err
@@ -471,10 +486,18 @@ func cloneSpillVReg(fn *Function, old int) int {
 }
 
 // spillVReg rewrites all uses and definitions of vreg old to load/store via
-// slot while keeping the function in SSA form.
-func spillVReg(fn *Function, old, slot int) {
+// slot while keeping the function in SSA form. It returns the fresh vregs it
+// created (reload/definition temporaries), which callers keep exempt from
+// further spill selection.
+func spillVReg(fn *Function, old, slot int) []int {
 	if fn == nil || old < 0 || old >= len(fn.VRegs) {
-		return
+		return nil
+	}
+	var created []int
+	clone := func() int {
+		id := cloneSpillVReg(fn, old)
+		created = append(created, id)
+		return id
 	}
 	// Keep the spilled value's width: 64-bit GPR64/FPR64 values must not be
 	// truncated to 32 bits when stored to and reloaded from the spill slot.
@@ -524,14 +547,14 @@ func spillVReg(fn *Function, old, slot int) {
 				continue
 			}
 			if in.Dst == old {
-				d := cloneSpillVReg(fn, old)
+				d := clone()
 				in.Dst = d
 				entryStores[bi] = append(entryStores[bi], store(d))
 			}
 			for pi := range in.Phi {
 				inc := &in.Phi[pi]
 				if inc.Value.Kind == OpndReg && inc.Value.Reg == old {
-					u := cloneSpillVReg(fn, old)
+					u := clone()
 					inc.Value = Reg(u)
 					// A phi predecessor must be an existing predecessor block;
 					// load before its terminator.
@@ -569,7 +592,7 @@ func spillVReg(fn *Function, old, slot int) {
 				a := &in.Args[ai]
 				if a.Kind == OpndReg && a.Reg == old {
 					if needLoad < 0 {
-						needLoad = cloneSpillVReg(fn, old)
+						needLoad = clone()
 						newInstrs = append(newInstrs, load(needLoad))
 					}
 					a.Reg = needLoad // preserve operand offset (e.g. pair hi load)
@@ -577,12 +600,12 @@ func spillVReg(fn *Function, old, slot int) {
 			}
 			var storesAfter []*Instr
 			if in.Dst == old {
-				d := cloneSpillVReg(fn, old)
+				d := clone()
 				in.Dst = d
 				storesAfter = append(storesAfter, store(d))
 			}
 			if in.HasDstHi && in.DstHi == old {
-				d := cloneSpillVReg(fn, old)
+				d := clone()
 				in.DstHi = d
 				storesAfter = append(storesAfter, store(d))
 			}
@@ -608,4 +631,5 @@ func spillVReg(fn *Function, old, slot int) {
 		ins = append(ins, b.Instrs[pos:]...)
 		b.Instrs = ins
 	}
+	return created
 }

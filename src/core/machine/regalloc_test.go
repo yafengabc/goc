@@ -149,6 +149,74 @@ func TestMachineRegAllocCallLiveRestriction(t *testing.T) {
 	}
 }
 
+func TestMachineRegAllocSpillConvergesWithShortCondTemp(t *testing.T) {
+	// A loop carrying more live values than the palette has registers, with a
+	// short-lived compare condition used by the branch. Spilling that condition
+	// cannot lower pressure (the reload still needs a register at the branch),
+	// so the allocator must move on to a long-lived value rather than spilling
+	// the freshly generated reload/definition temporaries forever.
+	m := NewModule("ra-loop-pressure", "test")
+	m.Info = NewTargetInfo("test", 32, 32)
+	fn := &Function{Name: "f", Entry: 0, RetBits: 32,
+		ParamBits: []int{32, 32, 32, 32}, ParamPtr: []bool{false, false, false, false}}
+	m.Functions = append(m.Functions, fn)
+	var ps []int
+	for i := 0; i < 4; i++ {
+		p := fn.NewVReg(GPR32, 32, true, false, "")
+		ps = append(ps, p.ID)
+	}
+	fn.Params = ps
+	iv := fn.NewVReg(GPR32, 32, true, false, "")
+	acc := fn.NewVReg(GPR32, 32, true, false, "")
+	cond := fn.NewVReg(GPR32, 1, false, false, "")
+	nxt := fn.NewVReg(GPR32, 32, true, false, "")
+	t0 := fn.NewVReg(GPR32, 32, true, false, "")
+	t1 := fn.NewVReg(GPR32, 32, true, false, "")
+	t2 := fn.NewVReg(GPR32, 32, true, false, "")
+	t3 := fn.NewVReg(GPR32, 32, true, false, "")
+	entry := fn.NewBlock("entry")
+	hdr := fn.NewBlock("hdr")
+	body := fn.NewBlock("body")
+	exit := fn.NewBlock("exit")
+	entry.Instrs = []*Instr{{Op: OpBr, Dst: -1, Target: hdr.Index}}
+	hdr.Instrs = []*Instr{
+		{Op: OpPhi, Dst: iv.ID, Phi: []PhiIncoming{
+			{Block: entry.Index, Value: Imm(0)}, {Block: body.Index, Value: Reg(nxt.ID)},
+		}},
+		{Op: OpPhi, Dst: acc.ID, Phi: []PhiIncoming{
+			{Block: entry.Index, Value: Imm(0)}, {Block: body.Index, Value: Reg(t3.ID)},
+		}},
+		{Op: OpCmp, Dst: cond.ID, Cond: CondLt, Width: 32, Args: []Operand{Reg(iv.ID), Reg(ps[0])}},
+		{Op: OpCondBr, Dst: -1, Args: []Operand{Reg(cond.ID)}, True: body.Index, False: exit.Index},
+	}
+	body.Instrs = []*Instr{
+		{Op: OpAdd, Dst: t0.ID, Args: []Operand{Reg(acc.ID), Reg(ps[0])}},
+		{Op: OpAdd, Dst: t1.ID, Args: []Operand{Reg(t0.ID), Reg(ps[1])}},
+		{Op: OpAdd, Dst: t2.ID, Args: []Operand{Reg(t1.ID), Reg(ps[2])}},
+		{Op: OpAdd, Dst: t3.ID, Args: []Operand{Reg(t2.ID), Reg(ps[3])}},
+		{Op: OpAddImm, Dst: nxt.ID, Args: []Operand{Reg(iv.ID), Imm(1)}},
+		{Op: OpBr, Dst: -1, Target: hdr.Index},
+	}
+	exit.Instrs = []*Instr{{Op: OpRet, Dst: -1, Args: []Operand{Reg(acc.ID)}}}
+	if err := m.Verify(); err != nil {
+		t.Fatal(err)
+	}
+	spec := RegAllocSpec{Class: GPR32, Palette: []int{5, 6}}
+	res, err := AllocateRegisters(fn, spec)
+	if err != nil {
+		t.Fatalf("alloc with loop pressure: %v", err)
+	}
+	if res.Spills == 0 {
+		t.Fatalf("expected spills under 2-register palette, got %+v", res)
+	}
+	if err := m.Verify(); err != nil {
+		t.Fatalf("verify after spilling: %v", err)
+	}
+	if err := VerifyRA(fn, res, spec); err != nil {
+		t.Fatalf("VerifyRA after spilling: %v", err)
+	}
+}
+
 func TestMachineRegAllocSpillWidth64(t *testing.T) {
 	m := NewModule("ra-spill64", "test")
 	m.Info = NewTargetInfo("test", 64, 64)
