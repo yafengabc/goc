@@ -7,15 +7,18 @@ import (
 	"goc/core/machine"
 )
 
-const scratchXMM = RegXMM15
+const (
+	scratchXMM  = RegXMM15
+	scratchXMM2 = RegXMM14
+)
 
 func x64FPRPalette() []int {
-	// XMM15 is reserved as the parallel-copy cycle scratch; XMM0-14 are
+	// XMM14/XMM15 are reserved as float scratch registers; XMM0-13 are
 	// allocatable. Win64 callers save XMM6-15, so prefer caller-saved first.
 	return []int{
 		RegXMM0, RegXMM1, RegXMM2, RegXMM3, RegXMM4, RegXMM5,
 		RegXMM6, RegXMM7, RegXMM8, RegXMM9, RegXMM10, RegXMM11,
-		RegXMM12, RegXMM13, RegXMM14,
+		RegXMM12, RegXMM13,
 	}
 }
 
@@ -440,12 +443,19 @@ func (e *asmEmitter) emitFloatConvert(in *machine.Instr, mnem string) error {
 	return nil
 }
 
+func (e *asmEmitter) emitBitsToXMM(dst int, bits int, raw int64) {
+	if bits == 32 {
+		e.emitf("mov %s, %d", reg32Name(scratch0), raw)
+		e.emitf("movd %s, %s", xmmName(dst), reg32Name(scratch0))
+		return
+	}
+	e.emitf("mov %s, %d", regName(scratch0), raw)
+	e.emitf("movq %s, %s", xmmName(dst), regName(scratch0))
+}
+
 func (e *asmEmitter) emitIntToFP(in *machine.Instr) error {
 	if len(in.Args) != 1 {
 		return fmt.Errorf("x64inttofp needs one operand")
-	}
-	if in.Unsigned {
-		return fmt.Errorf("unsigned int-to-float conversion is not supported by the x64 MIR emitter yet")
 	}
 	d, err := e.dstOf(in)
 	if err != nil {
@@ -460,20 +470,42 @@ func (e *asmEmitter) emitIntToFP(in *machine.Instr) error {
 	if err != nil {
 		return err
 	}
-	srcReg := regName(s)
-	if srcBits == 32 {
-		srcReg = reg32Name(s)
+	if !in.Unsigned {
+		srcReg := regName(s)
+		if srcBits == 32 {
+			srcReg = reg32Name(s)
+		}
+		e.emitf("cvtsi2%s %s, %s", suf, xmmName(d), srcReg)
+		return nil
 	}
-	e.emitf("cvtsi2%s %s, %s", suf, xmmName(d), srcReg)
+	if srcBits <= 32 {
+		// Zero-extend into a scratch GPR, then convert the non-negative
+		// 64-bit value with REX.W.
+		e.emitf("mov %s, %s", reg32Name(scratch1), reg32Name(s))
+		e.emitf("cvtsi2%s %s, %s", suf, xmmName(d), regName(scratch1))
+		return nil
+	}
+	pos := e.newLabel("uitofp_pos")
+	done := e.newLabel("uitofp_done")
+	e.emitf("mov %s, %s", regName(scratch1), regName(s))
+	e.emitf("test %s, %s", regName(scratch1), regName(scratch1))
+	e.emitf("jns %s", pos)
+	e.emitf("mov %s, %s", regName(scratch0), regName(scratch1))
+	e.emitf("and %s, 1", regName(scratch0))
+	e.emitf("shr %s, 1", regName(scratch1))
+	e.emitf("or %s, %s", regName(scratch1), regName(scratch0))
+	e.emitf("cvtsi2%s %s, %s", suf, xmmName(d), regName(scratch1))
+	e.emitf("add%s %s, %s", suf, xmmName(d), xmmName(d))
+	e.emitf("jmp %s", done)
+	fmt.Fprintf(&e.b, "%s:\n", pos)
+	e.emitf("cvtsi2%s %s, %s", suf, xmmName(d), regName(scratch1))
+	fmt.Fprintf(&e.b, "%s:\n", done)
 	return nil
 }
 
 func (e *asmEmitter) emitFPToInt(in *machine.Instr) error {
 	if len(in.Args) != 1 {
 		return fmt.Errorf("x64fptoint needs one operand")
-	}
-	if in.Unsigned {
-		return fmt.Errorf("unsigned float-to-int conversion is not supported by the x64 MIR emitter yet")
 	}
 	d, err := e.dstOf(in)
 	if err != nil {
@@ -489,11 +521,47 @@ func (e *asmEmitter) emitFPToInt(in *machine.Instr) error {
 		suf = "ss"
 	}
 	_, dstBits := e.dstClassBits(in)
-	dstReg := regName(d)
-	if dstBits == 32 {
-		dstReg = reg32Name(d)
+	if !in.Unsigned {
+		dstReg := regName(d)
+		if dstBits == 32 {
+			dstReg = reg32Name(d)
+		}
+		e.emitf("cvtt%s2si %s, %s", suf, dstReg, xmmName(s))
+		return nil
 	}
-	e.emitf("cvtt%s2si %s, %s", suf, dstReg, xmmName(s))
+	if dstBits <= 32 {
+		// A 64-bit signed conversion handles the whole uint32 range; move the
+		// low 32 bits into the destination (zero-extending into the 64-bit
+		// canonical register).
+		e.emitf("cvtt%s2si %s, %s", suf, regName(scratch1), xmmName(s))
+		e.emitf("mov %s, %s", reg32Name(d), reg32Name(scratch1))
+		return nil
+	}
+	// uint64: values >= 2^63 are converted after subtracting 2^63, then the
+	// sign bit is restored.
+	big := e.newLabel("fptoui_big")
+	done := e.newLabel("fptoui_done")
+	constBits := int64(0x43e0000000000000) // 2^63 as f64
+	if srcCls == machine.FPR32 {
+		constBits = 0x5f000000 // 2^63 as f32
+	}
+	e.emitBitsToXMM(scratchXMM2, func() int {
+		if srcCls == machine.FPR32 {
+			return 32
+		}
+		return 64
+	}(), constBits)
+	e.emitf("ucomi%s %s, %s", suf, xmmName(s), xmmName(scratchXMM2))
+	e.emitf("jae %s", big)
+	e.emitf("cvtt%s2si %s, %s", suf, regName(d), xmmName(s))
+	e.emitf("jmp %s", done)
+	fmt.Fprintf(&e.b, "%s:\n", big)
+	e.emitXMMMove(scratchXMM, s)
+	e.emitf("sub%s %s, %s", suf, xmmName(scratchXMM), xmmName(scratchXMM2))
+	e.emitf("cvtt%s2si %s, %s", suf, regName(d), xmmName(scratchXMM))
+	e.emitf("mov %s, -9223372036854775808", regName(scratch0))
+	e.emitf("xor %s, %s", regName(d), regName(scratch0))
+	fmt.Fprintf(&e.b, "%s:\n", done)
 	return nil
 }
 

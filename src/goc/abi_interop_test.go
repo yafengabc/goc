@@ -639,6 +639,8 @@ double mir_ftail(int a, double b, int c, double d, int e, double f) {
 }
 float mir_ff(float x, float y) { if (x == 0.0f) return y; return x * y - 1.25f; }
 int mir_fcmp(double a, double b) { if (a < b) return 1; return 0; }
+double mir_uitofp64(unsigned long long x) { if (x == 0) return 0.0; return (double)x; }
+unsigned long long mir_fptoui64(double x) { if (x == 0.0) return 0; return (unsigned long long)x; }
 double mir_fsum(double *p) {
     double v0 = p[0]; double v1 = p[1]; double v2 = p[2]; double v3 = p[3];
     double v4 = p[4]; double v5 = p[5]; double v6 = p[6]; double v7 = p[7];
@@ -653,6 +655,8 @@ double mir_fmix(int, double, int, double);
 double mir_ftail(int, double, int, double, int, double);
 float mir_ff(float, float);
 int mir_fcmp(double, double);
+double mir_uitofp64(unsigned long long);
+unsigned long long mir_fptoui64(double);
 double mir_fsum(double *);
 int main(void) {
     if (mir_fadd(1.5, 2.25) != 3.75) return 1;
@@ -662,6 +666,8 @@ int main(void) {
     if (r != 4.75f) return 4;
     if (mir_fcmp(1.0, 2.0) != 1) return 5;
     if (mir_fcmp(2.0, 1.0) != 0) return 6;
+    if (mir_uitofp64(9223372036854775808ULL) != 9223372036854775808.0) return 8;
+    if (mir_fptoui64(18446744073709549568.0) != 18446744073709549568ULL) return 9;
     double a[12];
     double want = 0.0;
     for (int i = 0; i < 12; i++) { a[i] = (double)i * 0.5 + 0.25; want += a[i]; }

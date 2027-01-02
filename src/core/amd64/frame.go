@@ -92,15 +92,17 @@ func layoutFrame(fn *machine.Function, color map[int]int, abi core.TargetABI) (*
 			used[c] = true
 		}
 	}
-	// XMM15 is reserved as the XMM scratch for parallel moves/float binary
-	// aliases. On Win64 it is callee-saved, so save it whenever the function
-	// allocates any XMM value (even if the scratch ends up unused).
-	if isX64CalleeSaved(abi, scratchXMM) {
-		for _, c := range color {
-			if c >= RegXMM0 {
-				used[scratchXMM] = true
-				break
+	// XMM14/XMM15 are reserved as float scratch registers. On Win64 they are
+	// callee-saved, so save them whenever the function allocates any XMM value
+	// (even if a scratch ends up unused).
+	for _, c := range color {
+		if c >= RegXMM0 {
+			for _, sr := range []int{scratchXMM, scratchXMM2} {
+				if isX64CalleeSaved(abi, sr) {
+					used[sr] = true
+				}
 			}
+			break
 		}
 	}
 	for r := range used {
