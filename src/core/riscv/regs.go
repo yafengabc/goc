@@ -86,5 +86,5 @@ func rv32AllocSpec() machine.RegAllocSpec {
 			caller[r] = true
 		}
 	}
-	return machine.RegAllocSpec{Class: machine.GPR32, Palette: palette, CallerSaved: caller}
+	return machine.RegAllocSpec{Class: machine.GPR32, Palette: palette, CallClobber: caller}
 }

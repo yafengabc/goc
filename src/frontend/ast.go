@@ -51,6 +51,9 @@ type FuncDecl struct {
 	// assembler takes. Empty means the symbol resolves to a goclib C function
 	// (compiled in) or, on Linux, a syscall stub -- not a Windows DLL import.
 	DLL string
+	// Line is the source line of the declarator, preserved as debug metadata
+	// for function-level source locations (0 when unknown).
+	Line int
 }
 
 type Block struct {

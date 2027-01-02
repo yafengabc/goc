@@ -423,6 +423,7 @@ func (p *Parser) parseTopLevel() (*FuncDecl, error) {
 			Variadic:   d.variadic,
 			Body:       body,
 			Storage:    storage,
+			Line:       d.line,
 		}, nil
 	}
 	// A declaration: either a function prototype (no body) or a global
@@ -454,6 +455,7 @@ func (p *Parser) parseTopLevel() (*FuncDecl, error) {
 			Variadic:   d.variadic,
 			DLL:        dll,
 			Storage:    storage,
+			Line:       d.line,
 		}, nil
 	}
 	// Global variable declaration(s), optionally comma-separated:

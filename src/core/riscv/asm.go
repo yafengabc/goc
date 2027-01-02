@@ -1116,6 +1116,10 @@ func emitModule(m *machine.Module, opts EmitOptions, collect bool) (string, []Fu
 				return "", nil, fmt.Errorf("RV32 post-frame verify @%s: %w", fn.Name, err)
 			}
 		}
+		fn.Unwind = rvUnwindInfo(fr)
+		if err := fn.Unwind.Validate(); err != nil {
+			return "", nil, fmt.Errorf("RV32 unwind metadata @%s: %w", fn.Name, err)
+		}
 		e := &asmEmitter{m: m, fn: fn, color: res.Color, frame: fr}
 		if !fn.Internal {
 			fmt.Fprintf(&e.b, "  .globl %s\n", fn.Name)

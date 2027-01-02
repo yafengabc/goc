@@ -333,8 +333,14 @@ type Function struct {
 	External bool
 	Internal bool
 	Variadic bool
-	RetBits  int
-	RetPtr   bool
+	// Loc is the optional function-level source location (declaration line).
+	// Instruction-level provenance lives on Instr.Loc; both are metadata-only.
+	Loc SourceLoc
+	// Unwind optionally describes how to unwind this function's frame for
+	// future DWARF/CodeView/.eh_frame/.pdata emission. Nil means unavailable.
+	Unwind  *UnwindInfo
+	RetBits int
+	RetPtr  bool
 	// RetWords, when > 0, explicitly gives the number of machine words
 	// returned by OpRet (used by 32-bit targets for legalized 64-bit pairs).
 	// Zero means the legacy single-register return determined by RetBits.
@@ -692,6 +698,9 @@ func (m *Module) verifyLight() error {
 			return fmt.Errorf("duplicate function %q", f.Name)
 		}
 		seen[f.Name] = true
+		if err := f.Unwind.Validate(); err != nil {
+			return fmt.Errorf("func @%s: %w", f.Name, err)
+		}
 		if f.External {
 			continue
 		}

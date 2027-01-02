@@ -41,7 +41,7 @@ func InlineSimpleCalls(m *Module) (bool, error) {
 }
 
 func inlinableSimpleFunction(fn *Function) bool {
-	if fn == nil || fn.External || fn.Type == nil || fn.Type.Variadic {
+	if fn == nil || fn.External || fn.NoInline || fn.Type == nil || fn.Type.Variadic {
 		return false
 	}
 	if len(fn.Blocks) != 1 || fn.Blocks[0] == nil {

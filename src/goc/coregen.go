@@ -177,6 +177,7 @@ func genCoreModuleUnitTarget(prog *frontend.Program, linux bool, unit string, wi
 		if fd.Storage == "static" {
 			cf.Internal = true
 		}
+		cf.Line = fd.Line
 		cg.funcs[fd.Name] = cf
 	}
 	// Globals. An extern declaration that has a sibling definition in the
@@ -1841,6 +1842,7 @@ func (cg *coreGen) lookupFunction(name string) (*core.Function, error) {
 			return nil, err
 		}
 		fn.ImportLibrary = p.DLL
+		fn.Line = p.Line
 		cg.funcs[name] = fn
 		return fn, nil
 	}

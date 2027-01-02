@@ -69,6 +69,27 @@ func VerifyRA(fn *Function, res *RegAllocResult, spec RegAllocSpec) error {
 		}
 	}
 
+	clobber := spec.callClobberRegs()
+	precolored := map[int]int{}
+	for v, fixed := range spec.Precolored {
+		if v < 0 || v >= len(fn.VRegs) || fn.VRegs[v] == nil {
+			return fmt.Errorf("precolored vreg v%d is invalid", v)
+		}
+		if fn.VRegs[v].Class != spec.Class {
+			return fmt.Errorf("precolored v%d has class %s (allocator handles %s)", v, fn.VRegs[v].Class, spec.Class)
+		}
+		if !pal[fixed] {
+			return fmt.Errorf("precolored v%d register %d is not in the palette", v, fixed)
+		}
+		c, ok := res.Color[v]
+		if !ok {
+			return fmt.Errorf("precolored v%d has no color", v)
+		}
+		if c != fixed {
+			return fmt.Errorf("precolored v%d colored r%d, want r%d", v, c, fixed)
+		}
+		precolored[v] = fixed
+	}
 	for v, c := range res.Color {
 		if v < 0 || v >= len(fn.VRegs) || fn.VRegs[v] == nil {
 			return fmt.Errorf("color for invalid vreg v%d", v)
@@ -78,6 +99,9 @@ func VerifyRA(fn *Function, res *RegAllocResult, spec RegAllocSpec) error {
 		}
 		if !pal[c] {
 			return fmt.Errorf("v%d colored with non-palette register %d", v, c)
+		}
+		if fixed, ok := precolored[v]; ok && c != fixed {
+			return fmt.Errorf("precolored v%d colored r%d, want r%d", v, c, fixed)
 		}
 	}
 
@@ -141,7 +165,7 @@ func VerifyRA(fn *Function, res *RegAllocResult, spec RegAllocSpec) error {
 		if !ok {
 			return fmt.Errorf("interference node v%d has no color", v)
 		}
-		if callLive[v] && spec.CallerSaved[c] {
+		if callLive[v] && clobber[c] {
 			return fmt.Errorf("v%d is live across a call but colored caller-saved r%d", v, c)
 		}
 	}

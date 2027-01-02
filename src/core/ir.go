@@ -101,6 +101,12 @@ type Function struct {
 	Module   *Module
 	External bool // declaration only: no blocks/entry
 	Internal bool // internal linkage (C static function)
+	// Line is the source declaration line (0 when unknown), propagated to
+	// MachineIR function debug locations.
+	Line int
+	// NoInline requests that InlineSimpleCalls leave direct calls to this
+	// function alone. Unknown/ordinary functions default to false.
+	NoInline bool
 	// ImportLibrary is an optional link hint for an External declaration
 	// (for example "kernel32" on a PE target). It is ignored for defined
 	// functions and target backends decide whether/how to use it.

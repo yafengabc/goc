@@ -12,11 +12,40 @@ type RegAllocSpec struct {
 	// Palette lists allocatable physical register ids for Class, in preference
 	// order.
 	Palette []int
-	// CallerSaved lists physical registers clobbered by OpCall. Virtual
-	// registers live across a call are restricted to Palette\CallerSaved.
+	// CallClobber lists physical registers clobbered by OpCall. Virtual
+	// registers live across a call are restricted to Palette\CallClobber.
+	// If both CallClobber and the legacy CallerSaved alias are set, their
+	// union is used.
+	CallClobber map[int]bool
+	// CallerSaved is the legacy alias for CallClobber; new target specs should
+	// use CallClobber.
 	CallerSaved map[int]bool
+	// Precolored fixes a vreg to a specific physical register. The register
+	// must be in Palette and of Class; conflicting or call-live caller-saved
+	// precolors are rejected. Precolored vregs are never spilled.
+	Precolored map[int]int
+	// SpillCost optionally overrides the default spill heuristic.
+	SpillCost SpillCostFunc
+	// SpillSlot optionally constrains spill slot size/alignment.
+	SpillSlot SpillSlotHook
+	// Reserved extension hooks for future allocation passes (currently stored
+	// but not invoked): coalescing, rematerialization, and shrink-wrapping.
+	Coalescing     CoalescingPolicy
+	Rematerializer RematerializationHook
+	ShrinkWrap     *ShrinkWrapPolicy
 	// MaxSpills bounds the number of spill-and-retry iterations.
 	MaxSpills int
+}
+
+func (spec RegAllocSpec) callClobberRegs() map[int]bool {
+	out := map[int]bool{}
+	for r := range spec.CallClobber {
+		out[r] = true
+	}
+	for r := range spec.CallerSaved {
+		out[r] = true
+	}
+	return out
 }
 
 // RegAllocResult is the coloring produced by AllocateRegisters.
@@ -62,6 +91,25 @@ func AllocateRegisters(fn *Function, spec RegAllocSpec) (*RegAllocResult, error)
 			fn.ParamSlots[i] = -1
 		}
 	}
+	// Validate precolored constraints up front so errors do not depend on
+	// graph simplification/spill order.
+	for v, reg := range spec.Precolored {
+		if v < 0 || v >= len(fn.VRegs) || fn.VRegs[v] == nil {
+			return nil, fmt.Errorf("precolored vreg v%d is invalid", v)
+		}
+		if fn.VRegs[v].Class != spec.Class {
+			return nil, fmt.Errorf("precolored v%d has class %s (allocator handles %s)", v, fn.VRegs[v].Class, spec.Class)
+		}
+		if !seenPal[reg] {
+			return nil, fmt.Errorf("precolored v%d register %d is not in the palette", v, reg)
+		}
+		for i, p := range fn.Params {
+			if p == v && i < len(fn.ParamSlots) && fn.ParamSlots[i] >= 0 {
+				return nil, fmt.Errorf("precolored parameter v%d cannot also be pre-spilled", v)
+			}
+		}
+	}
+	clobber := spec.callClobberRegs()
 	spills := 0
 	var spilledVRegs []int
 	for round := 0; round <= spec.MaxSpills; round++ {
@@ -70,7 +118,13 @@ func AllocateRegisters(fn *Function, spec RegAllocSpec) (*RegAllocResult, error)
 		if err != nil {
 			return nil, err
 		}
-		colors, spillV := colorGraph(fn, nodes, adj, callLive, spec)
+		if err := validatePrecolored(fn, spec, adj, callLive, nodes, clobber); err != nil {
+			return nil, err
+		}
+		colors, spillV, err := colorGraph(fn, nodes, adj, callLive, spec)
+		if err != nil {
+			return nil, err
+		}
 		if spillV < 0 {
 			paramSpills := 0
 			res := &RegAllocResult{
@@ -93,16 +147,54 @@ func AllocateRegisters(fn *Function, spec RegAllocSpec) (*RegAllocResult, error)
 			res.ParamSpills = paramSpills
 			return res, nil
 		}
+		if _, fixed := spec.Precolored[spillV]; fixed {
+			return nil, fmt.Errorf("allocator attempted to spill precolored v%d", spillV)
+		}
 		if spills >= spec.MaxSpills {
 			return nil, fmt.Errorf("register allocation exceeded %d spill rounds (last spilled v%d)", spec.MaxSpills, spillV)
 		}
-		slot := fn.NewStackSlot(4, 4)
+		slotSpec := SpillSlotSpec{Size: 4, Align: 4}
+		if spec.SpillSlot != nil {
+			width := 0
+			if spillV >= 0 && spillV < len(fn.VRegs) && fn.VRegs[spillV] != nil {
+				width = fn.VRegs[spillV].Bits
+			}
+			var herr error
+			slotSpec, herr = spec.SpillSlot(fn, spillV, width)
+			if herr != nil {
+				return nil, fmt.Errorf("spill slot hook for v%d: %w", spillV, herr)
+			}
+		}
+		if slotSpec.Size < 4 || slotSpec.Align <= 0 || slotSpec.Align&(slotSpec.Align-1) != 0 {
+			return nil, fmt.Errorf("spill slot for v%d has bad size/align %d/%d", spillV, slotSpec.Size, slotSpec.Align)
+		}
+		slot := fn.NewStackSlot(slotSpec.Size, slotSpec.Align)
 		slot.VReg = spillV
 		spillVReg(fn, spillV, slot.ID)
 		spilledVRegs = append(spilledVRegs, spillV)
 		spills++
 	}
 	return nil, fmt.Errorf("register allocation did not converge")
+}
+
+func validatePrecolored(fn *Function, spec RegAllocSpec, adj []map[int]bool, callLive map[int]bool, nodes map[int]bool, clobber map[int]bool) error {
+	for v, fixed := range spec.Precolored {
+		if v < 0 || v >= len(adj) {
+			return fmt.Errorf("precolored v%d is out of range", v)
+		}
+		if !nodes[v] {
+			continue
+		}
+		if callLive[v] && clobber[fixed] {
+			return fmt.Errorf("precolored v%d fixed to caller-saved register %d but live across a call", v, fixed)
+		}
+		for u := range adj[v] {
+			if fu, ok := spec.Precolored[u]; ok && u != v && fu == fixed {
+				return fmt.Errorf("interfering precolored v%d and v%d both fixed to register %d", v, u, fixed)
+			}
+		}
+	}
+	return nil
 }
 
 func buildInterference(fn *Function, lv *Liveness, spec RegAllocSpec) (map[int]bool, []map[int]bool, map[int]bool, error) {
@@ -236,15 +328,36 @@ func buildInterference(fn *Function, lv *Liveness, spec RegAllocSpec) (map[int]b
 	return nodes, adj, callLive, nil
 }
 
-func colorGraph(fn *Function, nodes map[int]bool, adj []map[int]bool, callLive map[int]bool, spec RegAllocSpec) (map[int]int, int) {
+func colorGraph(fn *Function, nodes map[int]bool, adj []map[int]bool, callLive map[int]bool, spec RegAllocSpec) (map[int]int, int, error) {
+	clobber := spec.callClobberRegs()
+	fixedColors := map[int]int{}
+	for v, reg := range spec.Precolored {
+		fixedColors[v] = reg
+	}
 	allowed := make(map[int][]int, len(nodes))
 	for v := range nodes {
+		if reg, ok := spec.Precolored[v]; ok {
+			allowed[v] = []int{reg}
+			continue
+		}
+		blockedFixed := map[int]bool{}
+		for u := range adj[v] {
+			if reg, ok := fixedColors[u]; ok {
+				blockedFixed[reg] = true
+			}
+		}
 		list := make([]int, 0, len(spec.Palette))
 		for _, r := range spec.Palette {
-			if callLive[v] && spec.CallerSaved[r] {
+			if callLive[v] && clobber[r] {
+				continue
+			}
+			if blockedFixed[r] {
 				continue
 			}
 			list = append(list, r)
+		}
+		if len(list) == 0 {
+			return nil, -1, fmt.Errorf("v%d has no allocatable register (palette/call-clobber/precolored constraints)", v)
 		}
 		allowed[v] = list
 	}
@@ -255,18 +368,29 @@ func colorGraph(fn *Function, nodes map[int]bool, adj []map[int]bool, callLive m
 	sort.Ints(ids)
 	active := make(map[int]bool, len(nodes))
 	for _, v := range ids {
+		if _, fixed := spec.Precolored[v]; fixed {
+			continue
+		}
 		active[v] = true
 	}
 	du := AnalyzeDefUse(fn)
-	cost := func(v int) int {
-		c := du.UseCount(v) + 1
+	cost := func(v int) (int, error) {
+		uses := du.UseCount(v)
+		if spec.SpillCost != nil {
+			c := spec.SpillCost(fn, v, uses)
+			if c < 0 {
+				return 0, fmt.Errorf("spill cost hook returned %d for v%d", c, v)
+			}
+			return c, nil
+		}
+		c := uses + 1
 		if v >= 0 && v < len(fn.VRegs) && fn.VRegs[v] != nil {
 			// Prefer spilling small-width temporaries when costs tie.
 			if fn.VRegs[v].Bits > 0 && fn.VRegs[v].Bits < 32 {
 				c--
 			}
 		}
-		return c
+		return c, nil
 	}
 	var stack []int
 	remaining := len(active)
@@ -288,7 +412,10 @@ func colorGraph(fn *Function, nodes map[int]bool, adj []map[int]bool, callLive m
 				found = v
 				break
 			}
-			c := cost(v)
+			c, err := cost(v)
+			if err != nil {
+				return nil, -1, err
+			}
 			if c < bestCost {
 				bestCost = c
 				spillCandidate = v
@@ -296,15 +423,22 @@ func colorGraph(fn *Function, nodes map[int]bool, adj []map[int]bool, callLive m
 		}
 		if found < 0 {
 			if spillCandidate < 0 {
-				return nil, -1
+				return nil, -1, fmt.Errorf("no spillable vreg remains for constrained color graph")
 			}
-			return nil, spillCandidate
+			return nil, spillCandidate, nil
 		}
 		delete(active, found)
 		stack = append(stack, found)
 		remaining--
 	}
 	colors := map[int]int{}
+	// Precolored nodes are fixed before normal coloring so their neighbors
+	// always see the reserved colors and can never steal them.
+	for v, reg := range spec.Precolored {
+		if _, ok := nodes[v]; ok {
+			colors[v] = reg
+		}
+	}
 	for i := len(stack) - 1; i >= 0; i-- {
 		v := stack[i]
 		used := map[int]bool{}
@@ -323,11 +457,11 @@ func colorGraph(fn *Function, nodes map[int]bool, adj []map[int]bool, callLive m
 		if chosen < 0 {
 			// This should be rare with optimistic simplification and
 			// non-uniform palettes; retry by spilling this vreg.
-			return nil, v
+			return nil, v, nil
 		}
 		colors[v] = chosen
 	}
-	return colors, -1
+	return colors, -1, nil
 }
 
 func cloneSpillVReg(fn *Function, old int) int {

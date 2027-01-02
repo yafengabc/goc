@@ -111,7 +111,10 @@ func lowerFunction(fn *core.Function, tl core.TargetLowering) (*machine.Function
 	}
 	l := &lowerer{
 		fn: fn, ti: tl.DataLayout(), tl: tl,
-		mir:      &machine.Function{Name: fn.Name, Entry: 0, Internal: fn.Internal, RetBits: retBits, RetPtr: retPtr},
+		mir: &machine.Function{
+			Name: fn.Name, Entry: 0, Internal: fn.Internal, RetBits: retBits, RetPtr: retPtr,
+			Loc: machine.SourceLoc{Line: fn.Line},
+		},
 		vreg:     map[*core.Value]int{},
 		blockIdx: map[*core.Block]int{},
 	}
