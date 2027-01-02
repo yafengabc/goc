@@ -608,9 +608,15 @@ func (cg *coreGen) convertType(t *frontend.Type) (*core.Type, error) {
 	case frontend.KLongDouble:
 		// Windows x64 follows the MSVC ABI where long double is binary64.
 		// Linux x86-64 GCC/Clang use x87 80-bit extended precision, which
-		// needs x87 lowering in the future Linux backend.
+		// needs x87 lowering in the future Linux backend. The RISC-V psABI
+		// uses 128-bit binary128 for long double on RV32 (and RV64), which the
+		// RV32 legalizer does not implement; reject explicitly instead of
+		// silently compiling it as double.
 		if cg.linux {
 			return nil, fmt.Errorf("long double on Linux x86-64 requires x87 support (not implemented yet)")
+		}
+		if cg.ti != nil && cg.ti.PointerBits == 32 {
+			return nil, fmt.Errorf("long double (binary128) is not supported on the 32-bit target (use double instead)")
 		}
 		return core.F64, nil
 	case frontend.KBitInt:

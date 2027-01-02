@@ -267,6 +267,46 @@ int main(void) {
 	}
 }
 
+func TestCoreRiscvAsmRunStructByValue(t *testing.T) {
+	src := `
+struct P { int a; int b; };
+struct Q { long long x; int y; };
+struct Big { int a[8]; double d; long long z; };
+struct P mkp(int a, int b) { struct P p; p.a = a; p.b = b; return p; }
+struct Q mkq(long long x, int y) { struct Q q; q.x = x; q.y = y; return q; }
+struct Big mkbig(int base) {
+    struct Big b; int i;
+    for (i = 0; i < 8; i++) b.a[i] = base + i;
+    b.d = 2.5; b.z = 100000000000LL;
+    return b;
+}
+long long use(struct P p, struct Q q, int z) {
+    struct P r;
+    r = mkp(p.a + z, p.b - z);
+    return r.a + r.b + q.x + q.y;
+}
+long long sumbig(struct Big b, int k) {
+    int i; long long s = 0;
+    b.a[0] += k;
+    for (i = 0; i < 8; i++) s += b.a[i];
+    s += (long long)(b.d * 4.0);
+    s += b.z;
+    return s;
+}
+int main(void) {
+    struct P p; struct Q q; struct Big b; long long r;
+    p.a = 4; p.b = 9; q.x = 1000LL; q.y = -2;
+    r = use(p, q, 3);
+    b = mkbig(10);
+    r += sumbig(b, 100);
+    r += (long long)b.a[0] * 1000;
+    return (int)(r % 100000);
+}`
+	if got := runRiscvCoreSrc(t, src); got != 11229 {
+		t.Fatalf("rv32 struct-by-value program returned %d, want 11229", got)
+	}
+}
+
 func TestCoreRiscvAsmRunAggregateVaArg(t *testing.T) {
 	src := `
 #include <stdarg.h>
